@@ -148,6 +148,7 @@ EXE можно также запустить двойным щелчком: ба
 
 ## Устройство
 
+
 [Как работает Codex-AIs 0.32](docs/IMPLEMENTATION_0.32.md) — путь HTTP-запроса, разбор KS и SQL, тома DB4, кэши и запись. [PDF для чтения отдельно](docs/guides/codex-AIs-implementation-0.32.pdf) · [HTML](docs/guides/codex-AIs-implementation-0.32.html).
 
 ```mermaid
