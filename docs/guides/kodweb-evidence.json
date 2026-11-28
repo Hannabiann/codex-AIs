@@ -1,0 +1,125 @@
+{
+  "checked_on": "2026-11-29",
+  "executable_version": "5.3.2.120 x86",
+  "executable_sha256": "9949c3e918b763912820987b3db565b0a1865be8bee22fb38da387fedef5b799",
+  "binary_comparison": {
+    "kodweb": {
+      "flags_offset": 278,
+      "characteristics": "0x123",
+      "large_address_aware": true,
+      "checksum_offset": 344,
+      "checksum": "0x75c72c"
+    },
+    "backup": {
+      "flags_offset": 278,
+      "characteristics": "0x103",
+      "large_address_aware": false,
+      "checksum_offset": 344,
+      "checksum": "0x75c70c"
+    },
+    "different_bytes": 2,
+    "differences": [
+      {
+        "offset": "0x116",
+        "kodweb": "0x23",
+        "backup": "0x3"
+      },
+      {
+        "offset": "0x158",
+        "kodweb": "0x2c",
+        "backup": "0xc"
+      }
+    ],
+    "identical_except_laa_and_pe_checksum": true
+  },
+  "listing_verification": {
+    "files": 13,
+    "byte_prefixes_checked": 798,
+    "mismatch_count": 0,
+    "scope": "Instruction and data byte prefixes in selected listing excerpts."
+  },
+  "native_strings_verified": [
+    "DriverManager",
+    "getConnection",
+    "prepareStatement",
+    "executeQuery",
+    ".?AVScriptParser@@",
+    ".?AVSQLConnection@@",
+    ".?AVSQLResult@@"
+  ],
+  "compiled_form_observation": {
+    "decoded_instructions": 4358,
+    "function_declarations": 14,
+    "function_declaration_opcode": "0x28",
+    "observed_record_fields": [
+      "instruction offset",
+      "source position",
+      "source length",
+      "opcode",
+      "operands",
+      "next instruction offset"
+    ]
+  },
+  "sources": [
+    {
+      "id": "E1",
+      "title": "Профиль удаления и отчёта 1АС, 18-19 ноября 2026",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/e066cf15f6a5ddae12711f733b0d7b21429c3fa1/docs/PROFILING_0.18.md"
+    },
+    {
+      "id": "E2",
+      "title": "Проверка Thread ID HTTP, KS/DB и конвертера",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/e066cf15f6a5ddae12711f733b0d7b21429c3fa1/docs/KODWEB_THREADS_0.18.md"
+    },
+    {
+      "id": "E3",
+      "title": "Функции kodweb и контролируемые опыты",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/e066cf15f6a5ddae12711f733b0d7b21429c3fa1/docs/KODWEB_CAUSES_0.18.md"
+    },
+    {
+      "id": "E4",
+      "title": "Причина роста чтений при двух удалениях",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/e066cf15f6a5ddae12711f733b0d7b21429c3fa1/docs/READ_AMPLIFICATION_0.18.md"
+    },
+    {
+      "id": "E5",
+      "title": "Клиентский пересчёт готовой книги",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/e066cf15f6a5ddae12711f733b0d7b21429c3fa1/docs/client-recalculation-0.18.json"
+    },
+    {
+      "id": "E6",
+      "title": "Обезличенные данные причинного профиля",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/e066cf15f6a5ddae12711f733b0d7b21429c3fa1/docs/causal-profile-0.18.json"
+    },
+    {
+      "id": "E7",
+      "title": "Смешанная нагрузка 30 пользователей",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/e066cf15f6a5ddae12711f733b0d7b21429c3fa1/docs/MIXED_LOAD_0.28.2.md"
+    },
+    {
+      "id": "E8",
+      "title": "Сравнение скалярного кэша 8, 32 и 64 страницы",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/e066cf15f6a5ddae12711f733b0d7b21429c3fa1/docs/SCALAR_CACHE_0.23.md"
+    },
+    {
+      "id": "E9",
+      "title": "Байткод форм и частичный декодер Codex-AIs",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/e066cf15f6a5ddae12711f733b0d7b21429c3fa1/src/ks/compiled.rs"
+    },
+    {
+      "id": "E10",
+      "title": "Устройство Codex-AIs 0.32",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/e066cf15f6a5ddae12711f733b0d7b21429c3fa1/docs/IMPLEMENTATION_0.32.md"
+    },
+    {
+      "id": "E11",
+      "title": "Первый расчёт Z22.1 в 0.32",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/e066cf15f6a5ddae12711f733b0d7b21429c3fa1/docs/Z221_FIRST_RUN_0.32.md"
+    },
+    {
+      "id": "E12",
+      "title": "Сверка машинных инструкций, типов и флага Large Address Aware",
+      "url": "https://github.com/Hannabiann/codex-AIs/blob/main/docs/guides/kodweb-evidence.json"
+    }
+  ]
+}
