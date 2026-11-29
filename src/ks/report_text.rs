@@ -2,7 +2,7 @@
 use super::*;
 fn array(items: Vec<Value>) -> Value {
     let mut map = HashMap::new();
-    map.insert("length".into(), Value::Number(items.len() as f64));
+    map.insert("length".into(), Value::numeric(items.len() as f64));
     for (i, v) in items.into_iter().enumerate() {
         map.insert(i.to_string(), v);
     }
@@ -61,15 +61,15 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8]) -> Result<Value,
                         // The registry reader consumes each run with
                         // Stream.read(pos + count - 1). These spans are adjacent;
                         // pos is relative to the previous span, not the full text.
-                        ("pos".into(), Value::Number(1.0)),
-                        ("count".into(), Value::Number((end - at) as f64)),
+                        ("pos".into(), Value::numeric(1.0)),
+                        ("count".into(), Value::numeric((end - at) as f64)),
                         ("attributes".into(), object(attrs)),
                     ])));
                     at = end;
                 }
             }
-            map.insert("Type".into(), Value::Number(1.0));
-            map.insert("Format".into(), Value::Number(*format as f64));
+            map.insert("Type".into(), Value::numeric(1.0));
+            map.insert("Format".into(), Value::numeric(*format as f64));
             let stream = InputStream::value(&plain);
             if let Value::ReadStream(s) = &stream {
                 s.borrow_mut().encoded_extra = input.len() - plain.len();
@@ -101,7 +101,7 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8]) -> Result<Value,
                         a.borrow_mut()
                             .insert("\0enumerate_numeric".into(), Value::Bool(true));
                         a.borrow_mut()
-                            .insert("Width".into(), Value::Number(cell.width as f64));
+                            .insert("Width".into(), Value::numeric(cell.width as f64));
                         for (bit, name) in
                             ["BorderTop", "BorderLeft", "BorderBottom", "BorderRight"]
                                 .iter()
@@ -109,7 +109,7 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8]) -> Result<Value,
                         {
                             a.borrow_mut().insert(
                                 (*name).into(),
-                                Value::Number(if cell.borders & (1 << bit) != 0 {
+                                Value::numeric(if cell.borders & (1 << bit) != 0 {
                                     1.0
                                 } else {
                                     0.0
@@ -124,25 +124,25 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8]) -> Result<Value,
                     a.borrow_mut()
                         .insert("\0enumerate_numeric".into(), Value::Bool(true));
                     a.borrow_mut()
-                        .insert("Gap".into(), Value::Number(row.padding as f64));
+                        .insert("Gap".into(), Value::numeric(row.padding as f64));
                     a.borrow_mut()
-                        .insert("Margin".into(), Value::Number(row.margin as f64));
+                        .insert("Margin".into(), Value::numeric(row.margin as f64));
                 }
                 out.push(value);
             }
             if at != children.len() {
                 return Err("report table has unassigned child objects".into());
             }
-            map.insert("Type".into(), Value::Number(7.0));
+            map.insert("Type".into(), Value::numeric(7.0));
             map.insert("Rows".into(), array(out));
         }
         Item::Picture { width, height, .. } => {
-            map.insert("Type".into(), Value::Number(2.0));
+            map.insert("Type".into(), Value::numeric(2.0));
             map.insert(
                 "Image".into(),
                 object(HashMap::from([
-                    ("Width".into(), Value::Number(*width as f64)),
-                    ("Height".into(), Value::Number(*height as f64)),
+                    ("Width".into(), Value::numeric(*width as f64)),
+                    ("Height".into(), Value::numeric(*height as f64)),
                 ])),
             );
         }

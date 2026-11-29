@@ -71,7 +71,7 @@ fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'stati
     match v {
         Value::Null => ("NULL", "NULL".into()),
         Value::Bool(v) => ("boolean", v.to_string()),
-        Value::Number(v) => ("number", native_number_text(*v)),
+        Value::Number(_) => ("number", v.text()),
         Value::Decimal(v) => ("LongDouble", v.text()),
         Value::String(s) | Value::ScriptException(s) => ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
             "[hidden]".into()
@@ -186,7 +186,7 @@ impl Runtime<'_> {
             if let Some((_, arguments)) = self.call_arguments.get(i) {
                 out.push_str("Arguments (scalar values at call; objects show their current state):\nName\tType\tValue\n");
                 if let Ok(args) = arguments.try_borrow() {
-                    let len = match args.get("length") { Some(Value::Number(n)) => *n as usize, _ => 0 };
+                    let len = match args.get("length") { Some(Value::Number(n)) => n.as_f64() as usize, _ => 0 };
                     for n in 0..len.min(4096) {
                         let index = n.to_string();
                         let name = frame.function.params.get(n).map(String::as_str).unwrap_or(&index);

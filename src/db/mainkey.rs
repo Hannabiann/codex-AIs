@@ -8,12 +8,13 @@ mod date_index;
 pub(crate) mod name_cursor;
 #[path = "timestamp_index.rs"]
 pub(crate) mod timestamp_index;
+#[path = "scalar_scan.rs"]
+mod scalar_scan;
 #[path = "word_index.rs"]
 pub(super) mod word_index;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -467,7 +468,7 @@ impl MainKey {
         &mut self,
         entry: Entry,
     ) -> Result<(super::fields::RecordMetadata, Vec<(u16, u32)>), String> {
-        self.record_prefix(entry, true, super::fields::scalar_prefix, |r| (
+        self.record_prefix(entry, true, None, super::fields::scalar_prefix, |r| (
             super::fields::RecordMetadata::from(&r),
             r.fields.iter().filter_map(|f| match f.value {
                 super::fields::Value::Integer(n) if f.wire_type == 5 => Some((f.id, n)),
@@ -476,11 +477,14 @@ impl MainKey {
         ), |(_, links)| links.iter().find(|&&(id, _)| id == 1024).map(|&(_, oid)| oid))
     }
     pub(super) fn record_attributes(&mut self, entry: Entry) -> Result<super::fields::ScalarRecord, String> {
-        self.record_prefix(entry, false, super::fields::scalar_record_prefix, super::fields::ScalarRecord,
+        self.record_attributes_from_prefix(entry, None)
+    }
+    pub(super) fn record_attributes_from_prefix(&mut self, entry: Entry, first: Option<&[u8]>) -> Result<super::fields::ScalarRecord, String> {
+        self.record_prefix(entry, false, first, super::fields::scalar_record_prefix, super::fields::ScalarRecord,
             |r| r.0.integer(1024))
     }
-    pub(super) fn record_text_values(&mut self, entry: Entry, attribute: u16) -> Result<super::fields::TextRecord, String> {
-        self.record_prefix(entry, false, |p| super::fields::text_prefix(p, attribute), |r| {
+    pub(super) fn record_text_values(&mut self, entry: Entry, attribute: u16, first: Option<&[u8]>) -> Result<super::fields::TextRecord, String> {
+        self.record_prefix(entry, false, first, |p| super::fields::text_prefix(p, attribute), |r| {
             super::fields::TextRecord { area: r.area, oid: r.integer(1024), values: r.fields.iter()
                 .filter(|f| f.id == attribute).filter_map(|f| match &f.value {
                     super::fields::Value::String(s) => Some(s.clone()), _ => None,
@@ -488,7 +492,7 @@ impl MainKey {
         }, |r| r.oid)
     }
     fn record_prefix<T>(
-        &mut self, entry: Entry, cache_pages: bool,
+        &mut self, entry: Entry, cache_pages: bool, first: Option<&[u8]>,
         parse: impl Fn(&[u8]) -> Result<Option<T>, String>,
         fallback: impl FnOnce(super::fields::Record) -> T,
         oid: impl Fn(&T) -> Option<u32>,
@@ -499,18 +503,16 @@ impl MainKey {
         }
         let offset = self.offset(entry.block);
         let header = self.header;
-        let span = (self.unit * 8 + 1) * self.unit * self.map_units;
-        let until_map = span - (offset - 289) % span;
-        let available = self
-            .size
-            .checked_sub(offset)
-            .ok_or("record outside volume")?;
-        let prefix_len = available.min(until_map).min(2055) as usize;
+        let prefix_len = self.scalar_prefix_len(offset)?;
         // Broad searches visit sparse attributes once. Prefetching 64 KiB for
         // each tiny prefix amplifies reads and competes with interactive work.
         // Link/metadata traversals retain their established page cache.
-        let first = if cache_pages { self.read_scalar(offset, prefix_len)? }
-            else { self.read(offset, prefix_len)? };
+        let first = match first {
+            Some(bytes) if bytes.len() == prefix_len => std::borrow::Cow::Borrowed(bytes),
+            Some(_) => return Err("invalid scalar scan prefix length".into()),
+            None => std::borrow::Cow::Owned(if cache_pages { self.read_scalar(offset, prefix_len)? }
+                else { self.read(offset, prefix_len)? }),
+        };
         if first.len() < 13 || first[4] != b'C' || u16at(&first, 5) != entry.checksum {
             return Err(format!(
                 "MainKey/record header mismatch for OID {}",
@@ -844,9 +846,8 @@ impl MainKey {
                 bytes[at as usize..at as usize + len].to_vec()
             } else {
                 let file = self.file.as_mut().ok_or("DB40 snapshot file missing")?;
-                file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
                 let mut bytes = vec![0; len];
-                file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+                scalar_scan::read_exact_at(file, &mut bytes, at).map_err(|e| e.to_string())?;
                 bytes
             }
         };

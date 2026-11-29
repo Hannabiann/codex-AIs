@@ -46,7 +46,7 @@ fn array(values: Vec<Value>) -> Value {
         .enumerate()
         .map(|(i, v)| (i.to_string(), v))
         .collect::<HashMap<_, _>>();
-    map.insert("length".into(), Value::Number(length as f64));
+    map.insert("length".into(), Value::numeric(length as f64));
     Value::Array(Rc::new(RefCell::new(map)))
 }
 fn object(values: Vec<(&str, Value)>) -> Value {
@@ -309,15 +309,15 @@ pub(super) fn receive(access: &mut Access) -> Result<Value, Fault> {
         .enumerate()
         .map(|(i, g)| {
             object(vec![
-                ("token", Value::Number(i as f64)),
+                ("token", Value::numeric(i as f64)),
                 ("archive", Value::String(g.head.clone())),
             ])
         })
         .collect();
     Ok(object(vec![
         ("groups", array(groups)),
-        ("received", Value::Number(received as f64)),
-        ("incomplete", Value::Number(skipped as f64)),
+        ("received", Value::numeric(received as f64)),
+        ("incomplete", Value::numeric(skipped as f64)),
     ]))
 }
 pub(super) fn stage(access: &mut Access, index: usize) -> Result<(), Fault> {

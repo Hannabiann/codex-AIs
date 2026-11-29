@@ -24,9 +24,10 @@ impl Runtime<'_> {
         if !self.bras_export_allowed {
             return Ok(false);
         }
-        let [Value::String(name), Value::Number(1.0), Value::String(value)] = args else {
+        let [Value::String(name), Value::Number(kind), Value::String(value)] = args else {
             return Ok(false);
         };
+        if *kind != 1.0 { return Ok(false); }
         if !matches!(
             name.as_str(),
             "Дата последнего успешного экспорта" | "Время последнего запуска"

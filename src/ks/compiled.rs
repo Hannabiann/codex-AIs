@@ -10,6 +10,7 @@ pub struct Instruction {
     pub text: String,
     pub number: i32,
     pub real: f64,
+    pub integer: i64,
     pub offsets: Vec<u32>,
 }
 #[derive(Clone, Debug)]
@@ -23,6 +24,39 @@ impl Program {
             .get(&offset)
             .copied()
             .ok_or_else(|| format!("KS bytecode jump outside instruction boundary: {offset:#x}"))
+    }
+    pub fn function_body(&self, mut p: usize, anonymous: bool) -> Result<(Vec<String>, usize), String> {
+        let code = &self.instructions;
+        let expect = |at: usize, op| {
+            if code.get(at).is_some_and(|i| i.op == op) { Ok(()) }
+            else { Err(format!("unsupported compiled function prologue at instruction {at}")) }
+        };
+        expect(p, 0x29)?;
+        p += 1;
+        if anonymous {
+            if !code.get(p).is_some_and(|i| matches!(i.op, 0xb | 0x2d)) {
+                return Err("invalid anonymous function argument binding".into());
+            }
+            p += 1;
+        } else {
+            for op in [2, 0x2b, 0x38, 0xb] { expect(p, op)?; p += 1; }
+        }
+        let mut params = Vec::new();
+        while code.get(p).is_some_and(|i| i.op == 0x36) {
+            for (n, op) in [0x36, 3, 0x31, 2, 0x2b, 0x2c].into_iter().enumerate() {
+                expect(p + n, op)?;
+            }
+            if code[p + 1].number as usize != params.len()
+                || !code.get(p + 6).is_some_and(|i| matches!(i.op, 0xb | 0x2d)) {
+                return Err("invalid compiled KS parameter binding".into());
+            }
+            params.push(code[p + 3].text.clone());
+            p += 7;
+        }
+        if !code.get(p).is_some_and(|i| matches!(i.op, 0xb | 0x2d)) {
+            return Err("invalid compiled KS argument cleanup".into());
+        }
+        Ok((params, p + 1))
     }
 }
 struct Reader<'a> {
@@ -71,6 +105,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
             text: String::new(),
             number: 0,
             real: 0.0,
+            integer: 0,
             offsets: vec![],
         };
         match op {
@@ -78,21 +113,26 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
                 let n = r.u16()? as usize;
                 i.text = r.text(n)?;
             }
-            2 | 0x28 => {
+            2 | 0x28 | 0x37 => {
                 let n = r.u8()? as usize;
                 i.text = r.text(n)?;
-                if op == 0x28 {
+                if matches!(op, 0x28 | 0x37) {
                     i.number = r.u32()? as i32;
                 }
             }
             3 | 0x1a | 0x1b | 0x23 | 0x55 => i.number = r.u32()? as i32,
             0x3f => i.real = f64::from_le_bytes(r.bytes(8)?.try_into().unwrap()),
+            0x56 => i.integer = i64::from_le_bytes(r.bytes(8)?.try_into().unwrap()),
             0x2a | 0x30 => i.number = r.u8()? as i32,
             0x26 => i.number = r.u16()? as i32,
             0x3a => {
                 for _ in 0..3 {
                     i.offsets.push(r.u32()?);
                 }
+            }
+            0x3d | 0x3e => {
+                i.number = r.u32()? as i32;
+                i.offsets.push(r.u16()? as u32);
             }
             0
             | 4..=0x19
@@ -101,9 +141,9 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
             | 0x27
             | 0x29
             | 0x2b..=0x2f
-            | 0x31
-            | 0x35..=0x39
-            | 0x3b..=0x3c => {}
+            | 0x31..=0x33
+            | 0x35..=0x36 | 0x38..=0x39
+            | 0x3b..=0x3c | 0x40..=0x42 | 0x4c..=0x4f => {}
             _ => return Err(format!("unsupported KS bytecode opcode {op:#x} at {at:#x}")),
         }
         i.end = r.pos;
@@ -115,8 +155,8 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
         positions,
     });
     for i in &program.instructions {
-        if matches!(i.op, 0x1a | 0x1b | 0x23 | 0x55) {
-            let target = (i.end as i64)
+        if matches!(i.op, 0x1a | 0x1b | 0x23 | 0x3d | 0x3e | 0x55) {
+            let target = (i.end as i64 - if matches!(i.op, 0x3d | 0x3e) { 2 } else { 0 })
                 .checked_add(i.number as i64)
                 .filter(|n| *n >= 0)
                 .ok_or("invalid KS branch")?;
@@ -125,47 +165,21 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
     }
     let mut ast = Vec::new();
     for i in &program.instructions {
-        if i.op != 0x28 {
+        if !matches!(i.op, 0x28 | 0x37) {
             continue;
         }
-        let mut p = program.jump(i.number as u32 as usize)?;
-        let code = &program.instructions;
-        let require = |p: usize, op| -> Result<(), String> {
-            if code.get(p).is_some_and(|i| i.op == op) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "unsupported compiled function prologue {} at {p}",
-                    i.text
-                ))
-            }
-        };
-        for op in [0x29, 2, 0x2b, 0x38, 0xb] {
-            require(p, op)?;
-            p += 1;
-        }
-        let mut params = Vec::new();
-        while code.get(p).is_some_and(|i| i.op == 0x36) {
-            for (j, op) in [0x36, 3, 0x31, 2, 0x2b, 0x2c, 0x2d].into_iter().enumerate() {
-                require(p + j, op)?;
-            }
-            if code[p + 1].number as usize != params.len() {
-                return Err("nonsequential compiled KS parameters".into());
-            }
-            params.push(code[p + 3].text.clone());
-            p += 7;
-        }
-        require(p, 0xb)?;
-        ast.push(Stmt::Function(
+        let (params, body) = program.function_body(program.jump(i.number as u32 as usize)?, false)?;
+        let function = Stmt::Function(
             i.text.clone(),
             params,
-            Rc::new(vec![Stmt::Compiled(program.clone(), p + 1)]),
-        ));
+            Rc::new(vec![Stmt::Compiled(program.clone(), body)]),
+        );
+        ast.push(if i.op == 0x37 { Stmt::Synchronized(Box::new(function)) } else { function });
     }
     let mut main = program
         .instructions
         .iter()
-        .take_while(|i| i.op == 0x28)
+        .take_while(|i| matches!(i.op, 0x28 | 0x37))
         .count();
     if program.instructions.get(main).is_some_and(|i| i.op == 0xb) {
         main += 1;

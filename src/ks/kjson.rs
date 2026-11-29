@@ -146,7 +146,7 @@ pub(super) fn parse(source: &str) -> Result<Value, String> {
                             }
                         }
                     }
-                    fields.insert("length".into(), Value::Number(len as f64));
+                    fields.insert("length".into(), Value::numeric(len as f64));
                     Value::Array(Rc::new(RefCell::new(fields)))
                 }
                 Some(b't' | b'f' | b'n') => {
@@ -197,14 +197,14 @@ pub(super) fn parse(source: &str) -> Result<Value, String> {
                             }
                         }
                     }
-                    let n = std::str::from_utf8(&self.s[start..self.at])
-                        .unwrap()
-                        .parse::<f64>()
-                        .map_err(|_| "Invalid JSON number")?;
-                    if !n.is_finite() {
-                        return Err("JSON number out of range".into());
+                    let token = std::str::from_utf8(&self.s[start..self.at]).unwrap();
+                    if !token.contains(['.', 'e', 'E']) {
+                        Value::integer(token.parse::<i64>().map_err(|_| "JSON integer out of range")?)
+                    } else {
+                        let n = token.parse::<f64>().map_err(|_| "Invalid JSON number")?;
+                        if !n.is_finite() { return Err("JSON number out of range".into()); }
+                        Value::real(n)
                     }
-                    Value::Number(n)
                 }
                 _ => return Err("JSON value expected".into()),
             })

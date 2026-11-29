@@ -33,7 +33,7 @@ pub(super) fn styles() -> Value {
                             ),
                             (
                                 "size".into(),
-                                Value::Number([9.0, 9.0, 11.0, 10.0, 10.0, 10.0][i]),
+                                Value::numeric([9.0, 9.0, 11.0, 10.0, 10.0, 10.0][i]),
                             ),
                             ("bold".into(), Value::Bool(i == 2)),
                             ("underline".into(), Value::Bool(i >= 4)),
@@ -42,14 +42,14 @@ pub(super) fn styles() -> Value {
                     (
                         "color".into(),
                         doc::object(HashMap::from([
-                            ("red".into(), Value::Number(0.0)),
+                            ("red".into(), Value::numeric(0.0)),
                             (
                                 "green".into(),
-                                Value::Number(if i == 5 { 255.0 } else { 0.0 }),
+                                Value::numeric(if i == 5 { 255.0 } else { 0.0 }),
                             ),
                             (
                                 "blue".into(),
-                                Value::Number(if i == 4 { 255.0 } else { 0.0 }),
+                                Value::numeric(if i == 4 { 255.0 } else { 0.0 }),
                             ),
                         ])),
                     ),

@@ -134,12 +134,41 @@ fn intersects(area: u32, lower: Option<Key>, upper: Option<Key>) -> bool {
 struct Walk {
     index: (u16, u16),
     area: u32,
+    oid_range: Option<(u32, u32)>,
     limit: usize,
     initial_bytes: u64,
     seen: HashSet<u32>,
     oids: Vec<u32>,
 }
 impl Walk {
+    fn intersects(&self, lower: Option<Key>, upper: Option<Key>) -> bool {
+        if !intersects(self.area, lower, upper) { return false; }
+        self.oid_range.is_none_or(|(lo, hi)| {
+            lower.is_none_or(|k| k <= (self.area, hi))
+                && upper.is_none_or(|k| k > (self.area, lo))
+        })
+    }
+    fn append(&mut self, entry: &Segment<'_>) -> Result<(), String> {
+        if entry.key.0 != self.area { return Ok(()); }
+        let Some((lo, hi)) = self.oid_range else {
+            return append_segment(entry.bytes, &mut self.oids, self.limit);
+        };
+        if entry.key.1 > hi { return Ok(()); }
+        // A segment can start before lo and still contain lo. Validate the
+        // complete delta sequence, but count only matches toward the row limit.
+        let mut segment = Vec::new();
+        append_segment(entry.bytes, &mut segment, 255)?;
+        for oid in segment.into_iter().filter(|id| (lo..=hi).contains(id)) {
+            if self.oids.last().is_some_and(|last| *last >= oid) {
+                return Err("unordered/overlapping area OID segments".into());
+            }
+            if self.oids.len() >= self.limit {
+                return Err(format!("SQL row limit: compressed link index exceeds {}; result not truncated", self.limit));
+            }
+            self.oids.push(oid);
+        }
+        Ok(())
+    }
     fn visit(
         &mut self,
         tree: &mut MainKey,
@@ -159,17 +188,15 @@ impl Walk {
         let mut previous = lower;
         for entry in node.segments {
             if let Some(child) = entry.left {
-                if intersects(self.area, previous, Some(entry.key)) {
+                if self.intersects(previous, Some(entry.key)) {
                     self.visit(tree, child, depth + 1, previous, Some(entry.key))?;
                 }
             }
-            if entry.key.0 == self.area {
-                append_segment(entry.bytes, &mut self.oids, self.limit)?;
-            }
+            self.append(&entry)?;
             previous = Some(entry.key);
         }
         if let Some(child) = node.right {
-            if intersects(self.area, previous, upper) {
+            if self.intersects(previous, upper) {
                 self.visit(tree, child, depth + 1, previous, upper)?;
             }
         }
@@ -177,7 +204,80 @@ impl Walk {
     }
 }
 
+#[cfg(test)]
+mod oid_range_tests {
+    use super::*;
+
+    fn walk(lower: u32, upper: u32, limit: usize) -> Walk {
+        Walk { index: (0xffff, 1), area: 7, oid_range: Some((lower, upper)), limit,
+            initial_bytes: 0, seen: HashSet::new(), oids: Vec::new() }
+    }
+
+    #[test]
+    fn subtree_bounds_keep_segments_straddling_the_lower_oid() {
+        let w = walk(150, 200, 100);
+        assert!(w.intersects(Some((7, 100)), Some((7, 160))));
+        assert!(w.intersects(None, Some((7, 151))));
+        assert!(!w.intersects(None, Some((7, 150))));
+        assert!(w.intersects(Some((7, 199)), None));
+        assert!(!w.intersects(Some((7, 201)), None));
+        assert!(!w.intersects(Some((8, 1)), None));
+        assert!(!w.intersects(None, Some((6, u32::MAX))));
+    }
+
+    #[test]
+    fn segment_range_filters_deltas_and_limits_matches() {
+        // Native compressed segment: area 7, first OID 100, deltas 40 and 20.
+        let bytes = [7,0,0,0,100,0,0,0,3,40,20];
+        let entry = Segment { key: (7,100), bytes: &bytes, left: None };
+        let mut w = walk(140, 160, 2);
+        w.append(&entry).unwrap();
+        assert_eq!(w.oids, [140,160]);
+        assert!(walk(140,160,1).append(&entry).unwrap_err().contains("row limit"));
+        let mut w = walk(141,159,0);
+        w.append(&entry).unwrap();
+        assert!(w.oids.is_empty());
+        let malformed = Segment { bytes: &bytes[..10], ..entry };
+        assert!(walk(150,200,5).append(&malformed).unwrap_err().contains("truncated"));
+    }
+
+    #[test]
+    #[ignore = "Read-only full-volume check; requires CODEX_TEST_DB4_FILE and CODEX_TEST_AREA"]
+    fn range_seek_equals_filtering_complete_membership_index() {
+        let path = std::env::var("CODEX_TEST_DB4_FILE").unwrap();
+        let area = std::env::var("CODEX_TEST_AREA").unwrap().parse().unwrap();
+        let mut tree = MainKey::open(Path::new(&path)).unwrap();
+        let all = tree.area_candidates(area, 8_000_000).unwrap();
+        assert!(all.len()>1000, "Use a representative populated area");
+        let mut intervals = vec![(0,0),(u32::MAX,u32::MAX),(100,99)];
+        // Exercise both ends, inner segments and multiple B-tree branches.
+        for pos in [0,1,254,255,256,all.len()/3,all.len()/2,all.len()-2,all.len()-1] {
+            let id=all[pos];
+            for radius in [0,1,100,1000] {
+                intervals.push((id.saturating_sub(radius),id.saturating_add(radius)));
+            }
+        }
+        for (lo,hi) in &intervals {
+            let expected = all.iter().copied().filter(|id| (*lo..=*hi).contains(id)).collect::<Vec<_>>();
+            let actual=tree.area_oid_range(area,*lo,*hi,expected.len()).unwrap();
+            assert_eq!(actual,expected,"range {lo}..={hi}");
+        }
+        println!("{} members, {} range comparisons passed",all.len(),intervals.len());
+    }
+    use std::path::Path;
+}
+
 impl MainKey {
+    /// Seek the native area-membership index by (area, first segment OID).
+    pub fn area_oid_range(&mut self, area: u16, lower: u32, upper: u32, limit: usize) -> Result<Vec<u32>, String> {
+        if lower > upper { return Ok(vec![]); }
+        if matches!(u16at(&self.header, 5), 0x611 | 0x612) {
+            // These versions have no area-membership index. Preserve their
+            // existing MainKey/C-prefix path; do not scan the volume bytes.
+            return Ok(self.area_candidates(area, limit)?.into_iter().filter(|id| (lower..=upper).contains(id)).collect());
+        }
+        self.compressed_candidates_range((0xffff, 1), area as u32, limit, Some((lower, upper)))
+    }
     pub fn area_candidates(&mut self, area: u16, limit: usize) -> Result<Vec<u32>, String> {
         let h = self.header;
         if matches!(u16at(&h, 5), 0x611 | 0x612) {
@@ -230,6 +330,15 @@ impl MainKey {
         key: u32,
         limit: usize,
     ) -> Result<Vec<u32>, String> {
+        self.compressed_candidates_range(index, key, limit, None)
+    }
+    fn compressed_candidates_range(
+        &mut self,
+        index: (u16, u16),
+        key: u32,
+        limit: usize,
+        oid_range: Option<(u32, u32)>,
+    ) -> Result<Vec<u32>, String> {
         let h = self.header;
         let version = u16at(&h, 5);
         if version != 0x614 {
@@ -253,6 +362,7 @@ impl MainKey {
         let mut walk = Walk {
             index,
             area: key,
+            oid_range,
             limit,
             initial_bytes: self.bytes,
             seen: HashSet::new(),

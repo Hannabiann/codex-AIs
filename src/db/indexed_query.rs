@@ -402,13 +402,31 @@ impl Db4Engine {
         }
         let scalar_only = predicate.scalar_only();
         let mut result = Vec::new();
+        if scalar_only {
+            self.with_reader(v, |tree| {
+                let mut entries = Vec::with_capacity(candidates.len());
+                for batch in candidates.chunks(1024) {
+                    crate::execution::check()?;
+                    entries.extend(tree.lookup_many(batch)?);
+                }
+                tree.scan_scalar_prefixes(&mut entries, |tree, entry, first| {
+                    let record = tree.record_attributes_from_prefix(entry, Some(first))?.0;
+                    if record.area == area.id && predicate.matches_record(entry.oid, &record) {
+                        result.push(entry.oid);
+                    }
+                    Ok(true)
+                })
+            })?;
+            result.sort_unstable();
+            return Ok(result);
+        }
         for batch in candidates.chunks(1024) {
             self.with_reader(v, |tree| {
                 for entry in tree.lookup_many(batch)? {
                     if entry.block == u32::MAX {
                         continue;
                     }
-                    let record = if scalar_only { tree.record_attributes(entry)?.0 } else { tree.record(entry)? };
+                    let record = tree.record(entry)?;
                     if record.area == area.id && predicate.matches_record(entry.oid, &record) {
                         result.push(entry.oid);
                     }
@@ -573,6 +591,13 @@ impl Db4Engine {
             P::None => vec![],
             P::All => universe()?,
             P::Oid(oid) => vec![*oid],
+            P::OidRange { lower, upper } => {
+                if let Some(ids) = restriction {
+                    ids.iter().copied().filter(|id| (*lower..=*upper).contains(id)).collect()
+                } else {
+                    self.with_reader(v, |tree| tree.area_oid_range(area.id, *lower, *upper, MAX_INDEX_CANDIDATES))?
+                }
+            }
             P::Set {
                 attribute: None,
                 ids,
@@ -588,6 +613,21 @@ impl Db4Engine {
                 }
                 let mut parts = Vec::new();
                 flatten(p, &mut parts);
+                // Merge separated OID bounds before visiting the area index.
+                // Never enumerate all integers in the interval or materialize
+                // each unbounded half of a narrow range independently.
+                let mut oid_bounds: Option<(u32, u32)> = None;
+                for part in &parts {
+                    if let P::OidRange { lower, upper } = part {
+                        oid_bounds = Some(oid_bounds.map_or((*lower, *upper), |(lo, hi)| (lo.max(*lower), hi.min(*upper))));
+                    }
+                }
+                if oid_bounds.is_some_and(|(lo, hi)| lo > hi) { return Ok(vec![]); }
+                let oid_range = oid_bounds.map(|(lower, upper)| P::OidRange { lower, upper });
+                if let Some(range) = &oid_range {
+                    parts.retain(|p| !matches!(p, P::OidRange { .. }));
+                    parts.push(range);
+                }
                 let mut dates = std::collections::BTreeMap::<u16, Vec<_>>::new();
                 let mut timestamps = std::collections::BTreeMap::<u16, Vec<_>>::new();
                 for part in &parts {

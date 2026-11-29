@@ -6,11 +6,13 @@ enum Cell {
     Value(Value),
     Name(String),
     Member(Value, String),
+    Enumerator { keys: Vec<Value>, next: usize },
 }
 impl Cell {
     fn value(&self, runtime: &Runtime<'_>) -> Result<Value, Fault> {
         match self {
             Self::Value(v) => Ok(v.clone()),
+            Self::Enumerator { .. } => Err("compiled iterator used as a value".into()),
             Self::Name(n) => runtime.get(n),
             Self::Member(v, k) => runtime.member(v.clone(), k.clone()),
         }
@@ -43,6 +45,35 @@ fn pop(stack: &mut Vec<Cell>) -> Result<Cell, Fault> {
         .pop()
         .ok_or_else(|| "KS bytecode stack underflow".into())
 }
+enum Completion {
+    Flow(Flow),
+    Jump(usize),
+    Throw(Value, usize),
+}
+#[derive(PartialEq)]
+enum Region { Try, Catch, Finally }
+struct Handler {
+    start: usize,
+    catch: usize,
+    finally: Option<usize>,
+    end: usize,
+    depth: usize,
+    caught_depth: usize,
+    region: Region,
+    pending: Option<Completion>,
+    pending_diagnostic: Option<Rc<String>>,
+    caught_origin: Option<usize>,
+}
+impl Handler {
+    fn contains(&self, pc: usize) -> bool {
+        let (start, end) = match self.region {
+            Region::Try => (self.start, self.catch),
+            Region::Catch => (self.catch, self.finally.unwrap_or(self.end)),
+            Region::Finally => (self.finally.unwrap(), self.end),
+        };
+        (start..end).contains(&pc)
+    }
+}
 impl Runtime<'_> {
     fn compiled_expression(
         &mut self,
@@ -60,28 +91,42 @@ impl Runtime<'_> {
         result
     }
     pub(super) fn compiled(&mut self, program: &Rc<Program>, entry: usize) -> Result<Flow, Fault> {
+        let caught_depth = self.caught.len();
+        let with_depth = self.with_objects.len();
+        let result = self.compiled_inner(program, entry);
+        self.caught.truncate(caught_depth);
+        self.with_objects.truncate(with_depth);
+        result
+    }
+    fn compiled_inner(&mut self, program: &Rc<Program>, entry: usize) -> Result<Flow, Fault> {
         let mut stack: Vec<Cell> = Vec::new();
         let mut pc = entry;
         let mut compound = false;
-        let mut iterations: HashMap<usize, (Vec<Value>, usize)> = HashMap::new();
-        let mut handlers: Vec<(usize, usize, usize)> = Vec::new();
+        let mut handlers: Vec<Handler> = Vec::new();
+        let mut with_regions: Vec<(usize, usize, usize)> = Vec::new();
         let arg = |i| Box::new(Expr::Name(format!("\0compiled{i}")));
         loop {
+            while let Some(&(start, end, depth)) = with_regions.last() {
+                if (start..=end).contains(&pc) { break; }
+                self.with_objects.truncate(depth);
+                with_regions.pop();
+            }
             self.tick()?;
             let i = program
                 .instructions
                 .get(pc)
                 .ok_or("compiled KS fell off program")?;
             pc += 1;
-            let result: Result<Option<Flow>, Fault> = (|| {
+            let result: Result<Option<Completion>, Fault> = (|| {
                 let mut push = None;
                 match i.op {
-                    0 => return Ok(Some(Flow::Next)),
+                    0 => return Ok(Some(Completion::Flow(Flow::Next))),
                     1 => self.write(&i.text)?,
                     2 => stack.push(Cell::Name(i.text.clone())),
-                    3 => push = Some(Value::Number(i.number as f64)),
-                    0x3f => push = Some(Value::Number(i.real)),
-                    4..=8 | 0xc..=0x14 | 0x16..=0x18 => {
+                    3 => push = Some(Value::integer(i.number as i64)),
+                    0x3f => push = Some(Value::real(i.real)),
+                    0x56 => push = Some(Value::integer(i.integer)),
+                    4..=8 | 0xc..=0x14 | 0x16..=0x18 | 0x4c..=0x4f => {
                         let b = pop(&mut stack)?.value(self)?;
                         let target = pop(&mut stack)?;
                         let a = target.value(self)?;
@@ -95,19 +140,25 @@ impl Runtime<'_> {
                             0xd => ">",
                             0xe => "<=",
                             0xf => ">=",
+                            0x10 => "<<",
+                            0x11 => ">>",
+                            0x12 => ">>>",
                             0x13 => "==",
                             0x14 => "!=",
+                            0x16 => "|",
                             0x17 => "&",
+                            0x18 => "^",
+                            0x4c => "instanceof",
+                            0x4d => "in",
+                            0x4e => "===",
+                            0x4f => "!==",
                             _ => {
                                 return Err(
                                     format!("unverified compiled operator {:#x}", i.op).into()
                                 )
                             }
                         };
-                        let value = self.compiled_expression(
-                            vec![a, b],
-                            Expr::Binary(op.into(), arg(0), arg(1)),
-                        )?;
+                        let value = self.binary_values(op, a, b)?;
                         if compound {
                             target.set(self, value.clone(), false)?;
                             compound = false;
@@ -139,31 +190,34 @@ impl Runtime<'_> {
                     0x1a | 0x1b => {
                         let value = pop(&mut stack)?.value(self)?.truth();
                         if value == (i.op == 0x1b) {
-                            pc = program.jump((i.end as i64 + i.number as i64) as usize)?;
+                            return Ok(Some(Completion::Jump(program.jump((i.end as i64 + i.number as i64) as usize)?)));
                         }
                     }
                     0x1d => push = Some(Value::Bool(!pop(&mut stack)?.value(self)?.truth())),
-                    0x1c => {
+                    0x1c | 0x1e | 0x40 => {
                         let value = pop(&mut stack)?.value(self)?;
+                        let op = match i.op { 0x1c => "-", 0x1e => "~", _ => "typeof" };
                         push = Some(
-                            self.compiled_expression(vec![value], Expr::Unary("-".into(), arg(0)))?,
+                            self.compiled_expression(vec![value], Expr::Unary(op.into(), arg(0)))?,
                         );
                     }
-                    0x21 | 0x22 => {
+                    0x1f..=0x22 => {
                         let target = pop(&mut stack)?;
                         let old = target.value(self)?;
+                        let new = self.binary_values("+", old.clone(), Value::integer(if matches!(i.op, 0x1f | 0x21) { 1 } else { -1 }))?;
                         target.set(
                             self,
-                            Value::Number(old.number()? + if i.op == 0x21 { 1.0 } else { -1.0 }),
+                            new.clone(),
                             false,
                         )?;
-                        push = Some(old);
+                        push = Some(if i.op == 0x21 { old } else { new });
                     }
-                    0x23 => pc = program.jump((i.end as i64 + i.number as i64) as usize)?,
-                    0x24 | 0x28 => {}
+                    0x23 => return Ok(Some(Completion::Jump(program.jump((i.end as i64 + i.number as i64) as usize)?))),
+                    0x3d | 0x3e => return Ok(Some(Completion::Jump(program.jump((i.end as i64 - 2 + i.number as i64) as usize)?))),
+                    0x24 | 0x28 | 0x37 => {}
                     0x25 => push = Some(Value::Null),
                     0x26 => push = Some(Value::Bool(i.number != 0)),
-                    0x27 => return Ok(Some(Flow::Return(pop(&mut stack)?.value(self)?))),
+                    0x27 => return Ok(Some(Completion::Flow(Flow::Return(pop(&mut stack)?.value(self)?)))),
                     0x2a | 0x30 => {
                         let mut args = Vec::new();
                         for _ in 0..i.number {
@@ -225,74 +279,98 @@ impl Runtime<'_> {
                         let base = pop(&mut stack)?.value(self)?;
                         stack.push(Cell::Member(base, key));
                     }
-                    0x34 => push = Some(Value::String(i.text.clone())),
-                    0x39 => return Err(Fault::Script(pop(&mut stack)?.value(self)?)),
-                    0x55 => {
-                        // Verified anonymous function without parameters. Its
-                        // body is skipped here and invoked with the closure.
-                        if ![0x29, 0xb, 0xb].into_iter().enumerate().all(|(n, op)| {
-                            program.instructions.get(pc + n).is_some_and(|x| x.op == op)
-                        }) {
-                            return Err("unsupported anonymous compiled function prologue".into());
+                    0x32 => {
+                        let object = match pop(&mut stack)?.value(self)? {
+                            Value::Object(object) | Value::Array(object) => object,
+                            _ => return Err("compiled with requires an object".into()),
+                        };
+                        let mut level = 1;
+                        let mut end = None;
+                        for (at, instruction) in program.instructions.iter().enumerate().skip(pc) {
+                            match instruction.op { 0x32 => level += 1, 0x33 => level -= 1, _ => {} }
+                            if level == 0 { end = Some(at); break; }
                         }
+                        let end = end.ok_or("compiled with without end")?;
+                        with_regions.push((pc, end, self.with_objects.len()));
+                        self.with_objects.push(object);
+                    }
+                    0x33 => {
+                        let (_, _, depth) = with_regions.pop().ok_or("compiled with end without start")?;
+                        self.with_objects.truncate(depth);
+                    }
+                    0x41 => {
+                        push = Some(match pop(&mut stack)? {
+                            Cell::Name(name) => self.eval(&Expr::Unary("delete".into(), Box::new(Expr::Name(name))))?,
+                            Cell::Member(base, key) => self.compiled_expression(vec![base], Expr::Unary("delete".into(),
+                                Box::new(Expr::Member(arg(0), Box::new(Expr::String(key))))))?,
+                            _ => return Err("compiled delete requires a reference".into()),
+                        });
+                    }
+                    0x34 => push = Some(Value::String(i.text.clone())),
+                    0x42 => {
+                        pop(&mut stack)?.value(self)?;
+                        push = Some(Value::Null);
+                    }
+                    0x39 => {
+                        let mut value = pop(&mut stack)?.value(self)?;
+                        let mut origin = pc - 1;
+                        if matches!(value, Value::Null) {
+                            if let Some(caught) = self.caught.last() { value = caught.clone(); }
+                            if let Some(at) = handlers.iter().rev().find_map(|h| h.caught_origin) { origin = at; }
+                        }
+                        return Ok(Some(Completion::Throw(value, origin)));
+                    }
+                    0x55 => {
+                        let (params, body) = program.function_body(pc, true)?;
                         push = Some(self.function(
                             None,
-                            vec![],
-                            Rc::new(vec![Stmt::Compiled(program.clone(), pc + 3)]),
+                            params,
+                            Rc::new(vec![Stmt::Compiled(program.clone(), body)]),
                         ));
                         pc = program.jump((i.end as i64 + i.number as i64) as usize)?;
                     }
                     0x3a => {
-                        if i.offsets[1] != 0 {
-                            return Err("compiled finally requires implementation".into());
-                        }
                         let catch = program.jump(i.at + 12 + i.offsets[0] as usize)?;
+                        let finally = if i.offsets[1] == 0 { None } else {
+                            Some(program.jump(i.at + 16 + i.offsets[1] as usize)?)
+                        };
                         let end = program.jump(i.at + 20 + i.offsets[2] as usize)?;
-                        handlers.push((catch, end, stack.len()));
+                        if !(pc <= catch && catch < end) || finally.is_some_and(|f| f <= catch || f >= end) {
+                            return Err("invalid compiled exception handler bounds".into());
+                        }
+                        handlers.push(Handler { start: pc, catch, finally, end, depth: stack.len(),
+                            caught_depth: self.caught.len(), region: Region::Try, pending: None,
+                            pending_diagnostic: None, caught_origin: None });
                     }
                     0x3b => {
-                        let (_, end, _) = handlers.pop().ok_or("compiled catch without try")?;
-                        pc = end;
+                        let handler = handlers.last().ok_or("compiled catch without try")?;
+                        return Ok(Some(Completion::Jump(handler.end)));
                     }
-                    0x3c => {}
+                    0x3c => {
+                        let handler = handlers.last().ok_or("compiled handler end without try")?;
+                        if handler.region == Region::Finally {
+                            let handler = handlers.pop().unwrap();
+                            self.caught.truncate(handler.caught_depth);
+                            self.diagnostics.fault = handler.pending_diagnostic;
+                            return Ok(Some(handler.pending.unwrap_or(Completion::Jump(handler.end))));
+                        }
+                        return Ok(Some(Completion::Jump(handler.end)));
+                    }
                     0x35 => {
                         let source = pop(&mut stack)?.value(self)?;
                         let target = pop(&mut stack)?;
-                        if !iterations.contains_key(&i.at) {
-                            let mut keys = match source {
-                                Value::List(l) => (0..self.list_ids(&l.borrow())?.len())
-                                    .map(|n| Value::Number(n as f64))
-                                    .collect::<Vec<_>>(),
-                                Value::Array(o) => o
-                                    .borrow()
-                                    .keys()
-                                    .filter(|k| k.as_str() != "length")
-                                    .map(|k| {
-                                        k.parse::<usize>()
-                                            .map(|n| Value::Number(n as f64))
-                                            .unwrap_or_else(|_| Value::String(k.clone()))
-                                    })
-                                    .collect(),
-                                Value::Object(o) | Value::ReadOnlyObject(o) => {
-                                    Self::keys(&o)?.into_iter().map(Value::String).collect()
-                                }
-                                _ => {
-                                    return Err("compiled for-in requires enumerable object".into())
-                                }
-                            };
-                            keys.sort_by(|a, b| match (a, b) {
-                                (Value::Number(a), Value::Number(b)) => a.total_cmp(b),
-                                _ => a.text().cmp(&b.text()),
-                            });
-                            iterations.insert(i.at, (keys, 0));
+                        let cursor = stack.last_mut().ok_or("compiled for-in missing cursor")?;
+                        if matches!(cursor, Cell::Value(Value::Number(Number::Integer(0)))) {
+                            *cursor = Cell::Enumerator { keys: self.enumeration_keys(source)?, next: 0 };
                         }
-                        let (keys, n) = iterations.get_mut(&i.at).unwrap();
-                        if let Some(key) = keys.get(*n) {
+                        let Cell::Enumerator { keys, next } = cursor else {
+                            return Err("invalid compiled for-in cursor".into());
+                        };
+                        if let Some(key) = keys.get(*next) {
                             target.set(self, key.clone(), false)?;
-                            *n += 1;
+                            *next += 1;
                             push = Some(Value::Bool(true));
                         } else {
-                            iterations.remove(&i.at);
                             push = Some(Value::Bool(false));
                         }
                     }
@@ -305,9 +383,9 @@ impl Runtime<'_> {
                 }
                 Ok(None)
             })();
-            match result {
-                Ok(Some(flow)) => return Ok(flow),
-                Ok(None) => {}
+            let completion = match result {
+                Ok(Some(completion)) => completion,
+                Ok(None) => continue,
                 Err(Fault::Host(e)) => {
                     self.diagnostic_bytecode(program, pc - 1, entry);
                     return Err(Fault::Host(format!(
@@ -315,16 +393,51 @@ impl Runtime<'_> {
                         i.at, i.op
                     )))
                 }
-                Err(Fault::Script(value)) => {
-                    if let Some((catch, _, len)) = handlers.pop() {
+                Err(Fault::Script(value)) => Completion::Throw(value, pc - 1),
+            };
+            loop {
+                if let Some(handler) = handlers.last_mut() {
+                    if matches!(&completion, Completion::Jump(target) if handler.contains(*target)) {
+                        if let Completion::Jump(target) = completion { pc = target; }
+                        break;
+                    }
+                    if let Completion::Throw(value, origin) = &completion {
+                        if handler.region == Region::Try {
+                            let value = match value {
+                                Value::String(text) => Value::ScriptException(text.clone()),
+                                value => value.clone(),
+                            };
+                            self.caught.push(value.clone());
+                            handler.region = Region::Catch;
+                            handler.caught_origin = Some(*origin);
+                            stack.truncate(handler.depth);
+                            stack.push(Cell::Value(value));
+                            pc = handler.catch;
+                            self.diagnostics.fault = None;
+                            break;
+                        }
+                    }
+                    if let Some(finally) = handler.finally.filter(|_| handler.region != Region::Finally) {
+                        self.caught.truncate(handler.caught_depth);
+                        handler.region = Region::Finally;
+                        handler.pending = Some(completion);
+                        handler.pending_diagnostic = self.diagnostics.fault.take();
+                        stack.truncate(handler.depth);
+                        pc = finally;
                         self.diagnostics.fault = None;
-                        stack.truncate(len);
-                        stack.push(Cell::Value(value));
-                        pc = catch;
-                    } else {
+                        break;
+                    }
+                    let handler = handlers.pop().unwrap();
+                    self.caught.truncate(handler.caught_depth);
+                    continue;
+                }
+                match completion {
+                    Completion::Flow(flow) => return Ok(flow),
+                    Completion::Jump(target) => { pc = target; break; }
+                    Completion::Throw(value, origin) => {
                         let fault = Fault::Script(value);
                         if self.diagnostic_needed(&fault) {
-                            self.diagnostic_bytecode(program, pc - 1, entry);
+                            self.diagnostic_bytecode(program, origin, entry);
                         }
                         return Err(fault);
                     }

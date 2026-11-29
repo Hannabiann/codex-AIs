@@ -14,7 +14,7 @@ fn config(
                 key.clone(),
                 match value {
                     crate::db::ConfigValue::Text(s) => Value::String(s.clone()),
-                    crate::db::ConfigValue::Integer(n) => Value::Number(*n as f64),
+                    crate::db::ConfigValue::Integer(n) => Value::numeric(*n as f64),
                     crate::db::ConfigValue::Invalid(s) => Value::Unavailable(s.clone()),
                 },
             )
@@ -27,7 +27,7 @@ fn array(values: impl IntoIterator<Item = Value>) -> Value {
         .enumerate()
         .map(|(i, v)| (i.to_string(), v))
         .collect();
-    fields.insert("length".into(), Value::Number(fields.len() as f64));
+    fields.insert("length".into(), Value::numeric(fields.len() as f64));
     Value::Array(Rc::new(RefCell::new(fields)))
 }
 impl Runtime<'_> {
@@ -90,14 +90,14 @@ impl Runtime<'_> {
                     let item=fields.borrow().get(&i.to_string()).ok_or("Find attribute missing")?.text();
                     let (number,name)=item.split_once(';').unwrap_or((&item,""));
                     let attr=number.trim().parse::<u16>().map_err(|_|"Invalid find attribute")?;
-                    if seen.insert((a,attr)){attrs.push(object(HashMap::from([("Name".into(),Value::String(name.trim().into())),("Attr".into(),Value::Number(attr as f64)),("Area".into(),Value::Number(a as f64))])));}
+                    if seen.insert((a,attr)){attrs.push(object(HashMap::from([("Name".into(),Value::String(name.trim().into())),("Attr".into(),Value::numeric(attr as f64)),("Area".into(),Value::numeric(a as f64))])));}
                 }
             }
         }
         let result=array(attrs);
         if let Value::Array(m)=&result {
             let mut m=m.borrow_mut();m.insert("\0enumerate_numeric".into(),Value::Bool(true));
-            m.insert("Area".into(),Value::Number(area.unwrap_or(u16::MAX) as f64));
+            m.insert("Area".into(),Value::numeric(area.unwrap_or(u16::MAX) as f64));
             m.insert("GetLinks".into(),Value::Native("findAttrs.GetLinks".into()));
         }
         Ok(result)
@@ -128,7 +128,7 @@ impl Runtime<'_> {
             ("Name".into(), values[3].clone()),
             ("Conditions".into(), values[4].clone()),
             ("Parent".into(), values[5].clone()),
-            ("Level".into(), Value::Number(level)),
+            ("Level".into(), Value::numeric(level)),
             (
                 "Fields".into(),
                 values.get(6).cloned().unwrap_or(Value::Null),
@@ -136,7 +136,7 @@ impl Runtime<'_> {
         ]));
         pool.borrow_mut().insert(length.to_string(), item.clone());
         pool.borrow_mut()
-            .insert("length".into(), Value::Number((length + 1) as f64));
+            .insert("length".into(), Value::numeric((length + 1) as f64));
         Ok(item)
     }
     fn check_request_key(&self, key: &str) -> Result<(), String> {
@@ -242,7 +242,7 @@ impl Runtime<'_> {
                 );
                 index += 1;
             }
-            volumes.insert("length".into(), Value::Number(index as f64));
+            volumes.insert("length".into(), Value::numeric(index as f64));
             fields.insert("vol".into(), Value::Array(Rc::new(RefCell::new(volumes))));
             object(fields)
         }));
@@ -463,8 +463,8 @@ impl Runtime<'_> {
         // These values describe this HTTP listener, independent of the legacy
         // server's compression and trusted-proxy configuration.
         let listener_globals = object(HashMap::from([
-            ("DeflateLevel".into(), Value::Number(0.0)),
-            ("RealIP".into(), Value::Number(0.0)),
+            ("DeflateLevel".into(), Value::numeric(0.0)),
+            ("RealIP".into(), Value::numeric(0.0)),
         ]));
         directory
             .borrow_mut()
@@ -475,7 +475,7 @@ impl Runtime<'_> {
         if let Some(Value::Application(app)) = self.scopes[0].borrow().get("Application") {
             app.borrow_mut().insert(
                 "CurrentUsers".into(),
-                Value::Number(
+                Value::numeric(
                     request
                         .monitor
                         .as_ref()
@@ -629,10 +629,10 @@ impl Runtime<'_> {
                 ("\0text".into(), Value::String(user.login.clone())),
                 ("Name".into(), Value::String(user.login.clone())),
                 ("FullName".into(), Value::String(user.full_name.clone())),
-                ("LogID".into(), Value::Number(user.oid as f64)),
+                ("LogID".into(), Value::numeric(user.oid as f64)),
                 (
                     "Groups".into(),
-                    array(user.groups.iter().map(|n| Value::Number(*n as f64))),
+                    array(user.groups.iter().map(|n| Value::numeric(*n as f64))),
                 ),
             ]))
         } else {
@@ -677,7 +677,7 @@ impl Runtime<'_> {
             ),
             (
                 "nPath".into(),
-                Value::Number(
+                Value::numeric(
                     request
                         .target
                         .split('?')
@@ -912,7 +912,7 @@ impl Runtime<'_> {
             if let Some(Value::Array(jobs)) = queue.borrow().get("aJobs").cloned() {
                 jobs.borrow_mut().clear();
                 jobs.borrow_mut()
-                    .insert("length".into(), Value::Number(0.0));
+                    .insert("length".into(), Value::numeric(0.0));
             }
         }
     }
@@ -958,7 +958,7 @@ impl Runtime<'_> {
         let fields = self.http_output.borrow();
         let code = match fields.get("Code") {
             None => 200,
-            Some(Value::Number(n)) if n.fract() == 0.0 && *n >= 100.0 && *n <= 599.0 => *n as u16,
+            Some(Value::Number(n)) if n.fract() == 0.0 && *n >= 100.0 && *n <= 599.0 => n.as_f64() as u16,
             _ => return Err("invalid HTTP response code".into()),
         };
         let mut headers = Vec::new();

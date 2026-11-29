@@ -581,6 +581,9 @@ impl Db4Engine {
         use crate::ks::sql::BoundPredicate as Predicate;
         match p {
             Predicate::None => Ok(Vec::new()),
+            Predicate::OidRange { lower, upper } => self.with_reader(v, |tree| {
+                tree.area_oid_range(area.id, *lower, *upper, crate::ks::sql::MAX_INDEX_CANDIDATES)
+            }),
             Predicate::Set {
                 attribute: None,
                 ids,

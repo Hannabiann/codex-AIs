@@ -81,7 +81,7 @@ fn statistics_cache_config_roundtrip_and_races() {
                 Value::RegistryMethod(id, "SetValue".into()),
                 vec![
                     Value::String(name.into()),
-                    Value::Number(1.0),
+                    Value::numeric(1.0),
                     Value::String(text.into()),
                 ],
                 None,
@@ -171,7 +171,7 @@ fn statistics_cache_config_roundtrip_and_races() {
             "SetValue",
             &[
                 Value::String("Other".into()),
-                Value::Number(1.0),
+                Value::numeric(1.0),
                 Value::String("no".into())
             ]
         )
@@ -182,8 +182,8 @@ fn statistics_cache_config_roundtrip_and_races() {
             "SetValue",
             &[
                 Value::String("HTTPPort".into()),
-                Value::Number(4.0),
-                Value::Number(1234.0)
+                Value::numeric(4.0),
+                Value::numeric(1234.0)
             ]
         )
         .unwrap());

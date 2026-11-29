@@ -287,7 +287,7 @@ impl Runtime<'_> {
             .borrow()
             .get("tab")
             .cloned()
-            .unwrap_or(Value::Number(0.0));
+            .unwrap_or(Value::numeric(0.0));
         {
             // The KS global object also contains configuration and functions.
             // Only HTTP form/query parameters belong in a navigation URL.
@@ -329,7 +329,7 @@ impl Runtime<'_> {
             ));
             if parent_id != 0 {
                 let mut p = params.borrow_mut();
-                p.insert("nd".into(), Value::Number(parent_id as f64));
+                p.insert("nd".into(), Value::numeric(parent_id as f64));
                 p.insert("nh".into(), tab.clone());
             }
             let context = ["a0", "intelsearch", "c"]
@@ -362,7 +362,7 @@ impl Runtime<'_> {
                         "listpos".into(),
                         Value::String(format!("{}{nav_index}", if reverse { "-" } else { "" })),
                     );
-                    p.insert("lsz".into(), Value::Number(count as f64));
+                    p.insert("lsz".into(), Value::numeric(count as f64));
                 }
                 let packed_params = super::packing_vars::serialize(&params.borrow())?;
                 let escape = self.get("escape")?;

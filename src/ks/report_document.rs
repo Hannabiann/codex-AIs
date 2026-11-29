@@ -21,7 +21,7 @@ pub(super) fn collection(kind: &str, values: Vec<Value>) -> Value {
     let mut m = HashMap::from([
         ("\0report_collection".into(), Value::String(kind.into())),
         ("\0enumerate_numeric".into(), Value::Bool(true)),
-        ("length".into(), Value::Number(values.len() as f64)),
+        ("length".into(), Value::numeric(values.len() as f64)),
     ]);
     m.extend(
         values
@@ -67,14 +67,14 @@ fn append(target: &Value, value: Value) -> Result<(), Fault> {
         let n = number(&m, "length", 0.0)? as usize;
         let mut m = m.borrow_mut();
         m.insert(n.to_string(), value);
-        m.insert("length".into(), Value::Number(n as f64 + 1.0));
+        m.insert("length".into(), Value::numeric(n as f64 + 1.0));
     }
     Ok(())
 }
 fn text_object(ordered: bool) -> Value {
     object(HashMap::from([
-        ("Type".into(), Value::Number(1.0)),
-        ("Format".into(), Value::Number(0x3000 as f64)),
+        ("Type".into(), Value::numeric(1.0)),
+        ("Format".into(), Value::numeric(0x3000 as f64)),
         (
             "Text".into(),
             if ordered {
@@ -113,7 +113,7 @@ fn clone_part(value: &Value, depth: usize) -> Result<Value, Fault> {
             let mut m = m.borrow_mut();
             m.insert(
                 "Format".into(),
-                source.get("Format").cloned().unwrap_or(Value::Number(0.0)),
+                source.get("Format").cloned().unwrap_or(Value::numeric(0.0)),
             );
             let stream = source.get("Text").ok_or("Report text missing")?;
             let text = match stream {
@@ -139,8 +139,8 @@ fn clone_part(value: &Value, depth: usize) -> Result<Value, Fault> {
                         .get("attributes")
                         .ok_or("Report font attributes missing")?)?;
                     let mut attrs = attrs.borrow().clone();
-                    attrs.insert("start".into(), Value::Number(start));
-                    attrs.insert("count".into(), Value::Number(count));
+                    attrs.insert("start".into(), Value::numeric(start));
+                    attrs.insert("count".into(), Value::numeric(count));
                     ranges.push(object(attrs));
                     start += count;
                 }
@@ -190,11 +190,11 @@ fn clone_part(value: &Value, depth: usize) -> Result<Value, Fault> {
                 rows.push(copied);
             }
             Ok(object(HashMap::from([
-                ("Type".into(), Value::Number(7.0)),
+                ("Type".into(), Value::numeric(7.0)),
                 ("Rows".into(), collection("rows", rows)),
                 (
                     "Format".into(),
-                    source.get("Format").cloned().unwrap_or(Value::Number(0.0)),
+                    source.get("Format").cloned().unwrap_or(Value::numeric(0.0)),
                 ),
             ])))
         }
@@ -208,8 +208,8 @@ impl Runtime<'_> {
                 ("\0report".into(), Value::Bool(true)),
                 ("\0fields".into(), object(HashMap::new())),
                 ("Base".into(), self.database_for(0)?),
-                ("Area".into(), Value::Number(0.0)),
-                ("NumDoc".into(), Value::Number(0.0)),
+                ("Area".into(), Value::numeric(0.0)),
+                ("NumDoc".into(), Value::numeric(0.0)),
             ]))),
             fields: HashMap::new(),
         }))))
@@ -276,7 +276,7 @@ impl Runtime<'_> {
                         _ => true,
                     }),
                     ("InsertTable", []) => object(HashMap::from([
-                        ("Type".into(), Value::Number(7.0)),
+                        ("Type".into(), Value::numeric(7.0)),
                         ("Rows".into(), collection("rows", vec![])),
                     ])),
                     ("Insert", [source]) => clone_part(source, 0)?,
@@ -307,7 +307,7 @@ impl Runtime<'_> {
                     }
                     Ok(n)
                 }
-                Ok(Value::Number(length(&target, 0)? as f64))
+                Ok(Value::numeric(length(&target, 0)? as f64))
             }
             "Add" | "Remove" => {
                 let m = map(&target)?;
@@ -335,7 +335,7 @@ impl Runtime<'_> {
                         m.insert(at.to_string(), value);
                     }
                     m.remove(&(len - 1).to_string());
-                    m.insert("length".into(), Value::Number((len - 1) as f64));
+                    m.insert("length".into(), Value::numeric((len - 1) as f64));
                     Value::Null
                 } else {
                     if args.is_empty() || args.len() > 2 {
@@ -359,7 +359,7 @@ impl Runtime<'_> {
                         m.insert((at + 1).to_string(), value);
                     }
                     m.insert(pos.to_string(), row.clone());
-                    m.insert("length".into(), Value::Number((len + 1) as f64));
+                    m.insert("length".into(), Value::numeric((len + 1) as f64));
                     row
                 };
                 Ok(result)

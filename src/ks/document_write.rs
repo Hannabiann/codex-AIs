@@ -47,16 +47,16 @@ mod test_read_tests {
         let mut runtime=Runtime::new("/test").with_database_host(Reader);
         runtime.document_write_allowed=true;
         let Value::EditDocument(doc)=runtime.new_edit_document_in(7).unwrap() else {panic!()};
-        assert_eq!(runtime.edit_call(doc.clone(),"TestRead",&[Value::Number(1.0)]).unwrap().number().unwrap(),0.0);
+        assert_eq!(runtime.edit_call(doc.clone(),"TestRead",&[Value::numeric(1.0)]).unwrap().number().unwrap(),0.0);
         assert_eq!(runtime.edit_property(doc.clone(),"Name".into()).unwrap().text(),"readable");
         for id in [2.0,3.0] {
-            assert_eq!(runtime.edit_call(doc.clone(),"TestRead",&[Value::Number(id)]).unwrap().number().unwrap(),-1.0);
+            assert_eq!(runtime.edit_call(doc.clone(),"TestRead",&[Value::numeric(id)]).unwrap().number().unwrap(),-1.0);
             assert!(matches!(runtime.edit_property(doc.clone(),"Name".into()).unwrap(),Value::Null));
             assert!(runtime.edit_call(doc.clone(),"Lock",&[]).is_err());
             assert!(runtime.edit_call(doc.clone(),"Write",&[]).is_err());
         }
-        assert!(runtime.edit_call(doc.clone(),"TestRead",&[Value::Number(3.0),Value::Bool(true)]).is_err());
-        assert_eq!(runtime.edit_call(doc,"TestRead",&[Value::Number(1.0)]).unwrap().number().unwrap(),0.0);
+        assert!(runtime.edit_call(doc.clone(),"TestRead",&[Value::numeric(3.0),Value::Bool(true)]).is_err());
+        assert_eq!(runtime.edit_call(doc,"TestRead",&[Value::numeric(1.0)]).unwrap().number().unwrap(),0.0);
     }
 }
 
@@ -206,7 +206,7 @@ fn scalar(kind: u16, value: &Value) -> Result<Data, Fault> {
         1 | 12 => {
             let date = match value {
                 Value::Date(d) => d.borrow().clone(),
-                Value::Number(n) => crate::ks::date::Date::from_number(*n)?,
+                Value::Number(n) => crate::ks::date::Date::from_number(n.as_f64())?,
                 v => crate::ks::date::Date::from_text(&v.text())?,
             };
             let p = date.parts();
@@ -288,8 +288,8 @@ impl Runtime<'_> {
     pub(super) fn edit_property(&self, doc: Edit, key: String) -> Result<Value, Fault> {
         let d = doc.borrow();
         Ok(match key.as_str() {
-            "NumDoc" => Value::Number(d.oid as f64),
-            "Area" => Value::Number(d.area as f64),
+            "NumDoc" => Value::numeric(d.oid as f64),
+            "Area" => Value::numeric(d.area as f64),
             "Locked" => Value::Bool(d.locked),
             "Name" => d
                 .record()
@@ -533,7 +533,7 @@ impl Runtime<'_> {
             return match record {
                 Ok(Some(record)) => {
                     *doc.borrow_mut() = Draft::new(scope, Some(record));
-                    Ok(Value::Number(0.0))
+                    Ok(Value::numeric(0.0))
                 }
                 Ok(None) | Err(_) => {
                     // Retain the requested identity for the native diagnostic
@@ -542,7 +542,7 @@ impl Runtime<'_> {
                     d.oid = oid;
                     d.test_read_failed = true;
                     *doc.borrow_mut() = d;
-                    Ok(Value::Number(-1.0))
+                    Ok(Value::numeric(-1.0))
                 }
             };
         }

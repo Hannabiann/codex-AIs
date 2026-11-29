@@ -214,16 +214,14 @@ impl Db4Engine {
                 crate::execution::check()?;
                 entries.extend(tree.lookup_many(batch)?);
             }
-            entries.sort_unstable_by_key(|entry| (entry.block, entry.oid));
-            for entry in entries {
-                if entry.block == u32::MAX { continue; }
-                let record = tree.record_text_values(entry, attribute)?;
-                if record.area != area { continue; }
+            tree.scan_scalar_prefixes(&mut entries, |tree, entry, first| {
+                let record = tree.record_text_values(entry, attribute, Some(first))?;
+                if record.area != area { return Ok(true); }
                 for value in record.values {
                     if !column.add(entry.oid, super::decode(&value)) { return Ok(false); }
                 }
-            }
-            Ok(true)
+                Ok(true)
+            })
         })?;
         if !admitted { return Ok(None); }
         Ok(Some(column))
