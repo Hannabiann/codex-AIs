@@ -19,6 +19,16 @@ pub enum Comparison {
     Ge,
 }
 impl Comparison {
+    fn reversed(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+        }
+    }
     pub fn accepts(self, c: std::cmp::Ordering) -> bool {
         match self {
             Self::Eq => c.is_eq(),
@@ -158,6 +168,7 @@ pub enum BoundPredicate {
     },
     Not(Box<BoundPredicate>),
     Oid(u32),
+    OidRange { lower: u32, upper: u32 },
     Set {
         attribute: Option<u16>,
         ids: Arc<Vec<u32>>,
@@ -183,10 +194,30 @@ pub enum BoundPredicate {
     Or(Box<BoundPredicate>, Box<BoundPredicate>),
 }
 impl BoundPredicate {
+    fn oid_range(lower: u32, upper: u32) -> Self {
+        if lower > upper { Self::None }
+        else if lower == upper { Self::Oid(lower) }
+        else { Self::OidRange { lower, upper } }
+    }
+    fn oid_interval(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::None => Some((1, 0)),
+            Self::Oid(id) => Some((*id, *id)),
+            Self::OidRange { lower, upper } => Some((*lower, *upper)),
+            _ => None,
+        }
+    }
+    fn and(a: Self, b: Self) -> Self {
+        if let (Some((al, au)), Some((bl, bu))) = (a.oid_interval(), b.oid_interval()) {
+            Self::oid_range(al.max(bl), au.min(bu))
+        } else {
+            Self::And(Box::new(a), Box::new(b))
+        }
+    }
     /// Streams must be decoded for stream predicates (including IS NULL).
     pub(crate) fn scalar_only(&self) -> bool {
         match self {
-            Self::None | Self::All | Self::Oid(_) | Self::Set { .. } | Self::Link { .. } => true,
+            Self::None | Self::All | Self::Oid(_) | Self::OidRange { .. } | Self::Set { .. } | Self::Link { .. } => true,
             Self::Between { kind, .. } | Self::Compare { kind, .. }
             | Self::IsNull { kind, .. } | Self::Text { kind, .. } => matches!(kind, 1 | 2 | 3 | 5 | 12 | 13),
             Self::Not(p) => p.scalar_only(),
@@ -221,6 +252,7 @@ impl BoundPredicate {
     pub fn index_cost(&self) -> u32 {
         match self {
             Self::None | Self::Oid(_) => 0,
+            Self::OidRange { lower, upper } => if upper.saturating_sub(*lower) <= 4096 { 1 } else { 50 },
             Self::Set {
                 attribute: None, ..
             } => 0,
@@ -289,6 +321,7 @@ impl BoundPredicate {
             Self::Not(p) => !p.matches_record(oid, r),
             Self::All => true,
             Self::Oid(expected) => oid == *expected,
+            Self::OidRange { lower, upper } => (*lower..=*upper).contains(&oid),
             Self::Set {
                 attribute: None,
                 ids,
@@ -506,6 +539,18 @@ impl Predicate {
                 value,
                 kind,
             } => {
+                if field.eq_ignore_ascii_case("OID") {
+                    if kind.is_some() { return Err("SQL OID comparison requires an integer".into()); }
+                    let value: u32 = value.parse().map_err(|_| "SQL OID literal invalid")?;
+                    return Ok(match op {
+                        Comparison::Eq => BoundPredicate::Oid(value),
+                        Comparison::Ne => BoundPredicate::Not(Box::new(BoundPredicate::Oid(value))),
+                        Comparison::Ge => BoundPredicate::oid_range(value, u32::MAX),
+                        Comparison::Le => BoundPredicate::oid_range(0, value),
+                        Comparison::Gt => value.checked_add(1).map_or(BoundPredicate::None, |lo| BoundPredicate::oid_range(lo, u32::MAX)),
+                        Comparison::Lt => value.checked_sub(1).map_or(BoundPredicate::None, |hi| BoundPredicate::oid_range(0, hi)),
+                    });
+                }
                 let f = area
                     .fields
                     .values()
@@ -572,15 +617,20 @@ impl Predicate {
                 }
             }
             Self::And(a, b) => {
-                BoundPredicate::And(Box::new(a.bind(area)?), Box::new(b.bind(area)?))
+                BoundPredicate::and(a.bind(area)?, b.bind(area)?)
             }
             Self::Between(a, b) => {
+                let a = a.bind(area)?;
+                let b = b.bind(area)?;
+                if a.oid_interval().is_some() && b.oid_interval().is_some() {
+                    return Ok(BoundPredicate::and(a, b));
+                }
                 let BoundPredicate::Compare {
                     attribute,
                     kind,
                     value: lower,
                     ..
-                } = a.bind(area)?
+                } = a
                 else {
                     return Err("SQL BETWEEN lower comparison required".into());
                 };
@@ -589,7 +639,7 @@ impl Predicate {
                     kind: other_kind,
                     value: upper,
                     ..
-                } = b.bind(area)?
+                } = b
                 else {
                     return Err("SQL BETWEEN upper comparison required".into());
                 };
@@ -704,6 +754,25 @@ impl Parser {
         self.at += 1;
         Ok(t.1.clone())
     }
+    fn field_name(&mut self, area: &str) -> Result<String, String> {
+        let field = self.id()?;
+        if !self.sym('.') { return Ok(field); }
+        if field != area { return Err("SQL qualifier does not match FROM".into()); }
+        self.id()
+    }
+    fn comparison_operator(&mut self) -> Result<Comparison, String> {
+        Ok(if self.sym('=') {
+            Comparison::Eq
+        } else if self.sym('<') {
+            if self.sym('=') { Comparison::Le }
+            else if self.sym('>') { Comparison::Ne }
+            else { Comparison::Lt }
+        } else if self.sym('>') {
+            if self.sym('=') { Comparison::Ge } else { Comparison::Gt }
+        } else {
+            return Err("SQL comparison expected".into());
+        })
+    }
     fn predicate(&mut self, area: &str) -> Result<Predicate, String> {
         let mut p = self.and(area)?;
         while self.kw("OR") {
@@ -769,14 +838,19 @@ impl Parser {
                 return Err("SQL closing parenthesis missing".into());
             }
             p
-        } else {
-            let mut field = self.id()?;
-            if self.sym('.') {
-                if field != area {
-                    return Err("SQL qualifier does not match FROM".into());
-                }
-                field = self.id()?;
+        } else if self.tokens.get(self.at).is_some_and(|t| matches!(t.0, 'n' | '\'')) {
+            let literal = self.tokens[self.at].clone();
+            self.at += 1;
+            let op = self.comparison_operator()?.reversed();
+            let field = self.field_name(area)?;
+            if !field.eq_ignore_ascii_case("OID") {
+                return Err("SQL constant-left comparison requires OID".into());
             }
+            // Normalize N < OID to OID > N before binding. This keeps the
+            // existing OID lookup/range path, literal checks and overflow rules.
+            Self::scalar_comparison(field, op, &literal)?
+        } else {
+            let field = self.field_name(area)?;
             if self.kw("IS") {
                 let negated = self.kw("NOT");
                 if !self.kw("NULL") {
@@ -842,9 +916,6 @@ impl Parser {
                     p
                 });
             }
-            if negated {
-                return Err("SQL NOT requires IN".into());
-            }
             if self.kw("BETWEEN") {
                 let lower = self.comparison_literal(field.clone(), Comparison::Ge)?;
                 if !self.kw("AND") {
@@ -852,30 +923,16 @@ impl Parser {
                 }
                 let upper = self.comparison_literal(field, Comparison::Le)?;
                 self.depth -= 1;
-                return Ok(Predicate::Between(Box::new(lower), Box::new(upper)));
+                let p = Predicate::Between(Box::new(lower), Box::new(upper));
+                return Ok(if negated { Predicate::Not(Box::new(p)) } else { p });
+            }
+            if negated {
+                return Err("SQL NOT requires IN or BETWEEN".into());
             }
             if self.kw("LIKE") {
                 self.literal_predicate(field, true)?
             } else {
-                let op = if self.sym('=') {
-                    Comparison::Eq
-                } else if self.sym('<') {
-                    if self.sym('=') {
-                        Comparison::Le
-                    } else if self.sym('>') {
-                        Comparison::Ne
-                    } else {
-                        Comparison::Lt
-                    }
-                } else if self.sym('>') {
-                    if self.sym('=') {
-                        Comparison::Ge
-                    } else {
-                        Comparison::Gt
-                    }
-                } else {
-                    return Err("SQL comparison expected".into());
-                };
+                let op = self.comparison_operator()?;
                 self.comparison_literal(field, op)?
             }
         };
@@ -885,6 +942,9 @@ impl Parser {
     fn literal_predicate(&mut self, field: String, like: bool) -> Result<Predicate, String> {
         let t = self.tokens.get(self.at).ok_or("SQL literal missing")?;
         self.at += 1;
+        Self::literal_value(field, t, like)
+    }
+    fn literal_value(field: String, t: &Token, like: bool) -> Result<Predicate, String> {
         Ok(if t.0 == 'n' && !like {
             Predicate::Link {
                 field,
@@ -933,23 +993,23 @@ impl Parser {
                 kind: Some(kind),
             });
         }
+        let t = self.tokens.get(self.at).ok_or("SQL comparison literal missing")?;
+        self.at += 1;
+        Self::scalar_comparison(field, op, t)
+    }
+    fn scalar_comparison(field: String, op: Comparison, t: &Token) -> Result<Predicate, String> {
         if matches!(op, Comparison::Eq | Comparison::Ne) {
-            let p = self.literal_predicate(field, false)?;
+            let p = Self::literal_value(field, t, false)?;
             return Ok(if op == Comparison::Ne {
                 Predicate::Not(Box::new(p))
             } else {
                 p
             });
         }
-        let t = self
-            .tokens
-            .get(self.at)
-            .ok_or("SQL comparison literal missing")?;
         if !matches!(t.0, '\'' | 'n') {
             return Err("SQL comparison literal expected".into());
         }
         let value = t.1.clone();
-        self.at += 1;
         Ok(Predicate::Compare {
             field,
             op,
@@ -1026,6 +1086,102 @@ pub fn parse(sql: &str) -> Result<Select, String> {
         ));
     }
     Ok(query)
+}
+
+#[cfg(test)]
+mod oid_range_tests {
+    use super::*;
+
+    fn bind(condition: &str) -> Result<BoundPredicate, String> {
+        let area = crate::db::schema::Area {
+            id: 1, flags: 0, name: "Docs".into(), fields: Default::default(),
+        };
+        parse(&format!("SELECT OID FROM Docs WHERE {condition}"))?.predicate.bind(&area)
+    }
+
+    #[test]
+    fn constant_left_oid_comparisons_match_integer_relations() {
+        let record = crate::db::fields::Record { area: 1, flags: 0, fields: Default::default() };
+        let relations: [(&str, fn(u32,u32)->bool); 6] = [
+            ("=", |a,b| a==b), ("<>", |a,b| a!=b),
+            ("<", |a,b| a<b), ("<=", |a,b| a<=b),
+            (">", |a,b| a>b), (">=", |a,b| a>=b),
+        ];
+        for value in [0, 1, 100, u32::MAX-1, u32::MAX] {
+            for (op, expected) in relations {
+                let bound = bind(&format!("{value} {op} OID")).unwrap();
+                for oid in [0, 1, 99, 100, 101, u32::MAX-1, u32::MAX] {
+                    assert_eq!(bound.matches_record(oid, &record), expected(value,oid), "{value} {op} {oid}");
+                }
+            }
+        }
+        assert_eq!(bind("100 = OID").unwrap().oid_candidates(), Some(vec![100]));
+        assert!(matches!(bind("-1 = OID").unwrap(), BoundPredicate::Oid(u32::MAX)));
+    }
+
+    #[test]
+    fn constant_left_oid_uses_the_existing_plan_and_qualifier_rules() {
+        for (left,right) in [
+            ("100 < oid", "OID > 100"),
+            ("100 <= \"Docs\".OID", "OID >= 100"),
+            ("'100' > Docs.\"OID\"", "OID < '100'"),
+            ("'100' = OID", "OID = '100'"),
+            ("100 <> OID", "OID <> 100"),
+            ("100 <= OID AND 200 >= OID", "OID >= 100 AND OID <= 200"),
+            ("NOT (100 > OID) OR 200 = OID", "NOT (OID < 100) OR OID = 200"),
+            ("OID IN (99,100,101) AND 100 > OID", "OID IN (99,100,101) AND OID < 100"),
+        ] {
+            assert_eq!(format!("{:?}",bind(left).unwrap()),format!("{:?}",bind(right).unwrap()),"{left}");
+        }
+        for invalid in ["100 > Other.OID", "100 > Docs.Name", "100 > 200", "100 > OID > 1",
+            "100 > OID junk", "100 > OID; DELETE FROM Docs", "4294967296 > OID", "1.5 < OID",
+            "'abc' < OID", "'100 OR 1=1' = OID", "100 <", "100 BETWEEN OID AND 200"] {
+            assert!(bind(invalid).is_err(),"{invalid}");
+        }
+    }
+
+    #[test]
+    fn oid_bounds_are_inclusive_and_do_not_overflow() {
+        for (condition, expected) in [
+            ("OID>=100 AND OID<=200", (100, 200)),
+            ("oid>99 AND oid<201", (100, 200)),
+            ("OID BETWEEN 100 AND 200", (100, 200)),
+            ("OID>=100 AND OID<=100", (100, 100)),
+            ("OID BETWEEN 100 AND 100", (100, 100)),
+            ("OID>=0", (0, u32::MAX)),
+            ("OID<=4294967295", (0, u32::MAX)),
+            ("OID>4294967294", (u32::MAX, u32::MAX)),
+            ("OID<1", (0, 0)),
+        ] {
+            assert_eq!(bind(condition).unwrap().oid_interval(), Some(expected), "{condition}");
+        }
+        for condition in ["OID<0", "OID>4294967295", "OID BETWEEN 200 AND 100",
+            "OID>100 AND OID<101", "OID=100 AND OID>100"] {
+            assert!(matches!(bind(condition).unwrap(), BoundPredicate::None), "{condition}");
+        }
+        for condition in ["OID>4294967296", "OID>1.5", "OID>'abc'", "OID>{d '2026-01-01'}"] {
+            assert!(bind(condition).is_err(), "{condition}");
+        }
+    }
+
+    #[test]
+    fn oid_ranges_preserve_boolean_semantics() {
+        // No physical OID field is required in the area's schema or the record.
+        let record = crate::db::fields::Record { area: 1, flags: 0, fields: Default::default() };
+        let samples = [0, 99, 100, 101, 109, 110, 150, 190, 191, 199, 200, 201, u32::MAX];
+        for (condition, expected) in [
+            ("OID>=100 AND OID<=200", samples.map(|n| (100..=200).contains(&n))),
+            ("OID BETWEEN 100 AND 200 AND OID NOT BETWEEN 110 AND 190",
+                samples.map(|n| (100..=200).contains(&n) && !(110..=190).contains(&n))),
+            ("(OID>=100 AND OID<=110) OR (OID>=190 AND OID<=200)",
+                samples.map(|n| (100..=110).contains(&n) || (190..=200).contains(&n))),
+            ("OID IN (100,150,200) AND OID>100 AND OID<200", samples.map(|n| n==150)),
+        ] {
+            let bound = bind(condition).unwrap();
+            assert!(bound.scalar_only());
+            assert_eq!(samples.map(|n| bound.matches_record(n, &record)), expected, "{condition}");
+        }
+    }
 }
 
 #[cfg(test)]

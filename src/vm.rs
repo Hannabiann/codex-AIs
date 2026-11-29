@@ -390,8 +390,7 @@ impl Sessions {
         object: &str,
     ) -> Result<Vec<u8>, VmError> {
         let runtime = self.runtimes.get_mut(&dir.path).unwrap();
-        if (object == "raspred_settings" || object.eq_ignore_ascii_case("Raspred_Del_Auto"))
-            && record.source().is_none_or(|s| s.is_empty())
+        if record.code().is_some() && record.source().is_none_or(|s| s.is_empty())
         {
             let ast = ks::compiled::parse(
                 record

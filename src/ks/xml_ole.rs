@@ -143,7 +143,7 @@ impl ParseError {
     }
     fn value(&self) -> Value {
         Value::ReadOnlyObject(Rc::new(RefCell::new(HashMap::from([
-            ("errorCode".into(), Value::Number(self.code as i32 as f64)),
+            ("errorCode".into(), Value::numeric(self.code as i32 as f64)),
             ("reason".into(), Value::String(self.reason.clone())),
         ]))))
     }
@@ -463,14 +463,14 @@ pub(super) fn member(object: &Handle, key: &str) -> Result<Value, Fault> {
             "validateOnParse" => Ok(Value::Bool(doc.validate_on_parse)),
             "async" => Ok(Value::Bool(doc.asynchronous)),
             "resolveExternals" => Ok(Value::Bool(false)),
-            "readyState" => Ok(Value::Number(if doc.parsed.is_some() { 4.0 } else { 0.0 })),
+            "readyState" => Ok(Value::numeric(if doc.parsed.is_some() { 4.0 } else { 0.0 })),
             "loadXML" | "validate" | "setProperty" | "getProperty" => {
                 Ok(Value::XmlMethod(object.clone(), key.into()))
             }
             _ => Err(format!("MSXML document member {key} is not implemented").into()),
         },
         XmlObject::Schemas(entries) => match key {
-            "length" => Ok(Value::Number(entries.len() as f64)),
+            "length" => Ok(Value::numeric(entries.len() as f64)),
             "add" | "get" | "remove" | "namespaceURI" => {
                 Ok(Value::XmlMethod(object.clone(), key.into()))
             }

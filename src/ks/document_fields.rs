@@ -52,7 +52,7 @@ impl Field {
         // stored as strings must not be silently converted to floating point.
         match (&self.data().value, self.data().wire_type) {
             (DbValue::String(bytes), 2 | 3) => Ok(Value::String(crate::db::decode(bytes))),
-            (DbValue::Integer(oid), 5) => Ok(Value::Number(*oid as i32 as f64)),
+            (DbValue::Integer(oid), 5) => Ok(Value::numeric(*oid as i32 as f64)),
             (DbValue::Decimal(bytes),13) => Ok(Value::Decimal(super::decimal::Decimal::from_native(bytes)?)),
             (DbValue::Binary { data, kind, .. }, 8 | 14) if *kind != Some(3) => Ok(super::InputStream::value(data)),
             (DbValue::Date(bytes), 1) => {
@@ -154,12 +154,12 @@ impl Runtime<'_> {
             return Err("Document.Attr expects [attribute[, checkLinks[, nativeType]]]".into());
         }
         let record = Rc::new(self.read_document(oid, scope)?);
-        let key = args.first().cloned().unwrap_or(Value::Number(65535.0));
+        let key = args.first().cloned().unwrap_or(Value::numeric(65535.0));
         if let Value::Number(n) = key {
             let tab = self
                 .form_tabs
                 .borrow()
-                .get(&(scope, oid, n as u16))
+                .get(&(scope, oid, n.as_f64() as u16))
                 .cloned();
             if let Some(tab) = tab.filter(|t| t.kind != "text") {
                 return self.tab_field(&tab);

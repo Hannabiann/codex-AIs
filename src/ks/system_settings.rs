@@ -43,9 +43,10 @@ impl Runtime<'_> {
         {
             return Ok(false);
         }
-        let [Value::String(name), Value::Number(1.0), Value::String(value)] = values else {
+        let [Value::String(name), Value::Number(kind), Value::String(value)] = values else {
             return Ok(false);
         };
+        if *kind != 1.0 { return Ok(false); }
         const NAME: &str = "Дата последнего успешного экспорта";
         const KEY: &str = "SOFTWARE\\Kodeks\\Web\\Настройки\\Обмен с БРАС";
         if name != NAME {
@@ -155,7 +156,7 @@ impl Runtime<'_> {
                     continue;
                 }
                 let v = if e.kind == "REG_DWORD" {
-                    Value::Number(e.value.parse::<i32>().map_err(|_| "invalid REG_DWORD")? as f64)
+                    Value::numeric(e.value.parse::<i32>().map_err(|_| "invalid REG_DWORD")? as f64)
                 } else {
                     Value::String(e.value.clone())
                 };

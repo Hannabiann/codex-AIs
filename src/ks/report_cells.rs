@@ -100,13 +100,13 @@ impl Runtime<'_> {
             return Err("font range outside text".into());
         }
         let mut run = attributes.borrow().clone();
-        run.insert("start".into(), Value::Number(start));
-        run.insert("count".into(), Value::Number(count));
+        run.insert("start".into(), Value::numeric(start));
+        run.insert("count".into(), Value::numeric(count));
         let mut object = object.borrow_mut();
         let runs = object.entry("\0font_ranges".into()).or_insert_with(|| {
             Value::Array(Rc::new(RefCell::new(HashMap::from([(
                 "length".into(),
-                Value::Number(0.0),
+                Value::numeric(0.0),
             )]))))
         });
         let Value::Array(runs) = runs else {
@@ -118,7 +118,7 @@ impl Runtime<'_> {
             return Err("text font range limit".into());
         }
         runs.insert(n.to_string(), Value::Object(Rc::new(RefCell::new(run))));
-        runs.insert("length".into(), Value::Number(n as f64 + 1.0));
+        runs.insert("length".into(), Value::numeric(n as f64 + 1.0));
         Ok(Value::Null)
     }
 }

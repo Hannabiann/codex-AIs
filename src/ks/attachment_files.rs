@@ -212,6 +212,6 @@ impl Runtime<'_> {
             ("move", [_, source, target]) => { std::fs::rename(get(source)?,get(target)?).map_err(|e|e.to_string())?; }
             _ => return Err("Shell.Execute supports only registration attachment copy, move and empty-directory removal".into()),
         }
-        Ok(Value::Number(0.0))
+        Ok(Value::numeric(0.0))
     }
 }

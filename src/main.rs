@@ -260,7 +260,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if matches!(command, "--help" | "-h" | "help") {
-        println!("codex-AIs [serve|inspect|extract VOLUME OBJECT source|code OUTPUT]\nDefault: serve. KODEKS_DATA_DIR selects the data directory.\nDiagnostic: diagnose [URL] (default /20a/); KODEKS_TRACE=1 traces library loads\nInspection: audit-ks VOLUME_PATH | inspect-schema VOLUME_PATH [AREA]\nSource commands: check-ks FILE [utf8|cp1251] | run-ks FILE [utf8|cp1251]\nIndexed commands: lookup-oid VOLUME_PATH OID | extract-oid VOLUME OID OUTPUT\nDocument commands: preview-oid VOLUME_PATH OID OUTPUT.html | inspect-oid VOLUME_PATH OID | export-attr VOLUME_PATH OID ATTR_ID WIRE_TYPE raw|metadata|rtf OUTPUT");
+        println!("codex-AIs [serve|inspect|extract VOLUME OBJECT source|code OUTPUT]\nDefault: serve. KODEKS_DATA_DIR selects the data directory.\nDiagnostic: diagnose [URL] (default /20a/); KODEKS_TRACE=1 traces library loads\nInspection: audit-ks VOLUME_PATH | audit-ks-code VOLUME_PATH [EXPORT_DIRECTORY] | inspect-schema VOLUME_PATH [AREA]\nSource commands: check-ks FILE [utf8|cp1251] | run-ks FILE [utf8|cp1251]\nBytecode commands: check-ks-code FILE | run-ks-code FILE\nIndexed commands: lookup-oid VOLUME_PATH OID | extract-oid VOLUME OID OUTPUT\nDocument commands: preview-oid VOLUME_PATH OID OUTPUT.html | inspect-oid VOLUME_PATH OID | export-attr VOLUME_PATH OID ATTR_ID WIRE_TYPE raw|metadata|rtf OUTPUT");
         return Ok(());
     }
     if command == "preview-oid" {
@@ -300,6 +300,40 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        return Ok(());
+    }
+    if command == "audit-ks-code" {
+        if !(3..=4).contains(&args.len()) {
+            return Err("usage: audit-ks-code VOLUME_PATH [EXPORT_DIRECTORY]".into());
+        }
+        let path = std::path::Path::new(&args[2]);
+        let entries = db::mainkey::MainKey::open(path)
+            .map_err(std::io::Error::other)?
+            .entries(usize::MAX)
+            .map_err(std::io::Error::other)?;
+        let export = args.get(3).map(std::path::Path::new);
+        if let Some(dir) = export { std::fs::create_dir_all(dir)?; }
+        let (mut parsed, mut failed) = (0, 0);
+        for entry in entries.into_iter().filter(|e| e.block != u32::MAX) {
+            let Some(record) = db::read_file_oid(path, entry.oid).map_err(std::io::Error::other)? else { continue; };
+            for (index, field) in record.fields.iter().enumerate() {
+                let db::fields::Value::Binary { data, kind: Some(3), .. } = &field.value else { continue; };
+                if let Some(dir) = export {
+                    use std::io::Write;
+                    let name = format!("{}-{}-{}-{index}.ksbc", record.area, entry.oid, field.id);
+                    std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(name))?.write_all(data)?;
+                }
+                match ks::compiled::parse(data) {
+                    Ok(_) => parsed += 1,
+                    Err(error) => {
+                        failed += 1;
+                        println!("OID {} area {} field {}: {}", entry.oid, record.area, field.id, error);
+                    }
+                }
+            }
+        }
+        println!("KS bytecode audit: {parsed} parsed, {failed} failures");
+        if failed > 0 { return Err("KS bytecode audit has failures".into()); }
         return Ok(());
     }
     if command == "audit-ks" {
@@ -396,6 +430,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             None => println!("OID {oid}: absent or deleted"),
         }
         println!("Index reads: {}, bytes: {}", index.reads, index.bytes);
+        return Ok(());
+    }
+    if matches!(command, "check-ks-code" | "run-ks-code") {
+        if args.len() != 3 {
+            return Err("usage: check-ks-code|run-ks-code BYTECODE_FILE".into());
+        }
+        let ast = ks::compiled::parse(&std::fs::read(&args[2])?)
+            .map_err(std::io::Error::other)?;
+        if command == "check-ks-code" {
+            println!("KS bytecode parsed: {} top-level statements", ast.len());
+        } else {
+            print!("{}", ks::runtime::Runtime::new("/test")
+                .run(&ast).map_err(std::io::Error::other)?);
+        }
         return Ok(());
     }
     if command == "check-ks" || command == "run-ks" {

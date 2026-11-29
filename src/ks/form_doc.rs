@@ -201,7 +201,7 @@ fn array(values: Vec<Value>) -> Value {
         .enumerate()
         .map(|(i, v)| (i.to_string(), v))
         .collect();
-    m.insert("length".into(), Value::Number(n as f64));
+    m.insert("length".into(), Value::numeric(n as f64));
     Value::Array(Rc::new(RefCell::new(m)))
 }
 impl Runtime<'_> {
@@ -324,7 +324,7 @@ impl Runtime<'_> {
                 }
                 if values[0].text() != "context-count" { return Ok(Value::Null); }
                 let count = self.rich_html(&field)?.matches("<A NAME=\"C").count();
-                Ok(object([("value".into(), Value::Number(count as f64))]))
+                Ok(object([("value".into(), Value::numeric(count as f64))]))
             }
             "setContextDecor" if kind == "KodeksFormatHTMLWriter" => {
                 if values.len() != 6 {
@@ -630,7 +630,7 @@ impl Runtime<'_> {
                 "abstract".into(),
                 Value::DocumentMethod(oid, scope, "\0abstract".into()),
             ),
-            ("\0definition".into(), Value::Number(form_oid as f64)),
+            ("\0definition".into(), Value::numeric(form_oid as f64)),
             ("holder".into(), array(tabs)),
             ("reserved".into(), object([])),
             ("\0type".into(), Value::String("HashFormDoc".into())),
@@ -679,9 +679,9 @@ impl Runtime<'_> {
                 tab.oid,
                 tab.scope,
                 &[
-                    Value::Number(tab.attr as f64),
+                    Value::numeric(tab.attr as f64),
                     Value::Bool(false),
-                    Value::Number(4.0),
+                    Value::numeric(4.0),
                 ],
             );
         }

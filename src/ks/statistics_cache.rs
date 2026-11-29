@@ -112,7 +112,7 @@ impl Runtime<'_> {
             ) {
                 return Ok(false);
             }
-            let kind = match *kind {
+            let kind = match kind.as_f64() {
                 1.0 => "REG_SZ",
                 4.0 => "REG_DWORD",
                 _ => return Err("Unsupported registry cache value type".into()),

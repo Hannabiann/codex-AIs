@@ -30,7 +30,7 @@ pub enum Expr {
     Name(String),
     String(String),
     Regex(String, String),
-    Number(f64),
+    Number(super::number::Number),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
     Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
@@ -79,7 +79,7 @@ pub enum Stmt {
     Throw(Expr),
     Rethrow,
     Try(Box<Stmt>, Option<Catch>, Option<Box<Stmt>>),
-    Switch(Expr, Vec<(Option<Expr>, Vec<Stmt>)>),
+    Switch(Expr, Vec<Stmt>, Vec<(Option<Expr>, Vec<Stmt>)>),
     Template(Vec<Part>),
     Synchronized(Box<Stmt>),
 }
@@ -449,7 +449,7 @@ impl Parser {
             || self.end()
             || self.is("}")
             || self.newline()
-            || ["else", "break", "continue", "case", "default"]
+            || ["else", "break", "continue", "case", "default", "var"]
                 .iter()
                 .any(|s| self.is(s))
         {
@@ -473,7 +473,7 @@ impl Parser {
         // Native KS accepts `function f(); { ... }` (UnlockDoc).
         // Require an explicit block: do not turn a prototype into a function
         // that consumes the following unrelated statement.
-        if self.is(";") && self.tokens.get(self.at + 1).is_some_and(|t| &self.source[t.start..t.end] == "{") {
+        if self.is(";") && self.tokens.get(self.at + 1).is_some_and(|t| matches!(&t.kind, Kind::Sym(s) if s == "{")) {
             self.at += 1;
         }
         let b = if self.is("{") {
@@ -735,6 +735,12 @@ impl Parser {
         if self.eat("switch") {
             let e = self.paren()?;
             self.want("{")?;
+            // KS executes this prelude after the selector and before matching
+            // cases. Unlike JavaScript, it permits statements before a label.
+            let mut prelude = Vec::new();
+            while !self.is("case") && !self.is("default") && !self.is("}") && !self.end() {
+                prelude.push(self.stmt()?);
+            }
             let mut cases = Vec::new();
             while !self.eat("}") {
                 let c = if self.eat("case") {
@@ -750,7 +756,7 @@ impl Parser {
                 }
                 cases.push((c, body));
             }
-            return Ok(Stmt::Switch(e, cases));
+            return Ok(Stmt::Switch(e, prelude, cases));
         }
         let e = self.expr(0)?;
         self.semi()?;
@@ -776,13 +782,8 @@ impl Parser {
                 }
                 Expr::String(s)
             }
-            Kind::Number(s) => Expr::Number(if s.starts_with("0x") || s.starts_with("0X") {
-                u64::from_str_radix(&s[2..], 16)
-                    .map(|n| n as f64)
-                    .map_err(|_| self.err("bad number"))?
-            } else {
-                s.parse().map_err(|_| self.err("bad number"))?
-            }),
+            Kind::Number(s) => Expr::Number(super::number::Number::literal(&s)
+                .map_err(|e| self.err(e))?),
             Kind::Regex(pattern, flags) => Expr::Regex(pattern, flags),
             Kind::Word(s) if s == "function" => {
                 let name = if self.is("(") {
@@ -935,10 +936,13 @@ impl Parser {
                 lhs = Expr::Conditional(Box::new(lhs), Box::new(a), Box::new(b));
                 continue;
             }
-            let op = match &self.tokens[self.at].kind {
+            let mut op = match &self.tokens[self.at].kind {
                 Kind::Sym(s) | Kind::Word(s) => s.clone(),
                 _ => break,
             };
+            // The 5.3 compiler spells this keyword with a capital O. Newer
+            // stored KS sources also use the JavaScript spelling.
+            if op == "instanceOf" { op = "instanceof".into(); }
             let prec = match op.as_str() {
                 "," => 1,
                 "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="

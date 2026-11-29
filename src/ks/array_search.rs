@@ -9,22 +9,16 @@ use std::{
 struct NumericIndex {
     owner: Weak<RefCell<HashMap<String, Value>>>,
     len: usize,
-    first: HashMap<i32, usize>,
+    first: HashMap<i64, usize>,
 }
 #[derive(Default)]
 pub(super) struct NumericSearchCache {
     entries: HashMap<usize, NumericIndex>,
     keys: usize,
 }
-fn integer_value(v: &Value) -> Option<i32> {
+fn integer_value(v: &Value) -> Option<i64> {
     match v {
-        Value::Number(n)
-            if n.is_finite()
-                && n.fract() == 0.0
-                && (i32::MIN as f64..=i32::MAX as f64).contains(n) =>
-        {
-            Some(*n as i32)
-        }
+        Value::Number(n) => n.integer(),
         _ => None,
     }
 }
@@ -67,7 +61,7 @@ impl NumericSearchCache {
         self.keys += entry.first.len() - before;
         entry.len += values.len();
     }
-    fn find(&mut self, array: &Object, len: usize, needle: i32) -> Option<Option<usize>> {
+    fn find(&mut self, array: &Object, len: usize, needle: i64) -> Option<Option<usize>> {
         let id = Rc::as_ptr(array) as usize;
         if let Some(entry) = self.entries.get(&id) {
             if entry.len == len
@@ -125,7 +119,7 @@ impl Runtime<'_> {
         // ScriptArrayObject 0066a962: integer needles compare the integer
         // payload; other needles compare string representations. Extra
         // arguments are ignored by the native one-argument operation.
-        let integer = matches!(needle,Value::Number(n) if n.is_finite()&&n.fract()==0.0&&(i32::MIN as f64..=i32::MAX as f64).contains(n));
+        let integer = integer_value(needle).is_some();
         match needle {
             Value::Number(_) => {}
             Value::String(_) => {}
@@ -140,14 +134,14 @@ impl Runtime<'_> {
         // cannot match a nonzero integer. Keep the lowest canonical index.
         if let Value::Number(n) = needle {
             if integer && *n != 0.0 {
-                if let Some(found) = self.numeric_arrays.find(&array, len, *n as i32) {
-                    return Ok(found.map_or(Value::Null, |i| Value::Number(i as f64)));
+                if let Some(found) = self.numeric_arrays.find(&array, len, n.integer().unwrap()) {
+                    return Ok(found.map_or(Value::Null, |i| Value::numeric(i as f64)));
                 }
                 let mut first: Option<usize> = None;
                 for (key, value) in map.iter() {
                     self.tick()?;
                     let same = match value {
-                        Value::Number(v) => v == n,
+                        Value::Number(v) => v.strict_equal(*n),
                         Value::Bool(v) => u8::from(*v) as f64 == *n,
                         _ => false,
                     };
@@ -157,7 +151,7 @@ impl Runtime<'_> {
                         }
                     }
                 }
-                return Ok(first.map_or(Value::Null, |i| Value::Number(i as f64)));
+                return Ok(first.map_or(Value::Null, |i| Value::numeric(i as f64)));
             }
         }
         for i in 0..len {
@@ -165,7 +159,7 @@ impl Runtime<'_> {
             let item = map.get(&i.to_string()).unwrap_or(&Value::Null);
             let found =
                 match (needle, item) {
-                    (Value::Number(a), Value::Number(b)) if integer => a == b,
+                    (Value::Number(a), Value::Number(b)) if integer => a.strict_equal(*b),
                     (Value::Number(a), Value::Bool(b)) if integer => *a == u8::from(*b) as f64,
                     (Value::Number(a), Value::Null) if integer => *a == 0.0,
                     (Value::Number(_), _) if integer => false,
@@ -193,7 +187,7 @@ impl Runtime<'_> {
                     ),
                 };
             if found {
-                return Ok(Value::Number(i as f64));
+                return Ok(Value::numeric(i as f64));
             }
         }
         Ok(Value::Null)

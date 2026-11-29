@@ -8,3 +8,4 @@ Cargo.lock text eol=lf
 *.ps1 text eol=crlf
 *.png binary
 docs/licenses/** -text whitespace=-blank-at-eof
+*.ksbc binary
