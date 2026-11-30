@@ -2,6 +2,187 @@ use super::*;
 include!("language_cases.rs");
 include!("numeric_cases.rs");
 include!("bytecode_cases.rs");
+include!("compatibility_cases.rs");
+include!("finally_cases.rs");
+
+#[test]
+fn source_and_bytecode_execute_share_context_and_unwind() {
+    for compiled in [false, true] {
+        for explicit in [false, true] {
+            let mut runtime = Runtime::new("/test");
+            let object = Rc::new(RefCell::new(HashMap::new()));
+            let context = explicit.then(|| Value::Object(object.clone()));
+            let source = "var answer=41;function result(){return answer+1;}return result();";
+            let ast = if compiled {
+                crate::ks::compiled::parse(&crate::ks::compiler::compile(source).unwrap()).unwrap()
+            } else { parser::parse(source).unwrap() };
+            let result = runtime.execute_in_context(context.clone(), |r| r.list(&ast)).unwrap();
+            assert!(equal(&result, &Value::integer(42)), "compiled={compiled}, explicit={explicit}");
+            let answer = if explicit { object.borrow().get("answer").cloned().unwrap() }
+                else { runtime.get("answer").unwrap() };
+            assert!(equal(&answer, &Value::integer(41)));
+            let error_source = "throw 'expected';";
+            let ast = if compiled {
+                crate::ks::compiled::parse(&crate::ks::compiler::compile(error_source).unwrap()).unwrap()
+            } else { parser::parse(error_source).unwrap() };
+            assert!(runtime.execute_in_context(context, |r| r.list(&ast)).is_err());
+            assert_eq!(runtime.include_depth, 0);
+            assert_eq!(runtime.scopes.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn single_trailing_parenthesis_in_direct_case_expression_matches_native() {
+    for (source,expected) in [
+        ("function f(){switch(3){case 3:Output().PrintS('A'));break;}Output().PrintS('B');}f();","AB"),
+        ("switch(1){case 1:var x=2;x++);Output().PrintS(x);break;}","3"),
+    ] {
+        assert_eq!(Runtime::new("/test").run(&parser::parse(source).unwrap()).unwrap(),expected);
+        let code=crate::ks::compiler::compile(source).unwrap();
+        assert_eq!(Runtime::new("/test").run(&crate::ks::compiled::parse(&code).unwrap()).unwrap(),expected);
+    }
+    for source in ["Output().PrintS('A'));", "var x=3);", "function f(){Output().PrintS('A'));}",
+        "switch(1){case 1:Output().PrintS('A')));break;}", "switch(1){case 1:var x=3);break;}",
+        "switch(1){case 1:{Output().PrintS('A'));}break;}", "switch(1){case 1:if(true)Output().PrintS('A'));break;}"] {
+        assert!(parser::parse(source).is_err(),"{source}");
+    }
+}
+
+#[test]
+fn emitted_bytecode_matches_native_language_references() {
+    let mut failures=Vec::new();
+    for &(name,source,expected,_) in COMPATIBILITY_CASES.iter().chain(FINALLY_STRING_CASES).chain(NUMBER_CASES).chain(CASES).chain(BYTECODE_CASES) {
+        let result=crate::ks::compiler::compile(source).and_then(|b|crate::ks::compiled::parse(&b)).and_then(|a|{let mut rt=Runtime::new("/test");rt.set_instruction_limit(1_000_000);rt.run(&a)});
+        if result.as_deref()!=Ok(expected){failures.push(format!("{name}: {result:?}, expected {expected:?}"));}
+    }
+    assert!(failures.is_empty(),"{}",failures.join("\n"));
+}
+
+#[test]
+fn preview_stream_does_not_require_postal_report_mode() {
+    for preview in [false, true] {
+        let (sender, mut receiver) = crate::server::streaming::channel();
+        let mut runtime = Runtime::new("/test");
+        runtime.enable_report_stream(sender, preview);
+        let body = runtime.render(&parser::parse("Output().PrintS('preview');").unwrap()).unwrap();
+        if preview {
+            assert!(body.is_empty());
+            assert!(matches!(receiver.try_recv().unwrap(), crate::server::streaming::Event::Start(_)));
+            assert!(matches!(receiver.try_recv().unwrap(), crate::server::streaming::Event::Data(b) if b==b"preview"));
+        } else {
+            assert_eq!(body, "preview");
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn finally_and_string_source_match_kodweb_53() {
+    let mut failures = Vec::new();
+    for &(name, source, expected, _) in FINALLY_STRING_CASES {
+        let ast = parser::parse_named(source, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let actual = Runtime::new("/test").run(&ast);
+        if actual.as_deref() != Ok(expected) { failures.push(format!("{name}: {actual:?}, expected {expected:?}")); }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn finally_and_string_bytecode_match_kodweb_53() {
+    let mut failures = Vec::new();
+    for &(name, _, expected, code) in FINALLY_STRING_CASES {
+        let ast = crate::ks::compiled::parse(code).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let actual = Runtime::new("/test").run(&ast);
+        if actual.as_deref() != Ok(expected) { failures.push(format!("{name}: {actual:?}, expected {expected:?}")); }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn nonlocal_finally_return_restores_call_state_without_error_diagnostic() {
+    for name in ["fin_return_parent", "fin_return_caller_finally", "fin_return_sideeffects", "fin_two_returns_parent"] {
+        let (_, source, expected, code) = FINALLY_STRING_CASES.iter().find(|c| c.0 == name).unwrap();
+        for ast in [parser::parse_named(source, name).unwrap(), crate::ks::compiled::parse(code).unwrap()] {
+            let mut runtime = Runtime::new("/test");
+            runtime.profile_functions = true;
+            assert_eq!(runtime.render(&ast).unwrap(), *expected, "{name}");
+            assert_eq!(runtime.scopes.len(), 1, "{name}");
+            assert!(runtime.call_arguments.is_empty() && runtime.with_objects.is_empty() && runtime.caught.is_empty(), "{name}");
+            assert!(runtime.function_children.is_empty() && runtime.diagnostics.frames.is_empty(), "{name}");
+            assert!(runtime.diagnostics.fault.is_none(), "{name}");
+            assert_eq!(runtime.render(&parser::parse("function after(x){return x+1;}Output().PrintS(after(4));").unwrap()).unwrap(), "5");
+        }
+    }
+}
+
+#[test]
+fn finally_cannot_replace_budget_failure_with_a_nonlocal_return() {
+    let (_, source, _, code) = FINALLY_STRING_CASES.iter().find(|c| c.0 == "fin_return_caller_finally").unwrap();
+    for ast in [parser::parse_named(source, "budget").unwrap(), crate::ks::compiled::parse(code).unwrap()] {
+        let mut complete = Runtime::new("/test");
+        complete.render(&ast).unwrap();
+        for limit in 1..complete.steps {
+            let mut runtime = Runtime::new("/test");
+            runtime.set_instruction_limit(limit);
+            assert!(runtime.render(&ast).unwrap_err().contains("budget exceeded"), "limit {limit}");
+            assert_eq!(runtime.scopes.len(), 1);
+            assert!(runtime.call_arguments.is_empty() && runtime.caught.is_empty());
+        }
+    }
+}
+
+#[test]
+fn nonlocal_empty_return_uses_no_content_without_replacing_explicit_status() {
+    let (_, source, _, code) = FINALLY_STRING_CASES.iter().find(|c| c.0 == "fin_return_nested_catch").unwrap();
+    for ast in [parser::parse_named(source, "empty return").unwrap(), crate::ks::compiled::parse(code).unwrap()] {
+        for explicit in [None, Some(202)] {
+            let mut runtime = Runtime::new("/test");
+            if let Some(code) = explicit { runtime.http_output.borrow_mut().insert("Code".into(), Value::integer(code)); }
+            assert_eq!(runtime.render(&ast).unwrap(), "");
+            assert_eq!(runtime.response_headers().unwrap().0, explicit.unwrap_or(204) as u16);
+        }
+    }
+}
+
+#[test]
+fn compatibility_034_source_matches_kodweb_53() {
+    for &(name, source, expected, _) in COMPATIBILITY_CASES {
+        // Named-source parsing also preserves the diagnostic wrappers used by
+        // production libraries, not just the unlocated CLI representation.
+        let ast = parser::parse_named(source, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(Runtime::new("/test").run(&ast).unwrap_or_else(|e| panic!("{name}: {e}")), expected, "{name}");
+    }
+}
+
+#[test]
+fn compatibility_034_bytecode_matches_kodweb_53() {
+    for &(name, _, expected, code) in COMPATIBILITY_CASES {
+        let ast = crate::ks::compiled::parse(code).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(Runtime::new("/test").run(&ast).unwrap_or_else(|e| panic!("{name}: {e}")), expected, "{name}");
+    }
+}
+
+#[test]
+fn sparse_array_enumeration_does_not_allocate_all_positions() {
+    let source = "var a=new Array();a[4294967293]=1;for(var k in a){Output().PrintS(k);break;}";
+    assert_eq!(Runtime::new("/test").run(&parser::parse(source).unwrap()).unwrap(), "0");
+}
+
+#[test]
+fn native_boolean_text_keeps_json_boolean_tokens() {
+    let source = "Output().PrintS(true,'|',KJSON.stringify(true),'|',KJSON.stringify(false));";
+    assert_eq!(Runtime::new("/test").run(&parser::parse(source).unwrap()).unwrap(), "True|true|false");
+}
+
+#[test]
+fn named_function_binding_still_rejects_unknown_instructions() {
+    let mut code = COMPATIBILITY_CASES.iter().find(|c| c.0 == "named_loop").unwrap().3.to_vec();
+    // Own fixture: offset 0xe0 is the alternative 0x2d argument discard.
+    assert_eq!(&code[0xe6..0xe8], &0x2du16.to_le_bytes());
+    code[0xe6..0xe8].copy_from_slice(&0x25u16.to_le_bytes());
+    assert!(crate::ks::compiled::parse(&code).unwrap_err().contains("argument binding"));
+}
 
 #[test]
 fn remaining_bytecode_matches_kodweb_53() {
@@ -14,9 +195,6 @@ fn remaining_bytecode_matches_kodweb_53() {
 #[test]
 fn remaining_bytecode_source_matches_kodweb_53() {
     for &(name, source, expected, _) in BYTECODE_CASES {
-        // Native named nested functions are global bytecode declarations;
-        // the source interpreter retains lexical closures.
-        if name == "local_capture" { continue; }
         let ast = parser::parse(source).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(Runtime::new("/test").run(&ast).unwrap_or_else(|e| panic!("{name}: {e}")), expected, "{name}");
     }

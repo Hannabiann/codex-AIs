@@ -208,6 +208,56 @@ impl Walk {
 mod oid_range_tests {
     use super::*;
 
+    fn pair_fixture(cycle: bool) -> MainKey {
+        let mut image = vec![0; 4096];
+        image[..4].copy_from_slice(b"DB40");
+        image[5..7].copy_from_slice(&0x614u16.to_le_bytes());
+        image[19..21].copy_from_slice(&128u16.to_le_bytes());
+        image[21..23].copy_from_slice(&1u16.to_le_bytes());
+        image[417..421].copy_from_slice(&10u32.to_le_bytes());
+        image[421] = b'K'; image[430..432].copy_from_slice(&0xffffu16.to_le_bytes());
+        let geometry = MainKey::from_image(std::sync::Arc::new(image.clone())).unwrap();
+        let mut put = |block, rows: &[(u32, &[u32])], children: Option<&[u32]>| {
+            let mut bytes = Vec::new();
+            for n in [3u16, 7, rows.len() as u16] { bytes.extend(n.to_le_bytes()); }
+            bytes.push(u8::from(children.is_some()));
+            let base = 7 + rows.len() * 2;
+            bytes.resize(base, 0);
+            for (i, (key, ids)) in rows.iter().enumerate() {
+                if let Some(c) = children { bytes.extend(c[i].to_le_bytes()); }
+                bytes.extend(key.to_le_bytes()); bytes.extend(ids[0].to_le_bytes()); bytes.push(ids.len() as u8);
+                for w in ids.windows(2) { assert!(w[1]-w[0]<128); bytes.push((w[1]-w[0]) as u8); }
+                let end = (bytes.len()-base) as u16;
+                bytes[7+i*2..9+i*2].copy_from_slice(&end.to_le_bytes());
+            }
+            if let Some(c) = children { bytes.extend(c[rows.len()].to_le_bytes()); }
+            let at = geometry.offset(block) as usize;
+            image[at..at+4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            image[at+4] = b'L'; image[at+7..at+7+bytes.len()].copy_from_slice(&bytes);
+        };
+        put(2, &[(2, &[10])], Some(&[if cycle { 2 } else { 3 }, 4]));
+        put(3, &[(1, &[100,120])], None);
+        put(4, &[(2, &[20]), (3, &[50,60])], None);
+        let mut tree = MainKey::from_image(std::sync::Arc::new(image)).unwrap();
+        let mut directory = tree.directory.to_vec();
+        directory.extend([0u8,0]); directory.extend(2u32.to_le_bytes());
+        directory.extend(7u16.to_le_bytes()); directory.extend(3u16.to_le_bytes());
+        tree.directory = directory.into();
+        tree
+    }
+
+    #[test]
+    fn complete_link_index_matches_point_probes_and_rejects_cycles() {
+        let mut tree = pair_fixture(false);
+        let pairs = tree.link_pairs(7,3).unwrap().unwrap();
+        assert_eq!(pairs, vec![(1,100),(1,120),(2,10),(2,20),(3,50),(3,60)]);
+        for key in [0,1,2,3,4,u32::MAX] {
+            let expected = pairs.iter().filter(|p|p.0==key).map(|p|p.1).collect::<Vec<_>>();
+            assert_eq!(tree.link_candidates(7,3,key,100).unwrap(), expected);
+        }
+        assert!(pair_fixture(true).link_pairs(7,3).unwrap_err().contains("cycle"));
+    }
+
     fn walk(lower: u32, upper: u32, limit: usize) -> Walk {
         Walk { index: (0xffff, 1), area: 7, oid_range: Some((lower, upper)), limit,
             initial_bytes: 0, seen: HashSet::new(), oids: Vec::new() }
@@ -268,6 +318,43 @@ mod oid_range_tests {
 }
 
 impl MainKey {
+    /// Enumerate a complete native type-5 index for a large read-only graph.
+    /// Reuse its delta decoder and subtree bounds; no document bodies needed.
+    pub(in crate::db) fn link_pairs(&mut self, area: u16, attr: u16) -> Result<Option<Vec<(u32, u32)>>, String> {
+        if u16at(&self.header, 5) != 0x614 { return Ok(None); }
+        let mut root = None;
+        if self.directory.len() % 10 != 0 { return Err("invalid index directory size".into()); }
+        for entry in self.directory.chunks_exact(10) {
+            if u16at(entry, 6) == area && u16at(entry, 8) == attr {
+                if root.replace(u32at(entry, 2)).is_some() { return Err("duplicate compressed link index root".into()); }
+            }
+        }
+        let root = root.ok_or("compressed link index root missing")?;
+        fn visit(tree: &mut MainKey, id: u32, index: (u16,u16), depth: usize,
+            lower: Option<Key>, upper: Option<Key>, seen: &mut HashSet<u32>, out: &mut Vec<(u32,u32)>) -> Result<(), String> {
+            crate::execution::check()?;
+            if depth >= 32 || !seen.insert(id) { return Err("compressed link index depth/cycle".into()); }
+            let bytes = tree.block(id, b'L', 1024 * 1024)?;
+            let node = node(&bytes, lower, upper, index)?;
+            let mut previous = lower;
+            for entry in node.segments {
+                if let Some(child) = entry.left { visit(tree, child, index, depth + 1, previous, Some(entry.key), seen, out)?; }
+                let mut ids = Vec::new();
+                append_segment(entry.bytes, &mut ids, 255)?;
+                for oid in ids {
+                    let pair = (entry.key.0, oid);
+                    if out.last().is_some_and(|last| *last >= pair) { return Err("unordered/overlapping link pairs".into()); }
+                    out.push(pair);
+                }
+                previous = Some(entry.key);
+            }
+            if let Some(child) = node.right { visit(tree, child, index, depth + 1, previous, upper, seen, out)?; }
+            Ok(())
+        }
+        let mut pairs = Vec::new();
+        if root != 0 { visit(self, root, (area,attr), 0, None, None, &mut HashSet::new(), &mut pairs)?; }
+        Ok(Some(pairs))
+    }
     /// Seek the native area-membership index by (area, first segment OID).
     pub fn area_oid_range(&mut self, area: u16, lower: u32, upper: u32, limit: usize) -> Result<Vec<u32>, String> {
         if lower > upper { return Ok(vec![]); }

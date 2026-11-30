@@ -2,6 +2,82 @@
 //! the restored object together, so a failed import cannot lose the old object.
 use super::*;
 
+pub(crate) fn executable(area: u16) -> bool {
+    matches!(area, 900 | 901 | 1002 | 1010)
+}
+/// Compile all executable source fields before touching the destination file.
+/// A bytecode-only snapshot keeps its code; it must pass the structural decoder.
+pub(crate) fn prepare(record: &Record) -> Result<Record, String> {
+    if !executable(record.area) {
+        return Ok(record.clone());
+    }
+    let attrs: &[u16] = match record.area {
+        1002 => &[7],
+        1010 => &[3],
+        _ => &[3, 7],
+    };
+    let mut fields = record.fields.to_vec();
+    for &id in attrs {
+        let sources: Vec<_> = fields
+            .iter()
+            .filter_map(|f| match &f.value {
+                Value::Text(s) | Value::TextWithMetadata { data: s, .. } if f.id == id => {
+                    Some(s.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if sources.len() > 1 {
+            return Err(format!(
+                "KOD: несколько исходных текстов KS в атрибуте {id}"
+            ));
+        }
+        if let Some(source) = sources.first() {
+            let code = crate::ks::compiler::compile(&crate::db::decode(source))
+                .map_err(|e| format!("KOD, атрибут {id}: {e}"))?;
+            fields.retain(|f| {
+                !(f.id == id && matches!(f.value, Value::Binary { kind: Some(k), .. } if k==id))
+            });
+            fields.push(Field {
+                id,
+                wire_type: 8,
+                value: Value::Binary {
+                    data: code,
+                    kind: Some(id),
+                    file: None,
+                },
+            });
+        } else {
+            let codes: Vec<_> = fields
+                .iter()
+                .filter_map(|f| match &f.value {
+                    Value::Binary {
+                        data,
+                        kind: Some(k),
+                        ..
+                    } if f.id == id && *k==id => Some(data),
+                    _ => None,
+                })
+                .collect();
+            if codes.len() > 1 {
+                return Err(format!("KOD: несколько программ KS в атрибуте {id}"));
+            }
+            if let Some(code) = codes.first() {
+                crate::ks::compiled::validate(code)?;
+            }
+        }
+    }
+    // A structural form without a script is valid too; native Compile is a no-op.
+    let mut result = Record {
+        area: record.area,
+        flags: record.flags,
+        fields: fields.into(),
+    };
+    canonicalize(&mut result);
+    encode_record(&result)?;
+    Ok(result)
+}
+
 /// Native file wrapper used by mp_kodReadDocument (not a DB4 volume).
 pub(crate) fn decode_file(bytes: &[u8]) -> Result<Record, String> {
     if bytes.get(..4) != Some(&123456789u32.to_le_bytes()) {
@@ -97,6 +173,9 @@ fn inspect(reader: &mut crate::db::mainkey::MainKey, record: &Record) -> Result<
     ids.dedup();
     let mut names = Vec::new();
     for id in ids {
+        if record.area == 1002 && id != oid {
+            continue;
+        }
         crate::execution::check()?;
         let Some(entry) = reader.lookup(id)? else {
             continue;
@@ -135,16 +214,20 @@ pub(crate) fn import_batch(
     let mut names = std::collections::HashSet::new();
     for r in records {
         encode_record(r)?;
-        if matches!(r.area, 1002 | 1010) {
-            return Err("Импорт исполняемых KS пока не поддерживается".into());
+        if prepare(r)? != *r {
+            return Err("KOD: исполняемый объект не подготовлен к записи".into());
         }
         if !identities.insert(r.integer(1024).ok_or("KOD identity missing")?)
             || !names.insert((
                 r.area,
-                r.string(1)
-                    .map(crate::db::decode)
-                    .unwrap_or_default()
-                    .to_lowercase(),
+                if r.area == 1002 {
+                    r.integer(1024).unwrap().to_string()
+                } else {
+                    r.string(1)
+                        .map(crate::db::decode)
+                        .unwrap_or_default()
+                        .to_lowercase()
+                },
             ))
         {
             return Err("В выбранных файлах повторяется номер или наименование объекта".into());
@@ -209,6 +292,8 @@ pub(crate) fn import_batch(
 }
 
 pub(crate) fn import(path: &Path, record: &Record) -> Result<(), String> {
+    let prepared = prepare(record)?;
+    let record = &prepared;
     encode_record(record)?;
     let oid = record.integer(1024).ok_or("KOD identity missing")?;
     let name = record
@@ -239,6 +324,9 @@ pub(crate) fn import(path: &Path, record: &Record) -> Result<(), String> {
     };
     let mut same = Vec::new();
     for id in candidates {
+        if record.area == 1002 && id != oid {
+            continue;
+        }
         let Some(entry) = reader.lookup(id)? else {
             continue;
         };
@@ -293,7 +381,9 @@ pub(crate) fn import_by_oid(path: &Path, record: &Record) -> Result<(), String> 
             _ => None,
         }
     };
-    if current.as_ref() == Some(record) { return Ok(()); }
+    if current.as_ref() == Some(record) {
+        return Ok(());
+    }
     commit(path, record, current.as_ref())
 }
 
@@ -307,15 +397,129 @@ pub(crate) fn supports_case_target(path: &Path) -> Result<bool, String> {
     let _read = open_guard()?;
     let index = crate::db::mainkey::MainKey::open(path)?;
     let (header, directory) = index.writer_parts();
-    if u16at(&header, 5) == 0x612 { return Ok(false); }
+    if u16at(&header, 5) == 0x612 {
+        return Ok(false);
+    }
     let schema = crate::db::schema::Schema::read(path)?;
     for item in directory.chunks_exact(10) {
-        if u32at(item, 2) == 0 { continue; }
+        if u32at(item, 2) == 0 {
+            continue;
+        }
         let (area, attr) = (u16at(item, 6), u16at(item, 8));
         if (area, attr) == (65535, 2)
-            || schema.areas.get(&area).and_then(|a| a.fields.get(&attr)).is_some_and(|f| f.kind == 4) {
+            || schema
+                .areas
+                .get(&area)
+                .and_then(|a| a.fields.get(&attr))
+                .is_some_and(|f| f.kind == 4)
+        {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn source_record(area: u16, id: u16, source: &str) -> Record {
+        Record {
+            area,
+            flags: 0,
+            fields: vec![
+                Field {
+                    id: 1,
+                    wire_type: 2,
+                    value: Value::String(b"Own test form".to_vec()),
+                },
+                Field {
+                    id: 1024,
+                    wire_type: 5,
+                    value: Value::Integer(934900123),
+                },
+                Field {
+                    id,
+                    wire_type: 4,
+                    value: plain_text(source.as_bytes().to_vec()).unwrap(),
+                },
+            ]
+            .into(),
+        }
+    }
+    #[test]
+    fn executable_kod_compiles_before_publication_and_is_idempotent() {
+        for (area, id) in [(900, 3), (900, 7), (901, 3), (1002, 7), (1010, 3)] {
+            let original = source_record(
+                area,
+                id,
+                "function f(a){return a*2;}Output().PrintS(f(21));",
+            );
+            let prepared = prepare(&original).unwrap();
+            assert_eq!(original.fields.len(), 3);
+            assert_eq!(prepared, prepare(&prepared).unwrap());
+            let code = prepared
+                .fields
+                .iter()
+                .find_map(|f| match &f.value {
+                    Value::Binary {
+                        data,
+                        kind: Some(k),
+                        ..
+                    } if f.id == id && *k==id => Some(data),
+                    _ => None,
+                })
+                .unwrap();
+            let ast = crate::ks::compiled::parse(code).unwrap();
+            assert_eq!(
+                crate::ks::runtime::Runtime::new("/test").run(&ast).unwrap(),
+                "42"
+            );
+        }
+    }
+    #[test]
+    fn invalid_source_cannot_fall_back_to_stale_code() {
+        let mut record = source_record(1002, 7, "function broken( {");
+        let mut fields = record.fields.to_vec();
+        fields.push(Field {
+            id: 7,
+            wire_type: 8,
+            value: Value::Binary {
+                data: crate::ks::compiler::compile("Output().PrintS(1);").unwrap(),
+                kind: Some(7),
+                file: None,
+            },
+        });
+        record.fields = fields.into();
+        assert!(prepare(&record).is_err());
+    }
+    #[test]
+    fn bytecode_only_kod_validates_and_preserves_bytes() {
+        let original = prepare(&source_record(
+            1002,
+            7,
+            "try{throw 'x';}catch(e){Output().PrintS(e);}",
+        ))
+        .unwrap();
+        let mut record = original.clone();
+        record.fields = record
+            .fields
+            .iter()
+            .filter(|f| f.wire_type != 4)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        assert_eq!(prepare(&record).unwrap(), record);
+        let mut fields = record.fields.to_vec();
+        let field = fields.iter_mut().find(|f| f.wire_type == 8).unwrap();
+        if let Value::Binary { data, .. } = &mut field.value {
+            data.truncate(data.len() - 8);
+        }
+        record.fields = fields.into();
+        assert!(prepare(&record).is_err());
+    }
+    #[test]
+    fn ordinary_kod_text_is_not_executable() {
+        let record = source_record(7341, 7, "This is document text, not valid KS.");
+        assert_eq!(prepare(&record).unwrap(), record);
+    }
 }

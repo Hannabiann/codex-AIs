@@ -41,6 +41,9 @@ pub fn cancelled() -> bool {
     CURRENT.with(|s| s.borrow().as_ref().is_some_and(|c| c.cancelled()))
 }
 pub fn check() -> Result<(), String> {
+    if CRITICAL.with(|c| c.get() == 0) {
+        crate::db::writer::cascade::check_recovery()?;
+    }
     if CRITICAL.with(|c| c.get() == 0) && cancelled() {
         Err("Запрос отменён: клиент отключился".into())
     } else {

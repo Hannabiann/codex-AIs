@@ -114,6 +114,26 @@ struct Function {
     env: Vec<Object>,
     name: Option<String>,
     properties: Object,
+    local_assignments: bool,
+}
+#[derive(Clone)]
+enum Enumeration {
+    Keys(std::vec::IntoIter<Value>),
+    Array { object: Object, next: usize },
+}
+impl Enumeration {
+    fn next(&mut self) -> Option<Value> {
+        match self {
+            Self::Keys(keys) => keys.next(),
+            Self::Array { object, next } => {
+                let length = object.borrow().get("length").and_then(|v| v.number().ok()).unwrap_or(0.0) as usize;
+                if *next >= length { return None; }
+                let key = Value::integer(*next as i64);
+                *next += 1;
+                Some(key)
+            }
+        }
+    }
 }
 #[derive(Debug)]
 struct TempDocument {
@@ -311,7 +331,7 @@ impl Value {
             Self::FilePath(s) => s.borrow().clone(),
             Self::Null => "".into(),
             Self::Xml(_) => "[object OLEobject]".into(),
-            Self::Bool(b) => b.to_string(),
+            Self::Bool(b) => if *b { "True" } else { "False" }.into(),
             Self::Number(Number::Integer(n)) => n.to_string(),
             Self::Number(Number::Real(n)) => native_number_text(*n),
             Self::Decimal(n) => n.text(),
@@ -368,6 +388,9 @@ impl Value {
 enum Fault {
     Script(Value),
     Host(String),
+    // Native KS can retain a pending try-return when finally returns again,
+    // unwinding an additional call. This is control flow, not a catchable error.
+    Return(Value, usize),
 }
 impl From<String> for Fault {
     fn from(s: String) -> Self {
@@ -384,6 +407,7 @@ impl std::fmt::Display for Fault {
         match self {
             Self::Script(v) => write!(f, "KS throw: {}", v.text()),
             Self::Host(s) => f.write_str(s),
+            Self::Return(_, _) => f.write_str("KS return outside execution boundary"),
         }
     }
 }
@@ -440,6 +464,7 @@ pub struct Runtime<'a> {
     pub(crate) settings_revision: String,
     documents: Option<Documents<'a>>,
     data_root: Option<String>,
+    preview_request: Option<crate::deletion_preview::Request>,
     log_root: Option<std::path::PathBuf>,
     opener: Option<Opener<'a>>,
     closure_cells: RefCell<Vec<std::rc::Weak<RefCell<HashMap<String, Value>>>>>,
@@ -524,6 +549,7 @@ impl<'a> Runtime<'a> {
             settings_revision: String::new(),
             documents: None,
             data_root: None,
+            preview_request: None,
             log_root: crate::runtime_logs::configured_root(),
             opener: None,
             closure_cells: RefCell::new(Vec::new()),
@@ -698,6 +724,39 @@ impl<'a> Runtime<'a> {
             .insert(key, (structure.clone(), value.clone()));
         Ok(value)
     }
+    fn deletion_preview(&mut self, args: &[Value]) -> Result<Value, Fault> {
+        let [Value::Document(oid, scope), Value::Bool(cascade), Value::Bool(all), Value::Bool(table)] = args else {
+            return Err("__codex_DeletePreview expects document and three flags".into());
+        };
+        let request = self.preview_request.clone();
+        let cached = request.as_ref().filter(|r|!r.token.is_empty());
+        let mut html = String::new();
+        let ids = if *table && cached.is_some() {
+            let request = cached.unwrap();
+            if let Some(job) = request.job().filter(|j| j.oid==*oid && j.scope==*scope && j.cascade==*cascade && j.all==*all) {
+                let (ids,controls) = job.page(request); html=controls; ids
+            } else {
+                html="<tr><td colspan=4>Срок хранения предварительного списка истёк или параметры изменились. Снимите и снова установите галку «Дополнительная информация», чтобы построить список заново.</td></tr>".into();
+                Vec::new()
+            }
+        } else {
+            if *table { self.write(&format!("<tr id=\"codex-preview-building-{oid}\"><td colspan=\"4\">Подготавливается полный список связанных объектов…</td></tr>"))?; }
+            let host = self.dbhost.as_ref().ok_or("Deletion preview requires database")?.borrow();
+            let Some(ids) = host.deletion_preview(*scope,*oid,*cascade,*all)? else { return Ok(Value::Null); };
+            if *table && ids.len()>1000 {
+                let request = request.as_ref().ok_or("Authenticated preview request is absent")?;
+                let job = request.save(ids,*oid,*scope,*cascade,*all)?;
+                let (ids,controls) = job.page(request); html=controls; ids
+            } else { ids }
+        };
+        if *table { self.write(&format!("<script>(function(){{var p=document.getElementById('codex-preview-building-{oid}');if(p)p.remove();}})();</script>"))?; }
+        if !html.is_empty() { self.write(&html)?; }
+        self.dbhost.as_ref().ok_or("Deletion preview requires database")?.borrow().prepare_cursor(*scope,&ids)?;
+        let count=ids.len();
+        let mut values: HashMap<_,_> = ids.into_iter().enumerate().map(|(i,id)|(i.to_string(),Value::numeric(id as f64))).collect();
+        values.insert("length".into(),Value::numeric(count as f64));
+        Ok(Value::Array(Rc::new(RefCell::new(values))))
+    }
     pub fn with_schema(self, schema: &crate::db::schema::Schema) -> Self {
         if let Value::Object(o) = &self.scopes[0].borrow()["this"] {
             let db = Self::database(schema, 0);
@@ -839,8 +898,9 @@ impl<'a> Runtime<'a> {
     fn load_inner(&mut self, source: &str) -> Result<(), Fault> {
         let name = if self.startup_registry_defaults { format!("{}/startup", self.path) } else { "dynamic KS".into() };
         let ast = self.parse_cached_named(source, &name)?;
-        match self.list(&ast)? {
-            Flow::Next | Flow::Return(_) => Ok(()),
+        match self.list(&ast) {
+            Ok(Flow::Next | Flow::Return(_)) | Err(Fault::Return(..)) => Ok(()),
+            Err(error) => Err(error),
             _ => Err("break/continue outside loop".into()),
         }
     }
@@ -852,7 +912,7 @@ impl<'a> Runtime<'a> {
             }
             Expr::Member(b, k) => {
                 let obj = self.eval(b)?;
-                let key = self.eval(k)?.text();
+                let key = Self::property_key(&obj, self.eval(k)?);
                 self.assign_member(obj, key, v)
             }
             _ => Err("invalid assignment target".into()),
@@ -906,8 +966,8 @@ impl<'a> Runtime<'a> {
         match obj{Value::EditDocument(d)=>self.edit_set(d,&key,v),Value::WritableField(f)=>self.writable_set(f,&key,v),Value::List(l)=>self.list_set(&mut l.borrow_mut(), &key, v),Value::Array(o)=>{
  self.numeric_arrays.invalidate(&o);
  let mut map=o.borrow_mut();
- if key=="length" {let n=v.number()?;if !n.is_finite()||n<0.0||n.fract()!=0.0||n>u32::MAX as f64{return Err("invalid or excessive array length".into());}map.retain(|k,_|k.parse::<usize>().map(|i|i<(n as usize)).unwrap_or(true));map.insert(key,Value::numeric(n));}
- else {if let Ok(index)=key.parse::<usize>(){if index.to_string()==key{if index>=u32::MAX as usize{return Err("KS array index limit".into());}let old=map.get("length").unwrap().number()? as usize;if index>=old{map.insert("length".into(),Value::numeric((index+1) as f64));}}}map.insert(key,v);}Ok(())},Value::Document(oid,scope)=>{if key=="Area" && self.document_write_allowed {return self.assign_stored_area(oid,scope,&v);}let o=self.doc_object(oid,scope);if o.borrow().len()>10000{return Err("document member limit".into());}o.borrow_mut().insert(key,v);Ok(())},Value::TempDocument(d)=>{if !matches!(key.as_str(),"Area"|"NumDoc"){return Err("unsupported temporary document property".into());}d.borrow().properties.borrow_mut().insert(key,v);Ok(())},Value::Function(f)=>{if f.properties.borrow().len()>=10000{return Err("function property limit".into());}f.properties.borrow_mut().insert(key,v);Ok(())},Value::ReadStream(s)=>s.borrow_mut().set_property(&key,v),Value::HttpOutput=>{if self.http_output.borrow().len()>=64{return Err("HTTP header limit".into());}self.http_output.borrow_mut().insert(key,v);Ok(())},Value::StoredField(_)=>Err("Document fields are read-only; persistent field writes are not implemented".into()),Value::ReadOnlyObject(_)=>Err("Application.Config writes require the native registry writer; source volumes remain read-only".into()),Value::Object(o)|Value::Application(o)=>{if o.borrow().len()>10000{return Err("KS object member limit".into());}o.borrow_mut().insert(key,v);Ok(())},_=>Err("property assignment requires an object".into())}
+ // Native Array ignores writes to length and arbitrary named properties.
+ if let Ok(index)=key.parse::<usize>(){if index.to_string()==key{if index>=u32::MAX as usize{return Err("KS array index limit".into());}let old=map.get("length").unwrap().number()? as usize;if index>=old{map.insert("length".into(),Value::numeric((index+1) as f64));}map.insert(key,v);}}Ok(())},Value::Document(oid,scope)=>{if key=="Area" && self.document_write_allowed {return self.assign_stored_area(oid,scope,&v);}let o=self.doc_object(oid,scope);if o.borrow().len()>10000{return Err("document member limit".into());}o.borrow_mut().insert(key,v);Ok(())},Value::TempDocument(d)=>{if !matches!(key.as_str(),"Area"|"NumDoc"){return Err("unsupported temporary document property".into());}d.borrow().properties.borrow_mut().insert(key,v);Ok(())},Value::Function(f)=>{if f.properties.borrow().len()>=10000{return Err("function property limit".into());}f.properties.borrow_mut().insert(key,v);Ok(())},Value::ReadStream(s)=>s.borrow_mut().set_property(&key,v),Value::HttpOutput=>{if self.http_output.borrow().len()>=64{return Err("HTTP header limit".into());}self.http_output.borrow_mut().insert(key,v);Ok(())},Value::StoredField(_)=>Err("Document fields are read-only; persistent field writes are not implemented".into()),Value::ReadOnlyObject(_)=>Err("Application.Config writes require the native registry writer; source volumes remain read-only".into()),Value::Object(o)|Value::Application(o)=>{if o.borrow().len()>10000{return Err("KS object member limit".into());}o.borrow_mut().insert(key,v);Ok(())},_=>Err("property assignment requires an object".into())}
     }
     fn read_document(&self, oid: u32, scope: u32) -> Result<crate::db::fields::Record, Fault> {
         if let Some(d) = self.document_edits.borrow().get(&(scope, oid)) {
@@ -1043,6 +1103,7 @@ impl<'a> Runtime<'a> {
             return Err("Document.Execute recursion limit".into());
         }
         let mut writable_job = false;
+        let mut bytecode = None;
         let mut source_name = format!("Document({oid}, context={scope}).Execute({attr})");
         let source = if self.dbhost.is_some() {
             let rec = self.read_document(oid, scope)?;
@@ -1060,21 +1121,29 @@ impl<'a> Runtime<'a> {
                 .fields
                 .iter()
                 .filter(|f| f.id == attr && f.wire_type == 4);
-            let Some(field) = fields.next() else {
+            if let Some(field) = fields.next() {
+                if fields.next().is_some() {
+                    return Err("Document.Execute source field is ambiguous".into());
+                }
+                crate::db::decode(crate::document::bytes(field)?)
+            } else {
                 // Classifier entries may have no optional SignScript. Native
                 // Execute returns null for an absent attribute (e.g. letters).
                 if !rec.fields.iter().any(|f| f.id == attr) {
                     return Ok(Value::Null);
                 }
-                return Err(
-                    "Document.Execute attribute has no source text; compiled KS execution required"
-                        .into(),
-                );
-            };
-            if fields.next().is_some() {
-                return Err("Document.Execute source field is ambiguous".into());
+                let mut compiled = rec.fields.iter().filter_map(|f| match &f.value {
+                    crate::db::fields::Value::Binary { kind: Some(kind), data, .. }
+                        if f.id == attr && f.wire_type == 8 && *kind == attr => Some(data),
+                    _ => None,
+                });
+                let bytes = compiled.next().ok_or("Document.Execute attribute has no executable text or bytecode")?;
+                if compiled.next().is_some() {
+                    return Err("Document.Execute compiled field is ambiguous".into());
+                }
+                bytecode = Some(super::compiled::parse(bytes).map_err(Fault::Host)?);
+                String::new()
             }
-            crate::db::decode(crate::document::bytes(field)?)
         } else {
             self.loader
                 .as_ref()
@@ -1086,7 +1155,11 @@ impl<'a> Runtime<'a> {
         self.bras_export_allowed |= self.scheduled_request && self.bras_job_principal();
         writable_job |= self.bras_export_allowed;
         self.document_write_allowed |= writable_job;
-        let result = self.execute_code_named(&source, context, &source_name);
+        let result = if let Some(ast) = bytecode {
+            self.execute_in_context(context, |runtime| runtime.list(&ast))
+        } else {
+            self.execute_code_named(&source, context, &source_name)
+        };
         self.document_write_allowed = previous_write;
         self.bras_export_allowed = previous_export;
         result.map_err(|e| match e {
@@ -1098,6 +1171,16 @@ impl<'a> Runtime<'a> {
         self.execute_code_named(source, context, "Execute(dynamic KS)")
     }
     fn execute_code_named(&mut self, source: &str, context: Option<Value>, name: &str) -> Result<Value, Fault> {
+        self.execute_in_context(context, |runtime| {
+            let ast = runtime.parse_cached_named(source, name).map_err(Fault::Host)?;
+            runtime.list(&ast)
+        })
+    }
+    fn execute_in_context(
+        &mut self,
+        context: Option<Value>,
+        run: impl FnOnce(&mut Self) -> Result<Flow, Fault>,
+    ) -> Result<Value, Fault> {
         if self.include_depth >= 32 {
             return Err("Document.Execute recursion limit".into());
         }
@@ -1148,10 +1231,7 @@ impl<'a> Runtime<'a> {
             vec![scope.clone()]
         };
         let old = std::mem::replace(&mut self.scopes, context_scopes);
-        let result = self
-            .parse_cached_named(source, name)
-            .map_err(Fault::Host)
-            .and_then(|ast| self.list(&ast));
+        let result = run(self);
         self.scopes = old;
         if !is_global {
             let mut exported = scope.borrow().clone();
@@ -1334,6 +1414,7 @@ impl<'a> Runtime<'a> {
             "false" => Ok(Value::Bool(false)),
             "StartProfile"
             | "__codex_LinkFields"
+            | "__codex_DeletePreview"
             | "__codex_TextFieldSize"
             | "__codex_ImportKod"
             | "__codex_MgmtExport"
@@ -1398,6 +1479,12 @@ impl<'a> Runtime<'a> {
                 return Ok(());
             }
         }
+        // The 5.3 compiler propagates a var initializer's declaration mode into
+        // anonymous bodies. Ordinary methods use assignment, not declaration.
+        if self.scopes.last().unwrap().borrow().contains_key("\0local_assignments") {
+            self.scopes.last().unwrap().borrow_mut().insert(n.into(), v);
+            return Ok(());
+        }
         for scope in self.scopes.iter_mut().rev() {
             if scope.borrow().contains_key(n) {
                 scope.borrow_mut().insert(n.into(), v);
@@ -1427,7 +1514,7 @@ impl<'a> Runtime<'a> {
                 } else {
                     b.clone()
                 };
-                let f = self.function(None, args.clone(), body);
+                let f = self.function(None, args.clone(), body, false, false);
                 if let Value::Function(function) = &f {
                     function
                         .properties
@@ -1593,6 +1680,7 @@ impl<'a> Runtime<'a> {
                     .unwrap_or_else(|| Fault::Host("rethrow outside catch".into())))
             }
             Stmt::Try(body, catch, finally) => {
+                let mut caught = false;
                 if let Some(handler) = catch {
                     self.diagnostics.discard_script_fault.push(
                         error_diagnostics::discards_exception(&handler.body));
@@ -1606,6 +1694,7 @@ impl<'a> Runtime<'a> {
                         declare,
                     }) = catch
                     {
+                        caught = true;
                         let value = match value {
                             Value::String(text) => Value::ScriptException(text.clone()),
                             value => value.clone(),
@@ -1640,6 +1729,19 @@ impl<'a> Runtime<'a> {
                     let original = self.diagnostics.fault.take();
                     match self.stmt(cleanup) {
                         Ok(Flow::Next) => { self.diagnostics.fault = original; }
+                        Ok(Flow::Break | Flow::Continue) if !caught || matches!(result,
+                            Ok(Flow::Return(_)) | Err(_)) => {
+                            self.diagnostics.fault = original;
+                        }
+                        returning @ (Ok(Flow::Return(_)) | Err(Fault::Return(..))) if !caught && matches!(result,
+                            Ok(Flow::Return(_)) | Err(Fault::Return(..))) => {
+                            let cleanup_depth = match returning { Err(Fault::Return(_, depth)) => depth, _ => 0 };
+                            return match result {
+                                Ok(Flow::Return(value)) => Err(Fault::Return(value, cleanup_depth + 1)),
+                                Err(Fault::Return(value, depth)) => Err(Fault::Return(value, depth + cleanup_depth + 1)),
+                                _ => unreachable!(),
+                            };
+                        }
                         other => return other,
                     }
                 }
@@ -1647,7 +1749,7 @@ impl<'a> Runtime<'a> {
             }
             Stmt::ForIn(binding, source, body) => {
                 let value = self.eval(source)?;
-                let keys = self.enumeration_keys(value)?;
+                let mut keys = self.enumerate(value)?;
                 let target = match binding.unlocated() {
                     Stmt::Var(v) if v.len() == 1 && v[0].1.is_none() => {
                         self.scopes
@@ -1660,7 +1762,7 @@ impl<'a> Runtime<'a> {
                     Stmt::Expression(e) => e.clone(),
                     _ => return Err("unsupported for-in binding".into()),
                 };
-                for key in keys {
+                while let Some(key) = keys.next() {
                     self.tick()?;
                     self.assign(&target, key)?;
                     match self.stmt(body)? {
@@ -1711,6 +1813,15 @@ impl<'a> Runtime<'a> {
             }
         }
         Ok(Flow::Next)
+    }
+    fn enumerate(&mut self, value: Value) -> Result<Enumeration, Fault> {
+        // Enumerate numeric positions, including holes, against the current
+        // length. Growing an array inside the loop adds iterations in KS 5.3.
+        // Keep a cursor, not a Vec with one allocation per empty position.
+        if let Value::Array(object) = value {
+            return Ok(Enumeration::Array { object, next: 0 });
+        }
+        self.enumeration_keys(value).map(|keys| Enumeration::Keys(keys.into_iter()))
     }
     fn enumeration_keys(&mut self, value: Value) -> Result<Vec<Value>, Fault> {
         let numeric_keys = matches!(
@@ -1803,14 +1914,14 @@ impl<'a> Runtime<'a> {
             } else { Value::String(key) }
         }).collect())
     }
-    fn function(&self, name: Option<String>, params: Vec<String>, body: Rc<Vec<Stmt>>) -> Value {
+    fn function(&self, name: Option<String>, params: Vec<String>, body: Rc<Vec<Stmt>>, anonymous: bool, local_assignments: bool) -> Value {
         let prototype = Value::Object(Rc::new(RefCell::new(HashMap::new())));
         let properties = Rc::new(RefCell::new(HashMap::from([(
             "prototype".into(),
             prototype,
         )])));
-        let mut env = self.scopes.clone();
-        env.extend(self.with_objects.iter().cloned());
+        let mut env = if anonymous { vec![self.scopes[0].clone()] } else { self.scopes.clone() };
+        if !anonymous { env.extend(self.with_objects.iter().cloned()); }
         {
             let mut cells = self.closure_cells.borrow_mut();
             cells.extend(env.iter().map(Rc::downgrade));
@@ -1825,6 +1936,7 @@ impl<'a> Runtime<'a> {
             env,
             name,
             properties,
+            local_assignments,
         }))
     }
     fn property(o: &Object, key: &str) -> Result<Option<Value>, Fault> {
@@ -1868,6 +1980,17 @@ impl<'a> Runtime<'a> {
         }
         Ok(keys.into_iter().collect())
     }
+    fn property_key(base: &Value, key: Value) -> String {
+        // K5 String has a numeric property slot, not character indexing.
+        // Keep the index's type until dispatch: Integer(1) and true select
+        // length, Real(1.0) and "1" do not. "01" is its native string alias.
+        if matches!(base, Value::String(_)) && matches!(&key,
+            Value::Number(Number::Integer(1)) | Value::Bool(true)) {
+            return "length".into();
+        }
+        let key = key.text();
+        if matches!(base, Value::String(_)) && key == "01" { "length".into() } else { key }
+    }
     fn member(&self, base: Value, key: String) -> Result<Value, Fault> {
         if let Value::Xml(object) = &base {
             return xml_ole::member(object, &key);
@@ -1904,6 +2027,7 @@ impl<'a> Runtime<'a> {
             }
         }
         match (base, key.as_str()) {
+            (Value::Native(n), _) if n == "String" && key.parse::<i64>().is_ok() => Ok(Value::Null),
             (Value::Native(n), "styles") if n=="KodeksFormatRTFWriter" => {
                 Ok(self.rtf_styles.borrow_mut().get_or_insert_with(report_rtf::styles).clone())
             }
@@ -2455,11 +2579,6 @@ impl<'a> Runtime<'a> {
                 Ok(Value::DecimalMethod(d, key))
             }
             (Value::String(s), "length") => Ok(Value::numeric(s.chars().count() as f64)),
-            (
-                Value::String(s),
-                "match" | "replace" | "split" | "charAt" | "substring" | "indexOf" | "lastIndexOf"
-                | "trim" | "toLowerCase" | "toUpperCase" | "toString" | "localeCompare" | "isDigit",
-            ) => Ok(Value::StringMethod(s, key)),
             (v @ (Value::Number(_) | Value::Bool(_)), "toString") => {
                 Ok(Value::StringMethod(v.text(), key))
             }
@@ -2470,6 +2589,18 @@ impl<'a> Runtime<'a> {
             )
             .into()),
         }
+    }
+    fn member_for_call(&self, base: Value, key: String) -> Result<Value, Fault> {
+        // Native String dispatches named methods directly. Reading s.substring
+        // as a value returns undefined; it does not produce a bound function.
+        if let Value::String(text) = &base {
+            if matches!(key.as_str(), "match" | "replace" | "split" | "charAt" | "substring"
+                | "indexOf" | "lastIndexOf" | "trim" | "toLowerCase" | "toUpperCase"
+                | "toString" | "localeCompare" | "isDigit") {
+                return Ok(Value::StringMethod(text.clone(), key));
+            }
+        }
+        self.member(base, key)
     }
     fn binary_values(&mut self, op: &str, x: Value, y: Value) -> Result<Value, Fault> {
         if matches!(x, Value::Decimal(_)) || matches!(y, Value::Decimal(_)) {
@@ -2602,8 +2733,7 @@ impl<'a> Runtime<'a> {
             },
             "," | "&&" | "||" => Ok(y),
             "+" if matches!(x, Value::String(_) | Value::Bool(_)) || matches!(y, Value::String(_) | Value::Bool(_)) => {
-                let text = |v: &Value| match v { Value::Bool(true) => "True".into(), Value::Bool(false) => "False".into(), _ => v.text() };
-                let text = text(&x) + &text(&y);
+                let text = x.text() + &y.text();
                 if text.len() > 4 * 1024 * 1024 {
                     return Err("KS string limit".into());
                 }
@@ -2640,7 +2770,7 @@ impl<'a> Runtime<'a> {
             Expr::String(s) => Ok(Value::String(s.clone())),
             Expr::Number(n) => Ok(Value::Number(*n)),
             Expr::Name(n) => self.get(n),
-            Expr::Function(name, a, b) => Ok(self.function(name.clone(), a.clone(), b.clone())),
+            Expr::Function(name, a, b, locals) => Ok(self.function(name.clone(), a.clone(), b.clone(), true, *locals)),
             Expr::Object(fields) => {
                 if fields.len() > 10000 {
                     return Err("KS object member limit".into());
@@ -3079,7 +3209,23 @@ impl<'a> Runtime<'a> {
                     let base = self.eval(base)?;
                     let key = self.eval(key)?.text();
                     match base {
-                        Value::Object(o) | Value::Array(o) => {
+                        Value::Array(o) => {
+                            self.numeric_arrays.invalidate(&o);
+                            if let Ok(index) = key.parse::<usize>() {
+                                let mut map = o.borrow_mut();
+                                let length = map.get("length").unwrap().number()? as usize;
+                                if index < length {
+                                    let shifted = map.iter().filter_map(|(k, v)| {
+                                        k.parse::<usize>().ok().filter(|&i| i > index)
+                                            .map(|i| ((i - 1).to_string(), v.clone()))
+                                    }).collect::<Vec<_>>();
+                                    map.retain(|k, _| k.parse::<usize>().map_or(true, |i| i < index));
+                                    map.extend(shifted);
+                                    map.insert("length".into(), Value::integer((length - 1) as i64));
+                                }
+                            }
+                        }
+                        Value::Object(o) => {
                             self.numeric_arrays.invalidate(&o);
                             o.borrow_mut().remove(&key);
                         }
@@ -3104,7 +3250,11 @@ impl<'a> Runtime<'a> {
                 if matches!(op.as_str(), "++" | "--" | "post++" | "post--") {
                     let location = match e.as_ref() {
                         Expr::Name(_) => None,
-                        Expr::Member(base, key) => Some((self.eval(base)?, self.eval(key)?.text())),
+                        Expr::Member(base, key) => {
+                            let base = self.eval(base)?;
+                            let key = Self::property_key(&base, self.eval(key)?);
+                            Some((base, key))
+                        }
                         _ => return Err("increment requires a variable or property".into()),
                     };
                     let old = if let Some((obj, key)) = &location {
@@ -3148,7 +3298,11 @@ impl<'a> Runtime<'a> {
                     // a[index++] += f(), both the index and f run only once.
                     let location = match a.as_ref() {
                         Expr::Name(_) => None,
-                        Expr::Member(base, key) => Some((self.eval(base)?, self.eval(key)?.text())),
+                        Expr::Member(base, key) => {
+                            let base = self.eval(base)?;
+                            let key = Self::property_key(&base, self.eval(key)?);
+                            Some((base, key))
+                        }
                         _ => return Err("invalid assignment target".into()),
                     };
                     let v = if op == "=" { self.eval(b)? } else {
@@ -3173,16 +3327,17 @@ impl<'a> Runtime<'a> {
                 self.binary_values(op, x, y)
             }
             Expr::Member(base, key) => {
-                let key = self.eval(key)?.text();
+                let key = self.eval(key)?;
 
                 let base = self.eval(base)?;
+                let key = Self::property_key(&base, key);
                 self.member(base, key)
             }
             Expr::Call(f, args) => {
                 let (f, receiver, label) = if let Expr::Member(base, key) = f.as_ref() {
                     let base = self.eval(base)?;
-                    let key = self.eval(key)?.text();
-                    let value = self.member(base.clone(), key.clone())?;
+                    let key = Self::property_key(&base, self.eval(key)?);
+                    let value = self.member_for_call(base.clone(), key.clone())?;
                     // Native KS dispatch tables (Classifier.modeFormList) keep
                     // the calling object's this when invoking an array item.
                     let receiver =
@@ -5465,6 +5620,7 @@ impl<'a> Runtime<'a> {
                     Ok(Value::Null)
                 }
                 "__codex_LinkFields" => self.selected_schema_links(&values),
+                "__codex_DeletePreview" => self.deletion_preview(&values),
                 "eval" => {
                     let [source] = values.as_slice() else {
                         return Err("eval expects one expression".into());
@@ -5740,6 +5896,12 @@ impl<'a> Runtime<'a> {
                 Ok(Value::ReadOnlyObject(o))
             }
             Value::Function(f) => self.invoke(f, values.clone(), receiver, label.clone()),
+            Value::Null if receiver.is_none()
+                && self.scopes.iter().any(|scope| scope.borrow().contains_key(&label)) => {
+                // Calling an explicitly bound undefined value is a script
+                // error. An absent host binding remains a fatal host error.
+                Err(Fault::Script(Value::ScriptException(format!("'{label}' is not callable"))))
+            }
             Value::FunctionMethod(f, method) => {
                 let receiver = values
                     .first()
@@ -5830,6 +5992,7 @@ impl<'a> Runtime<'a> {
             return self.bras_write_xml(&values);
         }
         let mut scope = HashMap::new();
+        if f.local_assignments { scope.insert("\0local_assignments".into(), Value::Bool(true)); }
         scope.insert("this".into(), receiver.unwrap_or(self.get("this")?));
         for (i, p) in f.params.iter().enumerate() {
             scope.insert(p.clone(), values.get(i).cloned().unwrap_or(Value::Null));
@@ -5885,6 +6048,13 @@ impl<'a> Runtime<'a> {
         self.scopes = outer_scopes;
         self.call_arguments.pop();
         self.with_objects = outer_with;
+        // Consume one function boundary for native nonlocal returns. Restore
+        // scopes, arguments, with bindings and profiling before doing so.
+        let r = match r {
+            Err(Fault::Return(value, 0)) => Ok(Flow::Return(value)),
+            Err(Fault::Return(value, depth)) => return Err(Fault::Return(value, depth - 1)),
+            other => other,
+        };
         let r = r.map_err(|e| match e {
             Fault::Host(s) => Fault::Host(format!("{_label}: {s}")),
             Fault::Script(v) => {
@@ -5893,6 +6063,7 @@ impl<'a> Runtime<'a> {
                 }
                 Fault::Script(v)
             }
+            other => other,
         })?;
         match r {
             Flow::Return(v) => {
@@ -5916,8 +6087,8 @@ impl<'a> Runtime<'a> {
             _ => Err("break/continue escaped function".into()),
         }
     }
-    pub fn enable_report_stream(&mut self, sender: crate::server::streaming::Sender) {
-        if self.get("mode").is_ok_and(|v| v.text() == "1") {
+    pub fn enable_report_stream(&mut self, sender: crate::server::streaming::Sender, preview: bool) {
+        if preview || self.get("mode").is_ok_and(|v| v.text() == "1") {
             self.http_stream = Some(crate::server::streaming::Producer::new(sender));
         }
     }
@@ -5948,11 +6119,20 @@ impl<'a> Runtime<'a> {
         self.steps = 0;
         self.output.clear();
         self.binary_output = None;
-        match self.list(stmts).map_err(|e| e.to_string())? {
-            Flow::Next | Flow::Return(_) => {
+        let result = self.list(stmts);
+        if matches!(result, Err(Fault::Return(..))) && self.output.is_empty()
+            && self.binary_output.is_none()
+            && !self.http_stream.as_ref().is_some_and(|stream| stream.started()) {
+            // Native URL forms terminated by a nonlocal return have no content.
+            // Preserve an explicitly selected response code and sent headers.
+            self.http_output.borrow_mut().entry("Code".into()).or_insert(Value::integer(204));
+        }
+        match result {
+            Ok(Flow::Next | Flow::Return(_)) | Err(Fault::Return(..)) => {
                 self.flush_http_stream().map_err(|e| e.to_string())?;
                 Ok(std::mem::take(&mut self.output))
             }
+            Err(error) => Err(error.to_string()),
             _ => Err("break/continue outside loop".into()),
         }
     }
@@ -6016,6 +6196,10 @@ fn null_arithmetic(op: &str, left: &Value, right: &Value) -> Option<Result<Value
 }
 fn field_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
+        (Value::Bool(_), Value::String(s)) | (Value::String(s), Value::Bool(_)) => {
+            let boolean = if matches!(a, Value::Bool(_)) { a } else { b };
+            boolean.text() == *s
+        }
         (Value::Number(a), Value::Number(b)) => a == b,
         (Value::WritableField(f), Value::String(_) | Value::Number(_)) => f
             .snapshot()

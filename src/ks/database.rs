@@ -24,6 +24,11 @@ impl From<String> for DeleteError {
     }
 }
 pub trait DatabaseHost {
+    /// Ordered reverse-reference closure for a read-only deletion preview.
+    /// None preserves the stored KS implementation on unsupported hosts.
+    fn deletion_preview(&self, _scope: u32, _oid: u32, _cascade: bool, _all: bool) -> Result<Option<Vec<u32>>, String> {
+        Ok(None)
+    }
     fn kod_target_path(&self, _scope: u32, _volume: u32) -> Result<std::path::PathBuf, String> {
         Err("KOD import requires a writable database".into())
     }

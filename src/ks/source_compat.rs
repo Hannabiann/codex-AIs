@@ -17,6 +17,7 @@ mod sticker;
 fn matches_source(source: &str, expected: (usize, [u8; 32])) -> bool {
     source.len() == expected.0 && fingerprint::sha256(source.as_bytes()) == expected.1
 }
+pub(crate) fn delete_preview_source(source: &str) -> bool { matches_source(source, DELETE_OBJECT_ID) }
 
 const REPOSITORY_LOOKUP_ID: (usize, [u8; 32]) = (
     283,
@@ -212,7 +213,7 @@ pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
         let mut fixed = source.to_owned();
         fixed.replace_range(
             start..end,
-            r###"			if (!g_bfSuperAccess && !checkDisplayArea(nDoc.Area)) {
+            r###"			if (!g_bfSuperAccess && !checkDisplayArea(nDoc.Area) && nDoc.Area != 900 && nDoc.Area != 901 && nDoc.Area != 1002 && nDoc.Area != 1010) {
                 ErrorMess('Редактирование данного объекта ЗАПРЕЩЕНО!');
                 return;
             }
@@ -292,10 +293,14 @@ pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
             "((new Document(parseInt(result.getInt('Тип')))).NumDoc || 0)",
         ));
     }
-    // Only select the same immutable link descriptors once per schema/area.
-    // Keep the original SQL, recursive ordering, preview and write branches.
+    // The preview uses a stable, batched reverse index and iterative DFS.
+    // The write branch retains the stored SQL and deletion handlers.
     if name == "DeleteObject" && matches_source(source, DELETE_OBJECT_ID) {
-        return Cow::Owned(source.replacen(DELETE_LINK_SCAN, SELECTED_DELETE_LINKS, 1));
+        return Cow::Owned(source.replacen(DELETE_LINK_SCAN, SELECTED_DELETE_LINKS, 1).replace(
+            "deleteDoc(nDoc, deleteobj, mShindler, 1);",
+            "var __codex_preview = __codex_DeletePreview(nDoc, deleteobj != '0', flong == 1, false);\n        if (__codex_preview != null) mShindler = __codex_preview;\n        else deleteDoc(nDoc, deleteobj, mShindler, 1);",
+        ).replacen("__codex_DeletePreview(nDoc, deleteobj != '0', flong == 1, false)",
+            "__codex_DeletePreview(nDoc, deleteobj != '0', flong == 1, true)", 1));
     }
     // Native 1АС includes former judges in staff/college filters. The stored
     // 1.12 source instead limits these helpers to the current work section.

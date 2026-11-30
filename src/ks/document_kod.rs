@@ -38,11 +38,11 @@ impl Runtime<'_> {
         let path = host.kod_target_path(0, volume)?;
         let schema = host.volume_schema(0, volume)?;
         for record in records {
-            // The ordinary P editor excludes these areas. Do not turn the
-            // batch uploader into an alternative script/user/URL editor.
+            // KOD code restoration has its own administrator gate. Keep
+            // unrelated configuration and participant editors excluded.
             if matches!(
                 record.area,
-                5 | 8 | 900 | 901 | 1002 | 1003 | 1010 | 7410 | 7411 | 7412
+                5 | 8 | 1003 | 7410 | 7411 | 7412
             ) {
                 return Err(format!(
                     "Область {} недоступна для пакетного восстановления",
@@ -57,6 +57,9 @@ impl Runtime<'_> {
                 if matches!(f.id, 1024 | 1100) && f.wire_type == 5 {
                     continue;
                 }
+                if crate::db::writer::kod::executable(record.area) && f.wire_type==8
+                    && matches!(f.value,crate::db::fields::Value::Binary{kind:Some(k),..} if k==f.id)
+                    && area.fields.get(&f.id).is_some_and(|d|d.kind==4) {continue;}
                 if !area
                     .fields
                     .get(&f.id)
@@ -103,13 +106,7 @@ impl Runtime<'_> {
             return Err("KOD snapshot required".into());
         }
         let record = doc.record();
-        // Compiling editable KS to native bytecode is not implemented. Never
-        // delete a stored form/script and then fail during compilation.
-        if matches!(record.area, 1002 | 1010) {
-            return Err(
-                "Импорт исполняемых KS пока не поддерживается: требуется штатный компилятор".into(),
-            );
-        }
+        let record=crate::db::writer::kod::prepare(&record)?;
         self.dbhost
             .as_ref()
             .ok_or("Document writer missing")?

@@ -62,7 +62,7 @@ pub(crate) fn save_values(
     let _lock = volume_lock(path)?;
     recover_locked(path)?;
     check_volume_budget(path)?;
-    let old = Arc::new(std::fs::read(path).map_err(|e| e.to_string())?);
+    let old = read_image(path)?;
     let mut index = MainKey::from_image(old.clone())?;
     let mut changes = Vec::new();
     for (oid, name, expected, next) in updates {

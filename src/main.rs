@@ -4,6 +4,7 @@ mod distribution_html;
 mod db;
 mod document;
 mod execution;
+mod deletion_preview;
 mod http_form;
 mod ks;
 mod monitor;
@@ -29,6 +30,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let command = args.get(1).map(String::as_str).unwrap_or("serve");
     if matches!(command, "--version" | "-V") {
         println!("{} {}", product::NAME, product::version());
+        return Ok(());
+    }
+    if matches!(command, "--help" | "-h") {
+        println!("codex-AIs [serve]\n  Start the HTTP server; no command is required.\n\nKS tools (no database writes):\n  compile-ks SOURCE OUTPUT [utf8|cp1251]\n  check-ks FILE [utf8|cp1251]\n  check-ks-code BYTECODE_FILE\n  audit-kod-code VOLUME_PATH\n\nRecovery:\n  recover DATA_ROOT");
         return Ok(());
     }
     if command == "recover" {
@@ -336,6 +341,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if failed > 0 { return Err("KS bytecode audit has failures".into()); }
         return Ok(());
     }
+    if command == "audit-kod-code" {
+        if args.len() != 3 { return Err("usage: audit-kod-code VOLUME_PATH".into()); }
+        let path=std::path::Path::new(args.get(2).ok_or("usage: audit-kod-code VOLUME_PATH")?);
+        let mut reader=db::mainkey::MainKey::open(path).map_err(std::io::Error::other)?;
+        let entries=reader.entries(usize::MAX).map_err(std::io::Error::other)?;
+        let (mut checked,mut failed)=(0,0);
+        for entry in entries.into_iter().filter(|e|e.block!=u32::MAX) {
+            let Some(record)=db::read_file_oid(path,entry.oid).map_err(std::io::Error::other)? else {continue;};
+            if !db::writer::kod::executable(record.area){continue;}
+            match db::writer::kod::prepare(&record){Ok(_)=>checked+=1,Err(error)=>{failed+=1;println!("OID {} area {}: {error}",entry.oid,record.area);}}
+        }
+        println!("KS KOD preparation: {checked} successful, {failed} failures; no writes");
+        if failed>0{return Err("KS KOD preparation has failures".into());}
+        return Ok(());
+    }
     if command == "audit-ks" {
         if args.len() != 3 {
             return Err("usage: audit-ks VOLUME_PATH".into());
@@ -430,6 +450,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             None => println!("OID {oid}: absent or deleted"),
         }
         println!("Index reads: {}, bytes: {}", index.reads, index.bytes);
+        return Ok(());
+    }
+    if command == "compile-ks" {
+        if !(args.len()==4 || args.len()==5 && matches!(args[4].as_str(),"utf8"|"cp1251")) {return Err("usage: compile-ks SOURCE OUTPUT [utf8|cp1251]".into());}
+        let bytes=std::fs::read(&args[2])?;
+        let source=if args.get(4).is_some_and(|s|s=="cp1251"){db::decode(&bytes)}else{String::from_utf8(bytes)?};
+        let code=ks::compiler::compile(&source).map_err(std::io::Error::other)?;
+        std::fs::write(&args[3],code)?;
         return Ok(());
     }
     if matches!(command, "check-ks-code" | "run-ks-code") {

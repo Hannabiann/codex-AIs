@@ -336,6 +336,7 @@ impl Runtime<'_> {
                 {
                     return Err("Deletion archive requires .kod".into());
                 }
+                let path=crate::db::writer::cascade::archive(&path)?.unwrap_or(path);
                 let file = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -382,6 +383,7 @@ impl Runtime<'_> {
             .into());
         }
         let path = root.join(name.replace('\\', "/"));
+        let path = crate::db::writer::cascade::archive_read(&path).unwrap_or(path);
         let path = path
             .canonicalize()
             .map_err(|e| script_io("File", &path, e))?;

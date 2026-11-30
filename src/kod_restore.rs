@@ -324,7 +324,7 @@ pub(crate) fn page(
                 esc(&volume.name)
             ));
         }
-        return Ok(reply(200, &format!("<p>Выберите сохранённые при удалении файлы .kod и том для восстановления. Сначала будет показан список объектов и конфликтов.</p><form method=post enctype='multipart/form-data' action='{ROUTE}'><input type=hidden name=action value=preview><input type=hidden name=token value='{}'><p><label>Файлы .kod <input type=file name=filekod accept='.kod' multiple required></label></p><p><label>Том <select name=volume required>{opts}</select></label></p><button type=submit>Проверить файлы</button></form><p>До 256 файлов, суммарный размер запроса — до 64 МиБ. Исполняемые KS, служебные области и области участников спора не импортируются этим режимом. Файлы внешнего хранилища, не включённые в KOD, восстанавливаются отдельно.</p>", token()?)));
+        return Ok(reply(200, &format!("<p>Выберите файлы .kod и том для восстановления. Сначала будет показан список объектов и конфликтов. Формы и скрипты KS проверяются и компилируются до записи.</p><form method=post enctype='multipart/form-data' action='{ROUTE}'><input type=hidden name=action value=preview><input type=hidden name=token value='{}'><p><label>Файлы .kod <input type=file name=filekod accept='.kod' multiple required></label></p><p><label>Том <select name=volume required>{opts}</select></label></p><button type=submit>Проверить файлы</button></form><p>До 256 файлов, суммарный размер запроса — до 64 МиБ. Служебные области и области участников спора не импортируются этим режимом. Файлы внешнего хранилища, не включённые в KOD, восстанавливаются отдельно.</p>", token()?)));
     }
     if request.method != "POST" {
         return Ok(error(405, "Для восстановления требуется POST"));
@@ -352,7 +352,7 @@ pub(crate) fn page(
                         ))
                     }
                 };
-                records.push(record);
+                records.push(match kod::prepare(&record){Ok(r)=>r,Err(e)=>return Ok(error(400,&format!("{}: {e}. Ничего не записано.",file.filename)))});
             }
             let path = match runtime.kod_target(volume, &records) {
                 Ok(p) => p,

@@ -154,6 +154,31 @@ impl Sessions {
         object: &str,
         request: &crate::server::RequestContext,
     ) -> Result<(Vec<u8>, u16, Vec<(String, String)>), VmError> {
+        // Retry the entire native cascade, not an individual record publication.
+        // Discard its Runtime too: no draft/KS cache from an aborted attempt survives.
+        for attempt in 0..3 {
+            let result=self.execute_request_once(engine.clone(),dir,record,object,request);
+            if attempt<2 && result.as_ref().err().is_some_and(|e|crate::db::writer::cascade::is_conflict(&e.0))
+                && !crate::execution::cancelled() {
+                self.runtimes.remove(&dir.path);
+                continue;
+            }
+            if result.as_ref().err().is_some_and(|e|crate::db::writer::cascade::is_conflict(&e.0)) {
+                let text="<!doctype html><meta charset=windows-1251><title>Удаление не выполнено</title><h1>База изменяется другими запросами</h1><p>Изменения этого удаления не сохранены. Повторите удаление после завершения одновременных операций.</p>";
+                return Ok((encoding_rs::WINDOWS_1251.encode(text).0.into_owned(),409,vec![("Content-Type".into(),"text/html; charset=windows-1251".into())]));
+            }
+            return result;
+        }
+        unreachable!()
+    }
+    fn execute_request_once(
+        &mut self,
+        engine: std::sync::Arc<crate::db::Db4Engine>,
+        dir: &crate::db::VirtualDir,
+        record: &Record,
+        object: &str,
+        request: &crate::server::RequestContext,
+    ) -> Result<(Vec<u8>, u16, Vec<(String, String)>), VmError> {
         // admin/pref lists descriptors created by the configured users startup.
         // Do not invent filenames or share scope-bound KS functions/DB handles.
         if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") && object == "pref" {
@@ -182,7 +207,20 @@ impl Sessions {
                 }
             }
         }
-        let result = (|| {
+        let cascade=if dir.path.trim_end_matches('/')=="/20a" && object.eq_ignore_ascii_case("DeleteObject")
+            && request.method=="POST" && request.user.is_some() && !crate::server::deletion_preview(request) {
+            let root=engine.volumes.first().and_then(|v|v.path.parent()).ok_or_else(||VmError("Data root missing".into()))?;
+            Some(crate::db::writer::cascade::Transaction::begin(root).map_err(VmError)?)
+        }else{None};
+        let _report = if crate::server::report_snapshot(dir, object, request) {
+            let root = engine.volumes.first().and_then(|v| v.path.parent()).ok_or_else(|| VmError("Data root missing".into()))?;
+            let cached = if object.eq_ignore_ascii_case("DeleteObject") { crate::deletion_preview::cached(request, &dir.path) } else { None };
+            Some(match cached {
+                Some(job) => crate::db::writer::report::Guard::resume(root, job.view.clone()),
+                None => crate::db::writer::report::Guard::begin(root),
+            }.map_err(VmError)?)
+        } else { None };
+        let mut result = (|| {
             // This native extension consumes uploads directly. Do not inject
             // repeated binary fields into KS globals or clone their payloads.
             if dir.path.trim_end_matches('/') == "/20a" && object == "ispravlenieForm" && kod_restore::is_route(&request.target) {
@@ -247,13 +285,15 @@ impl Sessions {
                     .unwrap()
                     .allow_distribution_writes(request.user.is_some());
             }
-            if object.eq_ignore_ascii_case("reportForPostServices")
+            if (object.eq_ignore_ascii_case("reportForPostServices")
+                || object.eq_ignore_ascii_case("DeleteObject") && crate::server::deletion_preview(request)
+                    && record.source().is_some_and(|s| crate::ks::source_compat::delete_preview_source(&decode(s))))
                 && dir.mapped_to.eq_ignore_ascii_case("spb.dbs")
                 && matches!(request.method.as_str(), "GET" | "POST")
             {
                 if let Some(sender) = &request.response_stream {
                     self.runtimes.get_mut(&dir.path).unwrap()
-                        .enable_report_stream(sender.clone());
+                        .enable_report_stream(sender.clone(), object.eq_ignore_ascii_case("DeleteObject"));
                 }
             }
             let mut body = self.render_record(dir, record, object)?;
@@ -290,8 +330,17 @@ impl Sessions {
             }
             Ok((body, code, headers))
         })();
+        if cascade.is_some() && result.is_err() && crate::db::writer::cascade::changed_since_begin()
+            && !crate::execution::cancelled() {
+            result=Err(VmError(crate::db::writer::cascade::conflict_error()));
+        }
+        if let Some(cascade)=cascade {
+            if result.as_ref().is_ok_and(|(_,code,_)|*code<400) {
+                if let Err(error)=cascade.commit(){result=Err(VmError(error));}
+            }else{drop(cascade);}
+        }
         // Also restore on script/host errors, before any scheduled task can run.
-        if let Err(e) = &result {
+        if let Some(e) = result.as_ref().err().filter(|e| !crate::db::writer::cascade::is_conflict(&e.0)) {
             let diagnostic = self.runtimes.get_mut(&dir.path).unwrap().take_error_diagnostic();
             if let Some((monitor, id)) = &request.monitor {
                 monitor.ks_error(*id, &request.target, &e.0, &diagnostic);
@@ -300,7 +349,8 @@ impl Sessions {
             }
         }
         self.runtimes.get_mut(&dir.path).unwrap().end_request();
-        if self.owner.is_some() && crate::execution::cancelled() {
+        if self.owner.is_some() && crate::execution::cancelled()
+            || object.eq_ignore_ascii_case("DeleteObject") && result.is_err() {
             self.runtimes.remove(&dir.path);
         }
         result

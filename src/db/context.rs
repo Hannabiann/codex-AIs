@@ -3,6 +3,8 @@
 mod context_cache;
 #[path = "context_pages.rs"]
 mod context_pages;
+#[path = "context_preview.rs"]
+mod context_preview;
 use super::{fields::Record, schema::Schema, Db4Engine, RecordLookup, VirtualDir};
 use crate::ks::{
     database::{DatabaseHost, Volume},
@@ -477,6 +479,9 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             if matches!(field.id, 1024 | 1100) && field.wire_type == 5 {
                 continue;
             }
+            if super::writer::kod::executable(record.area) && field.wire_type==8
+                && matches!(field.value,super::fields::Value::Binary{kind:Some(k),..} if k==field.id)
+                && area.fields.get(&field.id).is_some_and(|f|f.kind==4) {continue;}
             if !area.fields.get(&field.id)
                 .or_else(|| catalog.as_ref().and_then(|s| s.areas.get(&record.area))
                     .and_then(|a| a.fields.get(&field.id)))
@@ -506,6 +511,10 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
     }
 }
 impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
+    fn deletion_preview(&self, scope: u32, oid: u32, cascade: bool, all: bool) -> Result<Option<Vec<u32>>, String> {
+        if !super::writer::report::active() { return Ok(None); }
+        self.preview_closure(scope, oid, cascade, all).map(Some)
+    }
     fn kod_target_path(&self, scope: u32, volume: u32) -> Result<PathBuf, String> {
         let mount = self.mounts(scope)?.iter().find(|m| m.volume.id == volume).ok_or("KOD target volume is not mounted")?;
         if !mount.writable { return Err("Выбранный том доступен только для чтения".into()); }
@@ -1006,7 +1015,7 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
                 let predicate = crate::ks::sql::BoundPredicate::Text {
                     attribute: 1,
                     kind: 2,
-                    pattern: crate::ks::sql::Matcher::Exact(name.clone()),
+                    pattern: crate::ks::sql::Matcher::Exact(crate::ks::sql::ExactText::new(&name)),
                     folded: name.clone(),
                     like: false,
                 };
@@ -1169,17 +1178,29 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         predicate: &crate::ks::sql::BoundPredicate,
         name_order: Option<bool>,
     ) -> Result<Vec<u32>, String> {
+        self.merge_indexed_query(scope, area, name_order, |mount| {
+            match self.engine.indexed_volume(&mount.key, area, predicate)? {
+                Some(ids) => Ok(ids),
+                None => Ok(self.extra.indexed_volume(&mount.key, area, predicate)?.unwrap_or_default()),
+            }
+        })
+    }
+    fn merge_indexed_query(
+        &self, scope: u32, area: u16, name_order: Option<bool>,
+        select: impl FnMut(&Mount) -> Result<Vec<u32>, String>,
+    ) -> Result<Vec<u32>, String> {
+        self.merge_indexed_query_visit(scope, area, name_order, select, |_, _| {})
+    }
+    fn merge_indexed_query_visit(
+        &self, scope: u32, area: u16, name_order: Option<bool>,
+        mut select: impl FnMut(&Mount) -> Result<Vec<u32>, String>,
+        mut visit: impl FnMut(u32, u32),
+    ) -> Result<Vec<u32>, String> {
         use std::collections::{BTreeMap, BTreeSet};
         let mut by_mount = BTreeMap::new();
         let mut pending = BTreeSet::new();
         for mount in self.mounts(scope)? {
-            let ids = match self.engine.indexed_volume(&mount.key, area, predicate)? {
-                Some(ids) => ids,
-                None => self
-                    .extra
-                    .indexed_volume(&mount.key, area, predicate)?
-                    .unwrap_or_default(),
-            };
+            let ids = select(mount)?;
             pending.extend(ids.iter().copied());
             by_mount.insert(mount.volume.id, ids);
         }
@@ -1204,6 +1225,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             for entry in entries {
                 pending.remove(&entry.oid);
                 if entry.block != u32::MAX && hits.binary_search(&entry.oid).is_ok() {
+                    visit(entry.oid, mount.volume.id);
                     live.push(entry.oid);
                     if name_order.is_some() {
                         local.push(entry.oid);

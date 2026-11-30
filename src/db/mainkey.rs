@@ -18,6 +18,11 @@ use std::{
     path::Path,
 };
 
+pub(super) fn read_snapshot_file(file: &File, bytes: &mut [u8]) -> Result<(), String> {
+    let mut file = file.try_clone().map_err(|e| e.to_string())?;
+    scalar_scan::read_exact_at(&mut file, bytes, 0).map_err(|e| e.to_string())
+}
+
 #[cfg(windows)]
 fn open_file_size(file: &File) -> std::io::Result<u64> {
     use std::os::windows::io::AsRawHandle;
@@ -314,6 +319,11 @@ impl MainKey {
 
     pub fn open(path: &Path) -> Result<Self, String> {
         crate::execution::check()?;
+        if let Some(image) = super::writer::cascade::image(path) { return Self::from_image(image); }
+        if let Some(reader) = super::writer::report::open(path)? { return Ok(reader); }
+        Self::open_committed(path)
+    }
+    pub(super) fn open_committed(path: &Path) -> Result<Self, String> {
         super::writer::ensure_recovered(path)?;
         let publication = super::writer::open_guard()?;
         let file = File::open(path).map_err(|e| e.to_string())?;
@@ -328,7 +338,7 @@ impl MainKey {
         snapshot.bytes.set(bytes).unwrap();
         Self::initialize(None, size, snapshot)
     }
-    fn initialize(
+    pub(super) fn initialize(
         file: Option<File>,
         size: u64,
         snapshot: std::sync::Arc<super::writer::snapshot::Snapshot>,
@@ -468,7 +478,13 @@ impl MainKey {
         &mut self,
         entry: Entry,
     ) -> Result<(super::fields::RecordMetadata, Vec<(u16, u32)>), String> {
-        self.record_prefix(entry, true, None, super::fields::scalar_prefix, |r| (
+        self.record_link_prefix(entry, true, None)
+    }
+    pub(super) fn record_links_from_prefix(&mut self, entry: Entry, first: &[u8]) -> Result<(u16, Vec<(u16, u32)>), String> {
+        self.record_link_prefix(entry, false, Some(first)).map(|(m, links)| (m.area, links))
+    }
+    fn record_link_prefix(&mut self, entry: Entry, cache: bool, first: Option<&[u8]>) -> Result<(super::fields::RecordMetadata, Vec<(u16, u32)>), String> {
+        self.record_prefix(entry, cache, first, super::fields::scalar_prefix, |r| (
             super::fields::RecordMetadata::from(&r),
             r.fields.iter().filter_map(|f| match f.value {
                 super::fields::Value::Integer(n) if f.wire_type == 5 => Some((f.id, n)),

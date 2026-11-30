@@ -6,13 +6,13 @@ enum Cell {
     Value(Value),
     Name(String),
     Member(Value, String),
-    Enumerator { keys: Vec<Value>, next: usize },
+    Enumerator(Enumeration),
 }
 impl Cell {
     fn value(&self, runtime: &Runtime<'_>) -> Result<Value, Fault> {
         match self {
             Self::Value(v) => Ok(v.clone()),
-            Self::Enumerator { .. } => Err("compiled iterator used as a value".into()),
+            Self::Enumerator(_) => Err("compiled iterator used as a value".into()),
             Self::Name(n) => runtime.get(n),
             Self::Member(v, k) => runtime.member(v.clone(), k.clone()),
         }
@@ -48,7 +48,9 @@ fn pop(stack: &mut Vec<Cell>) -> Result<Cell, Fault> {
 enum Completion {
     Flow(Flow),
     Jump(usize),
+    FinallyJump(usize),
     Throw(Value, usize),
+    Return(Value, usize),
 }
 #[derive(PartialEq)]
 enum Region { Try, Catch, Finally }
@@ -63,6 +65,8 @@ struct Handler {
     pending: Option<Completion>,
     pending_diagnostic: Option<Rc<String>>,
     caught_origin: Option<usize>,
+    explicit_catch: bool,
+    caught: bool,
 }
 impl Handler {
     fn contains(&self, pc: usize) -> bool {
@@ -213,7 +217,13 @@ impl Runtime<'_> {
                         push = Some(if i.op == 0x21 { old } else { new });
                     }
                     0x23 => return Ok(Some(Completion::Jump(program.jump((i.end as i64 + i.number as i64) as usize)?))),
-                    0x3d | 0x3e => return Ok(Some(Completion::Jump(program.jump((i.end as i64 - 2 + i.number as i64) as usize)?))),
+                    0x3d | 0x3e => {
+                        let target = program.jump((i.end as i64 - 2 + i.number as i64) as usize)?;
+                        // The high bit marks break/continue escaping finally.
+                        return Ok(Some(if i.offsets[0] & 0x8000 != 0 {
+                            Completion::FinallyJump(target)
+                        } else { Completion::Jump(target) }));
+                    }
                     0x24 | 0x28 | 0x37 => {}
                     0x25 => push = Some(Value::Null),
                     0x26 => push = Some(Value::Bool(i.number != 0)),
@@ -244,7 +254,11 @@ impl Runtime<'_> {
                                 Cell::Member(v, _) => Some(v.clone()),
                                 _ => None,
                             };
-                            match target.value(self)? {
+                            let callable = match &target {
+                                Cell::Member(base, key) => self.member_for_call(base.clone(), key.clone())?,
+                                _ => target.value(self)?,
+                            };
+                            match callable {
                                 Value::Function(f) => self.invoke(f, args, receiver, label)?,
                                 f => self.call_host(f, args, receiver, label)?,
                             }
@@ -272,11 +286,12 @@ impl Runtime<'_> {
                     0x2f | 0x31 => {
                         let key = pop(&mut stack)?;
                         let key = if i.op == 0x2f {
-                            key.label()
+                            Value::String(key.label())
                         } else {
-                            key.value(self)?.text()
+                            key.value(self)?
                         };
                         let base = pop(&mut stack)?.value(self)?;
+                        let key = Self::property_key(&base, key);
                         stack.push(Cell::Member(base, key));
                     }
                     0x32 => {
@@ -320,12 +335,16 @@ impl Runtime<'_> {
                         }
                         return Ok(Some(Completion::Throw(value, origin)));
                     }
-                    0x55 => {
+                    0x55 | 0x5c => {
                         let (params, body) = program.function_body(pc, true)?;
+                        let body=Stmt::Compiled(program.clone(),body);
+                        let body=if i.op==0x5c{Stmt::Synchronized(Box::new(body))}else{body};
                         push = Some(self.function(
                             None,
                             params,
-                            Rc::new(vec![Stmt::Compiled(program.clone(), body)]),
+                            Rc::new(vec![body]),
+                            true,
+                            false, // 0x09 / 0x2c already distinguish assignment and declaration.
                         ));
                         pc = program.jump((i.end as i64 + i.number as i64) as usize)?;
                     }
@@ -340,7 +359,13 @@ impl Runtime<'_> {
                         }
                         handlers.push(Handler { start: pc, catch, finally, end, depth: stack.len(),
                             caught_depth: self.caught.len(), region: Region::Try, pending: None,
-                            pending_diagnostic: None, caught_origin: None });
+                            pending_diagnostic: None, caught_origin: None,
+                            // try/finally without catch has a compiler-generated
+                            // discard/null/rethrow block, not a user catch clause.
+                            explicit_catch: !matches!(program.instructions.get(catch..catch + 3),
+                                Some(code) if matches!(code[0].op, 0xb | 0x2d)
+                                    && code[1].op == 0x25 && code[2].op == 0x39),
+                            caught: false });
                     }
                     0x3b => {
                         let handler = handlers.last().ok_or("compiled catch without try")?;
@@ -361,14 +386,13 @@ impl Runtime<'_> {
                         let target = pop(&mut stack)?;
                         let cursor = stack.last_mut().ok_or("compiled for-in missing cursor")?;
                         if matches!(cursor, Cell::Value(Value::Number(Number::Integer(0)))) {
-                            *cursor = Cell::Enumerator { keys: self.enumeration_keys(source)?, next: 0 };
+                            *cursor = Cell::Enumerator(self.enumerate(source)?);
                         }
-                        let Cell::Enumerator { keys, next } = cursor else {
+                        let Cell::Enumerator(keys) = cursor else {
                             return Err("invalid compiled for-in cursor".into());
                         };
-                        if let Some(key) = keys.get(*next) {
-                            target.set(self, key.clone(), false)?;
-                            *next += 1;
+                        if let Some(key) = keys.next() {
+                            target.set(self, key, false)?;
                             push = Some(Value::Bool(true));
                         } else {
                             push = Some(Value::Bool(false));
@@ -383,7 +407,7 @@ impl Runtime<'_> {
                 }
                 Ok(None)
             })();
-            let completion = match result {
+            let mut completion = match result {
                 Ok(Some(completion)) => completion,
                 Ok(None) => continue,
                 Err(Fault::Host(e)) => {
@@ -394,11 +418,12 @@ impl Runtime<'_> {
                     )))
                 }
                 Err(Fault::Script(value)) => Completion::Throw(value, pc - 1),
+                Err(Fault::Return(value, depth)) => Completion::Return(value, depth),
             };
             loop {
                 if let Some(handler) = handlers.last_mut() {
-                    if matches!(&completion, Completion::Jump(target) if handler.contains(*target)) {
-                        if let Completion::Jump(target) = completion { pc = target; }
+                    if matches!(&completion, Completion::Jump(target) | Completion::FinallyJump(target) if handler.contains(*target)) {
+                        if let Completion::Jump(target) | Completion::FinallyJump(target) = completion { pc = target; }
                         break;
                     }
                     if let Completion::Throw(value, origin) = &completion {
@@ -409,6 +434,7 @@ impl Runtime<'_> {
                             };
                             self.caught.push(value.clone());
                             handler.region = Region::Catch;
+                            handler.caught = handler.explicit_catch;
                             handler.caught_origin = Some(*origin);
                             stack.truncate(handler.depth);
                             stack.push(Cell::Value(value));
@@ -429,11 +455,34 @@ impl Runtime<'_> {
                     }
                     let handler = handlers.pop().unwrap();
                     self.caught.truncate(handler.caught_depth);
+                    if handler.region == Region::Finally {
+                        match completion {
+                            Completion::FinallyJump(_) if !handler.caught || matches!(handler.pending,
+                                Some(Completion::Flow(Flow::Return(_)) | Completion::Return(..) | Completion::Throw(..))) => {
+                                completion = handler.pending.unwrap_or(Completion::Jump(handler.end));
+                                self.diagnostics.fault = handler.pending_diagnostic;
+                            }
+                            Completion::Flow(Flow::Return(_)) | Completion::Return(..) if !handler.caught => {
+                                let cleanup_depth = match completion { Completion::Return(_, depth) => depth, _ => 0 };
+                                match handler.pending {
+                                Some(Completion::Flow(Flow::Return(value))) => {
+                                    completion = Completion::Return(value, cleanup_depth + 1);
+                                }
+                                Some(Completion::Return(value, depth)) => {
+                                    completion = Completion::Return(value, depth + cleanup_depth + 1);
+                                }
+                                _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     continue;
                 }
                 match completion {
                     Completion::Flow(flow) => return Ok(flow),
-                    Completion::Jump(target) => { pc = target; break; }
+                    Completion::Jump(target) | Completion::FinallyJump(target) => { pc = target; break; }
+                    Completion::Return(value, depth) => return Err(Fault::Return(value, depth)),
                     Completion::Throw(value, origin) => {
                         let fault = Fault::Script(value);
                         if self.diagnostic_needed(&fault) {

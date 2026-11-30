@@ -162,8 +162,11 @@ fn source(out: &mut String, span: &parser::SourceSpan) {
 }
 impl Runtime<'_> {
     pub(super) fn diagnostic_needed(&self, fault: &Fault) -> bool {
-        !matches!(fault, Fault::Script(_))
-            || !self.diagnostics.discard_script_fault.last().copied().unwrap_or(false)
+        match fault {
+            Fault::Return(..) => false,
+            Fault::Host(_) => true,
+            Fault::Script(_) => !self.diagnostics.discard_script_fault.last().copied().unwrap_or(false),
+        }
     }
     pub(super) fn diagnostic_enter(&mut self, label: &str, function: &Rc<Function>) {
         self.diagnostics.frames.push(Frame { label: label.into(), function: function.clone(),
@@ -266,6 +269,7 @@ impl Runtime<'_> {
                     let _ = writeln!(out, "KS throw\t{kind}\t{text}");
                 }
                 Fault::Host(message) => { let _ = writeln!(out, "Host error\t{}", atom(message)); }
+                Fault::Return(..) => unreachable!("return is not an error diagnostic"),
             }
         }
     }

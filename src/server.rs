@@ -598,6 +598,50 @@ fn notice_calculation(query: &str, request: &RequestContext) -> bool {
             None | Some("" | "0")
         )
 }
+/// Database read phase of stock reports. Editors, imports, exchange and label
+/// printing can write; a heavy lane alone does not imply a read-only report.
+pub(crate) fn report_snapshot(dir: &VirtualDir, object: &str, request: &RequestContext) -> bool {
+    if !dir.mapped_to.eq_ignore_ascii_case("spb.dbs") { return false; }
+    let object = object.to_ascii_lowercase();
+    if object == "deleteobject" { return deletion_preview(request); }
+    if matches!(object.as_str(),
+        "statistica1" | "statotchet1" | "statotchet111" | "statotchet221"
+        | "statotchetbankr" | "statotchetbankr11" | "statotchetbankr16" | "statotchetbankr22"
+        | "statotchet191" | "statnoreglament" | "statnoreglament2" | "statnoreglament24"
+        | "checkstatcard2" | "checkstatcard3" | "statreportcard" | "stat3"
+        | "dateandjudgeanshlag" | "busy_judges" | "reportforpostservices") { return true; }
+    let query = request.target.split_once('?').map_or("", |(_, q)| q);
+    if object == "anshlag" { return notice_calculation(query, request); }
+    if object == "regletters" {
+        let path = percent_decode(request.target.split('?').next().unwrap_or("")).unwrap_or_default();
+        if let Some(tail) = path.strip_prefix(dir.path.trim_end_matches('/')) {
+            return lane(&format!("/20a{tail}?{query}"), request) == Lane::Heavy;
+        }
+    }
+    false
+}
+/// Snapshot only the read-only preview; uncertain or repeated controls fall
+/// back to the stored script. In particular fser=1 must never become read-only.
+pub(crate) fn deletion_preview(request: &RequestContext) -> bool {
+    if !matches!(request.method.as_str(), "GET" | "POST") { return false; }
+    let query = request.target.split_once('?').map_or("", |(_, q)| q);
+    let mut view = None;
+    let mut execute = None;
+    for (encoded, pairs) in [(true, query.split('&').filter_map(|p| p.split_once('=')).map(|(k,v)| (k.to_owned(),v.to_owned())).collect::<Vec<_>>()), (false, request.form.clone())] {
+        let mut seen = std::collections::HashSet::new();
+        for (key, value) in pairs {
+            let (key, value) = if encoded {
+                let (Ok(key), Ok(value)) = (percent_decode(&key), percent_decode(&value.replace('+', " "))) else { return false; };
+                (key, value)
+            } else { (key, value) };
+            if key == "fview" || key == "fser" {
+                if !seen.insert(key.clone()) { return false; }
+                if key == "fview" { view = Some(value); } else { execute = Some(value); }
+            }
+        }
+    }
+    view.as_deref() == Some("1") && matches!(execute.as_deref(), None | Some("") | Some("0"))
+}
 fn lane(target: &str, request: &RequestContext) -> Lane {
     let method = request.method.as_str();
     let has_body = !request.body.is_empty() || !request.form.is_empty();

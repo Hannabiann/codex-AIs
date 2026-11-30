@@ -1,5 +1,6 @@
 //! Source KS frontend. Independent of the binary KS instruction format.
 pub(crate) mod compiled;
+pub(crate) mod compiler;
 pub mod parser;
 pub mod number;
 pub mod runtime;

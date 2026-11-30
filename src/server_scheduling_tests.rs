@@ -212,6 +212,44 @@ fn route_classification_keeps_search_and_owner_separate_from_shared_bulk() {
 }
 
 #[test]
+fn report_views_cover_calculation_but_never_editors_or_exchange() {
+    let dir = VirtualDir { path: "/court".into(), mapped_to: "spb.dbs".into(), ..Default::default() };
+    let mut request = RequestContext { method: "POST".into(), ..Default::default() };
+    for name in ["StatOtchet221", "statnoreglament", "checkStatCard3", "reportForPostServices", "busy_judges"] {
+        assert!(report_snapshot(&dir, name, &request), "{name}");
+    }
+    for name in ["DeleteObject", "statcard171", "ispravlenieForm", "senddocs", "bankrotanshlag", "sticker", "mgmt", "convertToExcel"] {
+        assert!(!report_snapshot(&dir, name, &request), "{name}");
+    }
+    request.target = "/court?anshlag&go=ok".into();
+    assert!(report_snapshot(&dir, "anshlag", &request));
+    request.form = vec![("mode".into(), "1".into())];
+    assert!(!report_snapshot(&dir, "anshlag", &request));
+    request.target = "/court?regletters&mode=1".into(); request.form.clear();
+    assert!(report_snapshot(&dir, "regletters", &request));
+    request.form = vec![("mode".into(), "2".into())];
+    assert!(!report_snapshot(&dir, "regletters", &request));
+    let other = VirtualDir { mapped_to: "custom.dbs".into(), ..Default::default() };
+    assert!(!report_snapshot(&other, "StatOtchet221", &request));
+}
+
+#[test]
+fn deletion_preview_snapshot_excludes_execution_and_ambiguous_controls() {
+    let dir = VirtualDir { path: "/20a".into(), mapped_to: "spb.dbs".into(), ..Default::default() };
+    let mut r = RequestContext { method: "GET".into(), target: "/20a?DeleteObject&fview=1".into(), ..Default::default() };
+    assert!(report_snapshot(&dir, "DeleteObject", &r));
+    r.method = "POST".into();
+    r.form = vec![("fser".into(), "0".into())];
+    assert!(report_snapshot(&dir, "DeleteObject", &r));
+    r.form[0].1 = "1".into();
+    assert!(!report_snapshot(&dir, "DeleteObject", &r));
+    r.form.clear(); r.target.push_str("&fser=1");
+    assert!(!report_snapshot(&dir, "DeleteObject", &r));
+    r.target = "/20a?DeleteObject&fview=1&fview=1".into();
+    assert!(!report_snapshot(&dir, "DeleteObject", &r));
+}
+
+#[test]
 fn maintenance_scans_leave_word_free_but_user_sync_keeps_its_owner() {
     let mut request=RequestContext { method: "GET".into(), ..Default::default() };
     assert_eq!(lane("/20a?mgmt",&request),Lane::Interface);
