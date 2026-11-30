@@ -111,15 +111,8 @@ impl TextColumns {
         if column.bytes > MAX_COLUMN_BYTES {
             return;
         }
-        let stale: Vec<_> = self
-            .entries
-            .keys()
-            .filter(|k| k.0 == key.0 && k.1 != key.1)
-            .cloned()
-            .collect();
-        for k in stale {
-            self.remove(&k);
-        }
+        // A long-running report and live requests can need different epochs.
+        // Keep both under the same byte/entry budget; generation is in the key.
         self.remove(&key);
         while self.entries.len() >= MAX_ENTRIES || self.bytes + column.bytes > MAX_BYTES {
             let oldest = self
@@ -246,5 +239,17 @@ mod tests {
         assert!(cache.get(&key, &[3, 9]).is_none());
         let mut revised = key; revised.1 += 1;
         assert!(cache.get(&revised, &[3, 9, 20]).is_none());
+    }
+    #[test]
+    fn text_columns_keep_live_and_report_generations() {
+        let mut cache = TextColumns::default();
+        let key = (PathBuf::from("synthetic.db4"), 1, 7, 27, 12);
+        let mut revised = key.clone(); revised.1 = 2;
+        for k in [revised.clone(), key.clone()] {
+            let mut c = Column::new(&[3]); c.add(3, k.1.to_string());
+            cache.insert(k, Arc::new(c));
+        }
+        assert!(cache.get(&key, &[3]).unwrap().values.contains_key("1"));
+        assert!(cache.get(&revised, &[3]).unwrap().values.contains_key("2"));
     }
 }

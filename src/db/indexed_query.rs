@@ -11,11 +11,14 @@ use std::{path::PathBuf, sync::Arc};
 type RangeKey = (PathBuf, u64, u16, String);
 #[derive(Debug, Default)]
 pub(super) struct ReverseLinks {
+    // Include generation in every key: current requests and report views may
+    // publish results for the same area concurrently. Admission budgets remain
+    // shared across all generations.
     entries:
-        std::collections::BTreeMap<(PathBuf, u16), (u64, std::sync::Arc<Vec<(u16, u32, u32)>>)>,
+        std::collections::BTreeMap<(PathBuf, u16, u64), (u64, std::sync::Arc<Vec<(u16, u32, u32)>>)>,
     count: usize,
     targets: std::collections::BTreeMap<
-        (PathBuf, u16, u32),
+        (PathBuf, u16, u32, u64),
         (
             u64,
             std::sync::Arc<std::collections::BTreeMap<u16, Vec<u32>>>,
@@ -23,7 +26,7 @@ pub(super) struct ReverseLinks {
         ),
     >,
     target_count: usize,
-    fields: std::collections::BTreeMap<(PathBuf, u16, u16), (u64, std::sync::Arc<Vec<(u32, u32)>>)>,
+    fields: std::collections::BTreeMap<(PathBuf, u16, u16, u64), (u64, std::sync::Arc<Vec<(u32, u32)>>)>,
     field_count: usize,
 }
 enum ReverseHit {
@@ -64,20 +67,38 @@ impl ReverseLinks {
         target: u32,
         revision: u64,
     ) -> Option<ReverseHit> {
-        if let Some((r, items, _)) = self.targets.get(&(path.clone(), area, target)) {
+        if let Some((r, items, _)) = self.targets.get(&(path.clone(), area, target, revision)) {
             if *r == revision {
                 return Some(ReverseHit::Target(items.clone()));
             }
         }
-        if let Some((r, items)) = self.fields.get(&(path.clone(), area, attribute)) {
+        if let Some((r, items)) = self.fields.get(&(path.clone(), area, attribute, revision)) {
             if *r == revision {
                 return Some(ReverseHit::Field(items.clone()));
             }
         }
         self.entries
-            .get(&(path.clone(), area))
+            .get(&(path.clone(), area, revision))
             .filter(|(r, _)| *r == revision)
             .map(|(_, items)| ReverseHit::Full(items.clone()))
+    }
+}
+#[cfg(test)]
+mod report_cache_tests {
+    use super::*;
+    #[test]
+    fn reverse_links_keep_both_generations() {
+        let mut cache = ReverseLinks::default(); let p = PathBuf::from("volume.db4");
+        for (revision, oid) in [(2, 102), (1, 101)] {
+            cache.entries.insert((p.clone(), 7, revision), (revision, Arc::new(vec![(3, 77, oid)])));
+            cache.fields.insert((p.clone(), 8, 3, revision), (revision, Arc::new(vec![(77, oid)])));
+            cache.targets.insert((p.clone(), 9, 77, revision), (revision, Arc::new(std::collections::BTreeMap::from([(3, vec![oid])])), 1));
+        }
+        for area in [7, 8, 9] {
+            assert_eq!(cache.get(&p, area, 3, 77, 1).unwrap().ids(3, 77), vec![101]);
+            assert_eq!(cache.get(&p, area, 3, 77, 2).unwrap().ids(3, 77), vec![102]);
+            assert!(cache.get(&p, area, 3, 77, 3).is_none());
+        }
     }
 }
 /// Complete results for immutable volume indexes, never a restricted subset.
@@ -317,7 +338,7 @@ impl Db4Engine {
                         .lock()
                         .map_err(|_| "reverse link cache poisoned")?;
                     if let Some(items) = field_index {
-                        let key = (path.clone(), area.id, attribute);
+                        let key = (path.clone(), area.id, attribute, revision);
                         if let Some((_, old)) = cache.fields.remove(&key) {
                             cache.field_count -= old.len();
                         }
@@ -333,7 +354,7 @@ impl Db4Engine {
                         cache.fields.insert(key, (revision, items));
                     }
                     if let Some(items) = full {
-                        let key = (path.clone(), area.id);
+                        let key = (path.clone(), area.id, revision);
                         if let Some((_, old)) = cache.entries.remove(&key) {
                             cache.count -= old.len();
                         }
@@ -349,7 +370,7 @@ impl Db4Engine {
                     // When the complete index is too dense, a target's other
                     // unindexed fields are still complete and reusable.
                     if count <= 2_000_000 {
-                        let key = (path.clone(), area.id, target);
+                        let key = (path.clone(), area.id, target, revision);
                         if let Some((_, _, old)) = cache.targets.remove(&key) {
                             cache.target_count -= old;
                         }

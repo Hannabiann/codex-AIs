@@ -70,7 +70,7 @@ pub(crate) fn save(path: &Path, parent: u32, updates: &[Update]) -> Result<(), S
     let _lock = volume_lock(path)?;
     recover_locked(path)?;
     check_volume_budget(path)?;
-    let old = Arc::new(std::fs::read(path).map_err(|e| e.to_string())?);
+    let old = read_image(path)?;
     let mut index = MainKey::from_image(old.clone())?;
     let mut next_oid = parent;
     let mut changes = Vec::new();

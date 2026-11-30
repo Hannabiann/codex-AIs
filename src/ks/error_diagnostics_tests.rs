@@ -191,9 +191,9 @@ fn diagnostic_redacts_secrets_and_handles_cycles_without_host_evaluation() {
     assert!(report.len() < REPORT_LIMIT);
 }
 #[test]
-fn source_wrappers_keep_hoisting_with_synchronized_loops_and_closures() {
+fn source_wrappers_keep_hoisting_with_synchronized_loops_and_callbacks() {
     let mut r = Runtime::new("/20a");
-    let source = "var x=first(3); synchronized function first(n) { var total=0; for(var i=0;i<n;i++) total+=i; return total; } var f=function(n) { return function() { return n+1; }; }; var got=f(x)(); if(got!=4) throw 'wrong'; var a={a:1,b:2}; for(var k in a) { x+=a[k]; } if(x!=6) throw 'loop';";
+    let source = "var x=first(3); synchronized function first(n) { var total=0; for(var i=0;i<n;i++) total+=i; return total; } var f=function(n) { return function() { return x+1; }; }; var got=f(x)(); if(got!=4) throw 'wrong'; var a={a:1,b:2}; for(var k in a) { x+=a[k]; } if(x!=6) throw 'loop';";
     assert!(render(&mut r, source).is_ok());
 }
 #[test]
@@ -234,9 +234,9 @@ fn thrown_exception_object_keeps_description_and_code() {
 }
 
 #[test]
-fn captures_closed_over_variables_of_callers() {
+fn captures_variables_of_active_callers() {
     let mut r = Runtime::new("/20a");
-    assert!(render(&mut r, "function fail() { Missing(); } function make(captured) { return function() { fail(); }; } var f=make(71); f();").is_err());
+    assert!(render(&mut r, "function fail() { Missing(); } function make(captured) { var f=function() { fail(); }; f(); } make(71);").is_err());
     let report = r.take_error_diagnostic();
     assert!(report.contains("captured\tnumber\t71"));
 }

@@ -665,7 +665,12 @@ impl Runtime<'_> {
                 }
             };
             if method == "Compile" {
-                super::parser::parse(&source).map_err(|e| format!("temporary KS syntax: {e}"))?;
+                let code=crate::ks::compiler::compile(&source)?;
+                let mut d=doc.borrow_mut();
+                let (id,_)=self.field_definition(d.scope,d.area,&args[0])?.ok_or("temporary script field missing")?;
+                let position=d.fields.iter().position(|f|f.as_ref().is_some_and(|f|f.id==id&&matches!(f.value,Data::Binary{kind:Some(k),..} if k==id)));
+                let field=Some(Field{id,wire_type:8,value:Data::Binary{data:code,kind:Some(id),file:None}});
+                if let Some(index)=position{d.fields[index]=field;d.streams.remove(&index);}else{d.fields.push(field);}
                 return Ok(Value::Null);
             }
             return self.execute_code(&source, args.get(1).cloned());

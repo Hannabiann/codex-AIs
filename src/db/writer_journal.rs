@@ -503,3 +503,38 @@ pub(super) fn recover(base: &Path) -> Result<Option<bool>, String> {
     sync_parent(base)?;
     Ok(Some(journal.committed))
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires KODEKS_KOD_TEST_VOLUME pointing to a reference DB4; writes only private temporary copies"]
+fn executable_kod_batch_recovers_at_every_publication_stage() {
+    use super::super::fields::{Field,Record,Value};
+    use std::sync::Arc;
+    let source=PathBuf::from(std::env::var_os("KODEKS_KOD_TEST_VOLUME").expect("reference DB4 required"));
+    let old=Arc::new(std::fs::read(&source).unwrap());
+    let root=std::env::temp_dir().join(format!("codex-kod-journal-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&root).unwrap();
+    let mut records=Vec::new();
+    for (i,area,attr) in [(0,1002,7),(1,1010,3),(2,7341,0)] {
+        let mut fields=vec![Field{id:1,wire_type:2,value:Value::String(format!("Own KOD journal {i}").into_bytes())},Field{id:1024,wire_type:5,value:Value::Integer(934990001+i)}];
+        if attr!=0 {fields.push(Field{id:attr,wire_type:4,value:super::plain_text(b"Output().PrintS(42);".to_vec()).unwrap()});}
+        let mut record=Record{area,flags:0,fields:fields.into()};super::canonicalize(&mut record);
+        records.push(super::kod::prepare(&record).unwrap());
+    }
+    for step in [Step::Journal,Step::BackupPage,Step::Backup,Step::BasePage,Step::Base,Step::Marker,Step::Commit] {
+        let base=root.join(format!("{step:?}.db4"));std::fs::write(&base,&*old).unwrap();
+        let expected=super::kod::preview(&base,&records).unwrap();assert!(expected.iter().all(|c|!c.exists()));
+        let new=super::index_delta::candidate_from_image(&base,&records,&[],old.clone()).unwrap();
+        let encoded=plan(&old,&new).expect("page journal eligible");
+        // A previous backup must be refreshed too: exercise its partial write.
+        std::fs::write(sidecar(&base,".codex-backup"),&new).unwrap();
+        assert!(apply_shared(&base,&old,&new,&encoded,None,|at|if at==step{Err("simulated interruption".into())}else{Ok(())}).is_err(),"{step:?}");
+        let committed=step==Step::Commit;
+        assert_eq!(recover(&base).unwrap(),Some(committed),"{step:?}");
+        assert_eq!(std::fs::read(&base).unwrap(),if committed{new}else{(*old).clone()},"{step:?}");
+        assert_eq!(recover(&base).unwrap(),None);
+        let restored=super::kod::preview(&base,&records).unwrap();
+        for (state,record) in restored.iter().zip(&records) {assert_eq!(state.identical(record),committed);}
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

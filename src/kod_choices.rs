@@ -27,7 +27,7 @@ impl Choices {
         for i in 0..rows.len() {
             for j in i + 1..rows.len() {
                 if keys[i].0 == keys[j].0
-                    || (keys[i].1 == keys[j].1 && keys[i].2 == keys[j].2)
+                    || (keys[i].1 != 1002 && keys[i].1 == keys[j].1 && keys[i].2 == keys[j].2)
                     || deletes(&rows[i], keys[j].0)
                     || deletes(&rows[j], keys[i].0)
                 {

@@ -1,13 +1,8 @@
 //! Read-only DB40 metadata. Native Volume.name: 005edc8a / 005f2ce0.
 //! updatenum: 005edeb7, loaded from header +0x21 at 005f2d50.
-use std::{fs::File, io::Read, path::Path};
+use std::path::Path;
 pub fn metadata(path: &Path, id: u32) -> Result<crate::ks::database::Volume, String> {
-    super::writer::ensure_recovered(path)?;
-    let _publication = super::writer::open_guard()?;
-    let mut header = [0u8; 0x121];
-    File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let header = super::mainkey::MainKey::open(path)?.read(0, 0x121)?;
     if &header[..4] != b"DB40" {
         return Err("unsupported volume metadata format".into());
     }

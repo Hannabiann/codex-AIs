@@ -39,7 +39,13 @@ impl Program {
             }
             p += 1;
         } else {
-            for op in [2, 0x2b, 0x38, 0xb] { expect(p, op)?; p += 1; }
+            for op in [2, 0x2b, 0x38] { expect(p, op)?; p += 1; }
+            // Both discard forms are emitted by 5.3, depending on the
+            // declaration's surrounding statement (e.g. a loop or callback).
+            if !code.get(p).is_some_and(|i| matches!(i.op, 0xb | 0x2d)) {
+                return Err("invalid named function argument binding".into());
+            }
+            p += 1;
         }
         let mut params = Vec::new();
         while code.get(p).is_some_and(|i| i.op == 0x36) {
@@ -120,7 +126,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
                     i.number = r.u32()? as i32;
                 }
             }
-            3 | 0x1a | 0x1b | 0x23 | 0x55 => i.number = r.u32()? as i32,
+            3 | 0x1a | 0x1b | 0x23 | 0x55 | 0x5c => i.number = r.u32()? as i32,
             0x3f => i.real = f64::from_le_bytes(r.bytes(8)?.try_into().unwrap()),
             0x56 => i.integer = i64::from_le_bytes(r.bytes(8)?.try_into().unwrap()),
             0x2a | 0x30 => i.number = r.u8()? as i32,
@@ -155,7 +161,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
         positions,
     });
     for i in &program.instructions {
-        if matches!(i.op, 0x1a | 0x1b | 0x23 | 0x3d | 0x3e | 0x55) {
+        if matches!(i.op, 0x1a | 0x1b | 0x23 | 0x3d | 0x3e | 0x55 | 0x5c) {
             let target = (i.end as i64 - if matches!(i.op, 0x3d | 0x3e) { 2 } else { 0 })
                 .checked_add(i.number as i64)
                 .filter(|n| *n >= 0)
@@ -186,4 +192,30 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
     }
     ast.push(Stmt::Compiled(program, main));
     Ok(ast)
+}
+
+/// Validate persistent executable input without running it. In addition to the
+/// decoder's branches, exception tables and anonymous entries must be complete.
+pub(crate) fn validate(bytes: &[u8]) -> Result<(), String> {
+    let ast = parse(bytes)?;
+    let Some(Stmt::Compiled(program, _)) = ast.last() else { return Err("KS program entry missing".into()); };
+    if !program.instructions.last().is_some_and(|i| i.op == 0) {
+        return Err("KS bytecode end marker missing".into());
+    }
+    for i in &program.instructions {
+        if i.op == 0x3a {
+            let catch = i.at.checked_add(12).and_then(|n| n.checked_add(i.offsets[0] as usize)).ok_or("KS exception offset overflow")?;
+            let end = i.at.checked_add(20).and_then(|n| n.checked_add(i.offsets[2] as usize)).ok_or("KS exception offset overflow")?;
+            program.jump(catch)?; program.jump(end)?;
+            if catch < i.end || end <= catch { return Err("Invalid KS exception table".into()); }
+            if i.offsets[1] != 0 {
+                let finally = i.at.checked_add(16).and_then(|n| n.checked_add(i.offsets[1] as usize)).ok_or("KS exception offset overflow")?;
+                program.jump(finally)?;
+                if finally <= catch || finally >= end { return Err("Invalid KS finally table".into()); }
+            }
+        } else if matches!(i.op, 0x55 | 0x5c) {
+            program.function_body(program.jump(i.end)?, true)?;
+        }
+    }
+    Ok(())
 }

@@ -309,11 +309,13 @@ impl Runtime<'_> {
         }
     }
     pub fn begin_request(&mut self, request: &crate::server::RequestContext) -> Result<(), String> {
+        self.preview_request = crate::deletion_preview::Request::parse(request, &self.path);
         self.begin_connection(request, false)
     }
     /// Only the in-process At dispatcher calls this entry point. A scheduler
     /// Connection has a Request, but no HTTP protocol or authenticated user.
     pub fn begin_scheduled_request(&mut self, target: &str) -> Result<(), String> {
+        self.preview_request = None;
         self.begin_connection(
             &crate::server::RequestContext {
                 target: target.into(),

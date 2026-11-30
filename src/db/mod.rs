@@ -16,7 +16,7 @@ use fields::{parse_record, Record};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_CANDIDATE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_INDEX_ENTRIES: usize = 50_000;
@@ -58,7 +58,7 @@ pub struct Volume {
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
-    index: OnceLock<Result<VolumeIndex, String>>,
+    index: OnceLock<Result<Arc<VolumeIndex>, String>>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigValue {
@@ -179,13 +179,23 @@ fn volume_key(s: &str) -> String {
 fn indexed_catalog(
     volume: &Volume,
     v: usize,
+    visit: impl FnMut(&Record),
+) -> Result<VolumeIndex, String> {
+    // Shared catalogues must never inherit a request's private DB4 view.
+    catalog_from_reader(volume, v, mainkey::MainKey::open_committed(&volume.path)?, visit)
+}
+fn catalog_from_reader(
+    volume: &Volume,
+    v: usize,
+    mut tree: mainkey::MainKey,
     mut visit: impl FnMut(&Record),
 ) -> Result<VolumeIndex, String> {
     eprintln!(
         "Reading MainKey catalog {} ({} bytes; no file scan)",
         volume.name, volume.size
     );
-    let mut tree = mainkey::MainKey::open(&volume.path)?;
+    // This catalog is shared for the engine lifetime. Never seed it from a
+    // deletion's private images; object reads use the transaction-aware reader.
     let entries = tree.entries(MAX_INDEX_ENTRIES)?;
     let hdr = tree.read(0, 289)?;
     let size = tree.snapshot_size();
@@ -310,6 +320,7 @@ impl Db4Engine {
 
     pub fn init_from_config_root(root: impl AsRef<Path>) -> Result<Self, String> {
         let root = root.as_ref().canonicalize().map_err(|e| e.to_string())?;
+        writer::cascade::ensure_root(&root)?;
         let mut engine = Self::default();
         engine.queries = shared_query::SharedQueries::for_root(&root)?;
         // Only bootstrap names are built in. Never enumerate all database files.
@@ -339,7 +350,7 @@ impl Db4Engine {
             .map_err(|_| "scan lock poisoned")? = config_index.stats.accepted;
         engine.volumes[config_v]
             .index
-            .set(Ok(config_index))
+            .set(Ok(Arc::new(config_index)))
             .map_err(|_| "config index already initialized")?;
         let web = web_node(&config)?;
         engine.web_config = registry_config(&config, web);
@@ -456,7 +467,8 @@ impl Db4Engine {
         }
         Ok(None) // No basename fallback: old/base.db4 is not base.db4.
     }
-    fn index(&self, v: usize) -> Result<&VolumeIndex, String> {
+    fn index(&self, v: usize) -> Result<Arc<VolumeIndex>, String> {
+        if writer::report::active() { return writer::report::catalog(&self.volumes[v], v); }
         self.volumes[v]
             .index
             .get_or_init(|| {
@@ -468,9 +480,10 @@ impl Db4Engine {
                 let index = indexed_catalog(&self.volumes[v], v, |_| {})
                     .map_err(|e| format!("{}: {e}", self.volumes[v].name))?;
                 *total += index.stats.accepted;
-                Ok(index)
+                Ok(Arc::new(index))
             })
             .as_ref()
+            .cloned()
             .map_err(Clone::clone)
     }
     pub fn resolve_virtual_dir(&self, path: &str) -> Option<&VirtualDir> {
@@ -1072,6 +1085,22 @@ impl Db4Engine {
             index.record(entry).map(RecordLookup::Present)
         })
     }
+    fn visit_links(
+        &self, preferred: &str, ids: &[u32],
+        visit: &mut impl FnMut(u32, Option<(u16, Vec<(u16, u32)>)>) -> Result<(), String>,
+    ) -> Result<Option<()>, String> {
+        let Some(v) = self.volume_id(preferred)? else { return Ok(None); };
+        self.with_reader(v, |tree| {
+            let mut entries = tree.lookup_many(ids)?;
+            for entry in entries.iter().filter(|e| e.block == u32::MAX) { visit(entry.oid, None)?; }
+            entries.retain(|e| e.block != u32::MAX);
+            tree.scan_link_prefixes(&mut entries, |tree, entry, bytes| {
+                visit(entry.oid, Some(tree.record_links_from_prefix(entry, bytes)?))?;
+                Ok(true)
+            })?;
+            Ok(Some(()))
+        })
+    }
     fn visit_attributes(
         &self, preferred: &str, ids: &[u32],
         visit: &mut impl FnMut(u32, Option<fields::ScalarRecord>) -> Result<(), String>,
@@ -1123,6 +1152,12 @@ impl Db4Engine {
         read: impl FnOnce(&mut mainkey::MainKey) -> Result<T, String>,
     ) -> Result<T, String> {
         crate::execution::check()?;
+        if writer::cascade::active() {
+            return writer::cascade::with_reader(&self.volumes[v].path, read);
+        }
+        if writer::report::active() {
+            return writer::report::with_reader(&self.volumes[v].path, self.decoded.clone(), read);
+        }
         self.refresh_writes()?;
         let mut readers = self
             .readers
@@ -1143,6 +1178,9 @@ impl Db4Engine {
         read(index)
     }
     fn refresh_writes(&self) -> Result<(), String> {
+        // Private views have their own file readers. Their pinned epoch must
+        // not reset the shared live-reader cache while other requests use it.
+        if writer::report::active() || writer::cascade::active() { return Ok(()); }
         use std::sync::atomic::Ordering;
         let current = writer::epoch();
         if self.write_epoch.load(Ordering::Acquire) != current {

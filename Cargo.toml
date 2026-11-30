@@ -1,10 +1,14 @@
 [package]
 name = "codex-ais"
-version = "0.33.0"
+version = "0.34.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Portable Rust compatibility server for Kodeks-based court information systems"
 rust-version = "1.89"
+
+[features]
+# Local crash/cancellation experiments only; never enabled in release artifacts.
+fault-injection = []
 
 [[bin]]
 name = "codex-AIs"

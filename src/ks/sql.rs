@@ -1302,10 +1302,14 @@ impl Parser {
     }
 }
 
+#[path = "sql_text_equal.rs"]
+mod text_equal;
+pub use text_equal::ExactText;
+
 #[derive(Clone, Debug)]
 pub enum Matcher {
     Contains(field_contains::Pattern),
-    Exact(String),
+    Exact(ExactText),
     Like {
         residual: regex::Regex,
         indexed: regex::Regex,
@@ -1327,7 +1331,7 @@ impl Matcher {
             Self::Contains(pattern) => pattern.matches(text),
             // Equality folds case. Native LIKE has distinct index-mask and
             // residual comparisons (notably for lowercase ё).
-            Self::Exact(value) => text.to_lowercase() == value.to_lowercase(),
+            Self::Exact(value) => value.matches(text),
             Self::Like { residual, .. } => residual.is_match(text),
         }
     }
@@ -1340,7 +1344,7 @@ impl Matcher {
 }
 pub fn matcher(value: &str, like: bool) -> Result<Matcher, String> {
     if !like {
-        return Ok(Matcher::Exact(value.into()));
+        return Ok(Matcher::Exact(ExactText::new(value)));
     }
     if value.len() > 4096 {
         return Err("SQL LIKE pattern limit".into());

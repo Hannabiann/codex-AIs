@@ -38,7 +38,7 @@ pub enum Expr {
     Member(Box<Expr>, Box<Expr>),
     Array(Vec<Expr>),
     Object(Vec<(String, Expr)>),
-    Function(Option<String>, Vec<String>, Rc<Vec<Stmt>>),
+    Function(Option<String>, Vec<String>, Rc<Vec<Stmt>>, bool),
 }
 #[derive(Debug, Clone)]
 pub enum Part {
@@ -375,6 +375,8 @@ pub struct Parser {
     at: usize,
     depth: usize,
     no_in: bool,
+    variable_initializer: bool,
+    case_statement_depth: Option<usize>,
 }
 impl Parser {
     fn new(s: &str) -> Result<Self, Error> {
@@ -385,6 +387,8 @@ impl Parser {
             at: 0,
             depth: 0,
             no_in: false,
+            variable_initializer: false,
+            case_statement_depth: None,
         })
     }
     fn err(&self, s: impl Into<String>) -> Error {
@@ -536,7 +540,10 @@ impl Parser {
                 break;
             }
             let e = if self.eat("=") {
-                Some(self.expr(2)?)
+                let previous = std::mem::replace(&mut self.variable_initializer, true);
+                let value = self.expr(2);
+                self.variable_initializer = previous;
+                Some(value?)
             } else if is_var
                 && [
                     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", ">>>=",
@@ -752,13 +759,19 @@ impl Parser {
                 self.want(":")?;
                 let mut body = Vec::new();
                 while !self.is("case") && !self.is("default") && !self.is("}") && !self.end() {
-                    body.push(self.stmt()?);
+                    let previous=std::mem::replace(&mut self.case_statement_depth,Some(self.depth+1));
+                    let statement=self.stmt();
+                    self.case_statement_depth=previous;
+                    body.push(statement?);
                 }
                 cases.push((c, body));
             }
             return Ok(Stmt::Switch(e, prelude, cases));
         }
         let e = self.expr(0)?;
+        // Native KS accepts one extra ')' after a direct expression statement
+        // in a case arm. It rejects it in var/return, nested blocks and if bodies.
+        if self.case_statement_depth==Some(self.depth) {self.eat(")");}
         self.semi()?;
         Ok(Stmt::Expression(e))
     }
@@ -792,7 +805,7 @@ impl Parser {
                     Some(self.name()?)
                 };
                 let (a, b) = self.params_body()?;
-                Expr::Function(name, a, Rc::new(b))
+                Expr::Function(name, a, Rc::new(b), self.variable_initializer)
             }
             Kind::Word(s) if s == "synchronized" => {
                 self.want("function")?;
@@ -806,6 +819,7 @@ impl Parser {
                     name,
                     a,
                     Rc::new(vec![Stmt::Synchronized(Box::new(Stmt::Block(b)))]),
+                    self.variable_initializer,
                 )
             }
             Kind::Word(s) if s == "new" => {
@@ -1068,7 +1082,7 @@ pub fn parse(s: &str) -> Result<Vec<Stmt>, Error> {
             message: "source limit 2 MiB".into(),
         });
     }
-    Parser::new(s)?.list("")
+    Parser::new(s)?.list("").map(lift_declarations)
 }
 pub fn parse_named(s: &str, name: &str) -> Result<Vec<Stmt>, Error> {
     if s.len() > 2 * 1024 * 1024 {
@@ -1076,5 +1090,95 @@ pub fn parse_named(s: &str, name: &str) -> Result<Vec<Stmt>, Error> {
     }
     let mut parser = Parser::new(s)?;
     parser.diagnostic_source = Some(Rc::new(Source { name: name.into(), text: s.into() }));
-    parser.list("")
+    parser.list("").map(lift_declarations)
+}
+
+// KS 5.3 puts named declarations in the program header, including declarations
+// inside unexecuted blocks and other functions. They share the program's scope;
+// they do not capture the activation in which their source text appears.
+fn lift_declarations(mut body: Vec<Stmt>) -> Vec<Stmt> {
+    fn expression(e: &mut Expr, declarations: &mut Vec<Stmt>) {
+        match e {
+            Expr::Unary(_, e) => expression(e, declarations),
+            Expr::Binary(_, a, b) | Expr::Member(a, b) => {
+                expression(a, declarations); expression(b, declarations);
+            }
+            Expr::Conditional(a, b, c) => {
+                expression(a, declarations); expression(b, declarations); expression(c, declarations);
+            }
+            Expr::Call(f, args) => {
+                expression(f, declarations);
+                for a in args { expression(a, declarations); }
+            }
+            Expr::Array(items) => for item in items { expression(item, declarations); },
+            Expr::Object(items) => for (_, item) in items { expression(item, declarations); },
+            Expr::Function(_, _, body, _) => statements(Rc::<Vec<Stmt>>::make_mut(body), declarations),
+            Expr::Name(_) | Expr::String(_) | Expr::Regex(..) | Expr::Number(_) => {}
+        }
+    }
+    fn declaration_body(s: &mut Stmt, declarations: &mut Vec<Stmt>) {
+        match s {
+            Stmt::Located(_, s) | Stmt::Synchronized(s) => declaration_body(s, declarations),
+            Stmt::Function(_, _, body) => statements(Rc::<Vec<Stmt>>::make_mut(body), declarations),
+            _ => unreachable!(),
+        }
+    }
+    fn statement(s: &mut Stmt, declarations: &mut Vec<Stmt>) {
+        let named = match s.unlocated() {
+            Stmt::Function(..) => true,
+            Stmt::Synchronized(inner) => matches!(inner.unlocated(), Stmt::Function(..)),
+            _ => false,
+        };
+        if named {
+            let mut declaration = std::mem::replace(s, Stmt::Empty);
+            declaration_body(&mut declaration, declarations);
+            declarations.push(declaration);
+            return;
+        }
+        match s {
+            Stmt::Located(_, s) | Stmt::Synchronized(s) => statement(s, declarations),
+            Stmt::Block(body) => statements(body, declarations),
+            Stmt::Expression(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => expression(e, declarations),
+            Stmt::Var(items) => for (_, e) in items { if let Some(e) = e { expression(e, declarations); } },
+            Stmt::If(e, a, b) => {
+                expression(e, declarations); statement(a, declarations);
+                if let Some(b) = b { statement(b, declarations); }
+            }
+            Stmt::While(e, s) | Stmt::Do(s, e) | Stmt::With(e, s) => {
+                expression(e, declarations); statement(s, declarations);
+            }
+            Stmt::For(init, condition, update, body) => {
+                if let Some(init) = init { statement(init, declarations); }
+                if let Some(e) = condition { expression(e, declarations); }
+                if let Some(e) = update { expression(e, declarations); }
+                statement(body, declarations);
+            }
+            Stmt::ForIn(binding, source, body) => {
+                statement(binding, declarations); expression(source, declarations); statement(body, declarations);
+            }
+            Stmt::Try(body, catch, finally) => {
+                statement(body, declarations);
+                if let Some(catch) = catch { statement(&mut catch.body, declarations); }
+                if let Some(finally) = finally { statement(finally, declarations); }
+            }
+            Stmt::Switch(e, prelude, cases) => {
+                expression(e, declarations); statements(prelude, declarations);
+                for (e, body) in cases {
+                    if let Some(e) = e { expression(e, declarations); }
+                    statements(body, declarations);
+                }
+            }
+            Stmt::Template(parts) => for part in parts {
+                if let Part::Value(e) | Part::LocatedValue(_, e) = part { expression(e, declarations); }
+            },
+            _ => {}
+        }
+    }
+    fn statements(body: &mut [Stmt], declarations: &mut Vec<Stmt>) {
+        for s in body { statement(s, declarations); }
+    }
+    let mut declarations = Vec::new();
+    statements(&mut body, &mut declarations);
+    declarations.extend(body);
+    declarations
 }

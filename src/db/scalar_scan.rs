@@ -37,8 +37,24 @@ pub(super) fn read_exact_at(
     Ok(())
 }
 
+#[cfg(test)]
 fn extend(start: u64, end: u64, useful: u64, next: u64, len: usize) -> Option<(u64, u64)> {
-    if next < start || next.saturating_sub(end) > MAX_GAP {
+    extend_with(start, end, useful, next, len, false)
+}
+fn extend_with(
+    start: u64,
+    end: u64,
+    useful: u64,
+    next: u64,
+    len: usize,
+    bulk: bool,
+) -> Option<(u64, u64)> {
+    let (max_read, max_gap, density) = if bulk {
+        (1024 * 1024, 64 * 1024, 32)
+    } else {
+        (MAX_READ, MAX_GAP, 2)
+    };
+    if next < start || next.saturating_sub(end) > max_gap {
         return None;
     }
     let next_end = next.checked_add(len as u64)?;
@@ -46,7 +62,7 @@ fn extend(start: u64, end: u64, useful: u64, next: u64, len: usize) -> Option<(u
     // sparse group appear dense enough to prefetch large intervening bodies.
     let useful = useful + next_end.saturating_sub(next.max(end));
     let end = end.max(next_end);
-    if end - start > MAX_READ || end - start > useful.saturating_mul(2) {
+    if end - start > max_read || end - start > useful.saturating_mul(density) {
         return None;
     }
     Some((end, useful))
@@ -120,6 +136,9 @@ mod tests {
             .scan_scalar_prefixes(&mut entries, |t, e, p| {
                 let text = t.record_text_values(e, 27, Some(p))?;
                 let attrs = t.record_attributes_from_prefix(e, Some(p))?.0;
+                let links = t.record_links_from_prefix(e, p)?;
+                assert_eq!(links, t.record_links(e)?);
+                assert_eq!(links.0, attrs.area);
                 assert_eq!(attrs.string(27), Some(text.values[0].as_slice()));
                 actual.insert(e.oid, text.values[0].clone());
                 Ok(true)
@@ -145,6 +164,36 @@ mod tests {
             end = e;
             useful = u;
         }
+    }
+
+    #[test]
+    fn bulk_link_scan_preserves_values_and_bounds_read_amplification() {
+        let (image, entries) = fixture();
+        let run = |bulk| {
+            let mut tree = MainKey::from_image(Arc::new(image.clone())).unwrap();
+            let mut entries = entries.clone();
+            let mut values = Vec::new();
+            tree.scan_prefixes(&mut entries, bulk, |t, e, p| {
+                values.push((e.oid, t.record_attributes_from_prefix(e, Some(p))?.0));
+                Ok(true)
+            })
+            .unwrap();
+            values
+        };
+        assert_eq!(run(false), run(true));
+        assert!(extend_with(0, 2055, 2055, 60000, 2055, false).is_none());
+        assert_eq!(
+            extend_with(0, 2055, 2055, 60000, 2055, true),
+            Some((62055, 4110))
+        );
+        // Large gaps, excessive sparse data and overlapping prefixes remain bounded.
+        assert!(extend_with(0, 2055, 2055, 68000, 2055, true).is_none());
+        assert!(extend_with(0, 1, 1, 32000, 1, true).is_none());
+        assert!(extend_with(0, 1048576, 1048576, 1048576, 1, true).is_none());
+        assert_eq!(
+            extend_with(0, 2055, 2055, 0, 2055, true),
+            Some((2055, 2055))
+        );
     }
 
     #[test]
@@ -257,6 +306,23 @@ impl MainKey {
     pub(in crate::db) fn scan_scalar_prefixes(
         &mut self,
         entries: &mut [Entry],
+        visit: impl FnMut(&mut Self, Entry, &[u8]) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        self.scan_prefixes(entries, false, visit)
+    }
+    /// A complete reverse-link sweep amortizes per-read latency. Sparse SQL
+    /// filters retain the conservative 64 KiB policy above.
+    pub(in crate::db) fn scan_link_prefixes(
+        &mut self,
+        entries: &mut [Entry],
+        visit: impl FnMut(&mut Self, Entry, &[u8]) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        self.scan_prefixes(entries, entries.len() >= 16384, visit)
+    }
+    fn scan_prefixes(
+        &mut self,
+        entries: &mut [Entry],
+        bulk: bool,
         mut visit: impl FnMut(&mut Self, Entry, &[u8]) -> Result<bool, String>,
     ) -> Result<bool, String> {
         entries.sort_unstable_by_key(|entry| (entry.block, entry.oid));
@@ -271,7 +337,8 @@ impl MainKey {
             while stop < entries.len() && entries[stop].block != u32::MAX {
                 let next = self.offset(entries[stop].block);
                 let len = self.scalar_prefix_len(next)?;
-                let Some((new_end, new_useful)) = extend(start, end, useful, next, len) else {
+                let Some((new_end, new_useful)) = extend_with(start, end, useful, next, len, bulk)
+                else {
                     break;
                 };
                 end = new_end;

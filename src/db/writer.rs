@@ -186,6 +186,10 @@ use std::sync::{
 use std::{collections::BTreeMap, path::Path};
 #[path = "writer_journal.rs"]
 mod journal;
+#[path = "writer_cascade.rs"]
+pub(crate) mod cascade;
+#[path = "writer_report.rs"]
+pub(crate) mod report;
 #[path = "writer_snapshot.rs"]
 pub(super) mod snapshot;
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -194,13 +198,16 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static MUTATIONS: Mutex<()> = Mutex::new(());
 static PUBLICATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
 pub(super) fn open_guard() -> Result<std::sync::RwLockReadGuard<'static, ()>, String> {
-    PUBLICATION
+    let guard = PUBLICATION
         .read()
-        .map_err(|_| "DB40 publication lock poisoned".into())
+        .map_err(|_| "DB40 publication lock poisoned".to_owned())?;
+    cascade::check_recovery()?;
+    Ok(guard)
 }
 /// Recover before taking the mutation mutex in writer entry points. Readers
 /// wait here if another worker is publishing a journal for the same volume.
 pub(super) fn ensure_recovered(path: &Path) -> Result<(), String> {
+    cascade::check_recovery()?;
     if !journal::exists(path)? {
         return Ok(());
     }
@@ -224,9 +231,10 @@ fn recover_locked(path: &Path) -> Result<(), String> {
     Ok(())
 }
 pub(crate) fn recover_directory(root: &Path) -> Result<usize, String> {
+    let cascades = cascade::recover_root(root)?;
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let mut pending = vec![root];
-    let mut recovered = 0;
+    let mut recovered = cascades;
     while let Some(dir) = pending.pop() {
         for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -272,15 +280,19 @@ fn path_key(path: &Path) -> String {
     }
 }
 pub(crate) fn epoch() -> u64 {
-    EPOCH.load(Ordering::Acquire)
+    cascade::epoch().or_else(report::epoch).unwrap_or_else(|| EPOCH.load(Ordering::Acquire))
 }
 pub(crate) fn committed_size(path: &Path) -> Option<u64> {
+    if let Some(image) = cascade::image(path) { return Some(image.len() as u64); }
+    if let Some(size) = report::committed_size(path) { return size; }
     if epoch() == 0 {
         return None;
     }
     writes().lock().ok()?.sizes.get(&path_key(path)).copied()
 }
 pub(crate) fn generation(path: &Path) -> u64 {
+    if let Some(generation) = cascade::generation(path) { return generation; }
+    if let Some(generation) = report::generation(path) { return generation; }
     writes()
         .lock()
         .ok()
@@ -297,6 +309,7 @@ fn published_generation(path: &Path, size: u64) -> Result<(), String> {
     Ok(())
 }
 pub(crate) fn reserve(path: &Path) -> Result<u32, String> {
+    report::writable()?;
     ensure_recovered(path)?;
     let _mutation = crate::execution::lock(&MUTATIONS)?;
     if journal::exists(path)? {
@@ -347,6 +360,7 @@ fn commit_change(
     hole: bool,
     expected: Option<&Record>,
 ) -> Result<(), String> {
+    report::writable()?;
     ensure_recovered(path)?;
     let _mutation = crate::execution::lock(&MUTATIONS)?;
     let _publication = crate::execution::Publication::enter()?;
@@ -366,7 +380,7 @@ fn commit_change(
             "Документ уже изменён другим сохранением. Откройте актуальную редакцию.".into(),
         );
     }
-    let old = std::sync::Arc::new(std::fs::read(path).map_err(|e| e.to_string())?);
+    let old = read_image(path)?;
     let bytes = if let Some(record) = record {
         index_delta::candidate_from_image(path, &[record.clone()], &[], old.clone())?
     } else {
@@ -394,6 +408,22 @@ fn publish_checked(
     bytes: std::sync::Arc<Vec<u8>>,
     started: std::time::Instant,
 ) -> Result<(), String> {
+    report::writable()?;
+    if cascade::active() { return cascade::stage(path, old, bytes); }
+    publish_checked_inner(path, old, bytes, started, false)
+}
+fn read_image(path: &Path) -> Result<std::sync::Arc<Vec<u8>>, String> {
+    if let Some(image) = cascade::image(path) { return Ok(image); }
+    if let Some(image) = report::image(path)? { return Ok(image); }
+    std::fs::read(path).map(std::sync::Arc::new).map_err(|e| e.to_string())
+}
+fn publish_checked_inner(
+    path: &Path,
+    old: std::sync::Arc<Vec<u8>>,
+    bytes: std::sync::Arc<Vec<u8>>,
+    started: std::time::Instant,
+    group: bool,
+) -> Result<(), String> {
     let prepared = started.elapsed();
     let temporary = journal::sidecar(path, &format!(".codex-{}.tmp", std::process::id()));
     let backup = journal::sidecar(path, ".codex-backup");
@@ -403,14 +433,14 @@ fn publish_checked(
     let mut created = Vec::new();
     let result = (|| -> Result<(), String> {
         if let Some(encoded) = &plan {
-            let _publish = PUBLICATION
-                .write()
-                .map_err(|_| "DB40 publication lock poisoned")?;
+            let _publish = if group { None } else { Some(PUBLICATION.write()
+                .map_err(|_| "DB40 publication lock poisoned")?) };
             if !matches_image(path, &old)? {
                 return Err("DB40 changed outside this transaction".into());
             }
+            report::preserve(path, &old)?;
             published_bytes = journal::publish_shared(path, &old, &bytes, encoded)?;
-            published_generation(path, bytes.len() as u64)?;
+            if !group { published_generation(path, bytes.len() as u64)?; }
         } else {
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
@@ -422,12 +452,12 @@ fn publish_checked(
                 .and_then(|_| f.sync_all())
                 .map_err(|e| e.to_string())?;
             drop(f);
-            let _publish = PUBLICATION
-                .write()
-                .map_err(|_| "DB40 publication lock poisoned")?;
+            let _publish = if group { None } else { Some(PUBLICATION.write()
+                .map_err(|_| "DB40 publication lock poisoned")?) };
             if !matches_image(path, &old)? {
                 return Err("DB40 changed outside this transaction".into());
             }
+            report::preserve(path, &old)?;
             if !journal::refresh_backup_for_replace(path, &old)? {
                 prepare_backup(path, &backup_tmp, &old)?;
                 created.push(backup_tmp.clone());
@@ -439,9 +469,9 @@ fn publish_checked(
             std::fs::File::open(path.parent().ok_or("DB40 parent missing")?)
                 .and_then(|f| f.sync_all())
                 .map_err(|e| e.to_string())?;
-            published_generation(path, bytes.len() as u64)?;
+            if !group { published_generation(path, bytes.len() as u64)?; }
         }
-        crate::execution::committed();
+        if !group { crate::execution::committed(); }
         Ok(())
     })();
     // Only files created by this transaction are eligible for cleanup.

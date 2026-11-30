@@ -61,7 +61,11 @@ pub(in crate::db) fn register(file: &File) -> Result<Arc<Snapshot>, String> {
         .lock()
         .map_err(|_| "DB40 snapshot lock poisoned")?;
     if let Some(snapshot) = readers.get(&id).and_then(Weak::upgrade) {
-        return Ok(snapshot);
+        // A report may keep only the frozen image after all handles to the
+        // old inode have closed. Its file ID can eventually be reused. A new
+        // open must never inherit that old image. Existing frozen readers no
+        // longer depend on this registry entry for preservation.
+        if snapshot.bytes.get().is_none() { return Ok(snapshot); }
     }
     if readers.len() >= 4096 {
         readers.retain(|_, value| value.strong_count() != 0);
