@@ -37,14 +37,16 @@ impl Reachable {
                 }
                 Value::Object(o)
                 | Value::Array(o)
+                | Value::Arguments(o)
                 | Value::ArrayMethod(o, _)
                 | Value::ReadOnlyObject(o)
                 | Value::Application(o) => self.object(&o),
-                Value::Function(f) | Value::FunctionMethod(f, _) => {
+                Value::Function(f) => {
                     self.object(&f.properties);
-                    for o in &f.env {
+                    for o in f.env.iter() {
                         self.object(o);
                     }
+                    if let Some(arguments) = &f.activation_args { self.object(arguments); }
                 }
                 Value::Document(_, s) | Value::DocumentMethod(_, s, _) | Value::Volume(s, _) => {
                     self.scope(s, runtime)
@@ -80,6 +82,7 @@ impl Reachable {
                 | Value::DecimalMethod(_, _)
                 | Value::String(_)
                 | Value::ScriptException(_)
+                | Value::ApiException(_, _)
                 | Value::Native(_)
                 | Value::Unavailable(_)
                 | Value::StringMethod(_, _)
@@ -91,6 +94,8 @@ impl Reachable {
                 | Value::HttpOutput
                 | Value::Xml(_)
                 | Value::XmlMethod(_, _)
+                | Value::HashedData(_)
+                | Value::HashedDataMethod(_, _)
                 | Value::LogFile(_)
                 | Value::LogMethod(_, _)
                 | Value::Regex(_)

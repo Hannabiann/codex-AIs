@@ -73,15 +73,15 @@ fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'stati
         Value::Bool(v) => ("boolean", v.to_string()),
         Value::Number(_) => ("number", v.text()),
         Value::Decimal(v) => ("LongDouble", v.text()),
-        Value::String(s) | Value::ScriptException(s) => ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
+        Value::String(s) | Value::ScriptException(s) | Value::ApiException(_, s) => ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
             "[hidden]".into()
         } else { atom(s) }),
         Value::Document(oid, scope) => ("Document", format!("OID={oid}, context={scope}")),
         Value::RegistryKey(id) => ("RegistryKey", id.to_string()),
-        Value::Function(f) | Value::FunctionMethod(f, _) => ("Function", function_name(f)),
+        Value::Function(f) => ("Function", function_name(f)),
         Value::Native(n) => ("Native function", atom(n)),
-        Value::Object(o) | Value::Array(o) | Value::ReadOnlyObject(o) | Value::Database(o) | Value::Application(o) => {
-            let kind = if matches!(v, Value::Array(_)) { "Array" } else { "Object" };
+        Value::Object(o) | Value::Array(o) | Value::Arguments(o) | Value::ReadOnlyObject(o) | Value::Database(o) | Value::Application(o) => {
+            let kind = match v { Value::Array(_) => "Array", Value::Arguments(_) => "Arguments", _ => "Object" };
             let id = Rc::as_ptr(o) as usize;
             if seen.contains(&id) { return (kind, "[cycle]".into()); }
             let Ok(map) = o.try_borrow() else { return (kind, "[borrowed]".into()) };
@@ -108,6 +108,7 @@ fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'stati
         Value::ReadStream(_) | Value::TextStream(_) | Value::RichStream(_) | Value::HttpOutput => ("Stream", "[contents omitted]".into()),
         Value::List(_) => ("RecordList", "[lazy DB contents not read]".into()),
         Value::Host(_) | Value::HostMethod(_, _) => ("Host object", "[host state not evaluated]".into()),
+        Value::HashedData(_) | Value::HashedDataMethod(_, _) => ("SynchronousOLEobject", "CAdESCOM.HashedData [input omitted]".into()),
         Value::Unavailable(s) => ("Unavailable", atom(s)),
         _ => ("KS object", "[opaque handle]".into()),
     }

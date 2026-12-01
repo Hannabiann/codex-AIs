@@ -116,6 +116,55 @@ struct Node {
     entries: Vec<Entry>,
     children: Vec<u32>,
 }
+fn first_unused_oid(root: u32, start: u32, read: &mut impl FnMut(u32) -> Result<Node, String>) -> Result<u32, String> {
+    fn visit(id: u32, next: &mut u32, depth: usize, seen: &mut HashSet<u32>,
+        read: &mut impl FnMut(u32) -> Result<Node, String>) -> Result<bool, String> {
+        if depth >= 32 || !seen.insert(id) { return Err("MainKey allocation cycle/depth".into()); }
+        let node = read(id)?;
+        for (i, entry) in node.entries.iter().enumerate() {
+            if entry.oid < *next { continue; }
+            if node.branch && visit(node.children[i], next, depth + 1, seen, read)? { return Ok(true); }
+            if entry.oid > *next { return Ok(true); }
+            if entry.oid == *next { *next = next.checked_add(1).ok_or("DB40 OID space exhausted")?; }
+        }
+        if node.branch { return visit(*node.children.last().ok_or("MainKey right child absent")?, next, depth + 1, seen, read); }
+        Ok(false)
+    }
+    let mut next = start;
+    if root != 0 { visit(root, &mut next, 0, &mut HashSet::new(), read)?; }
+    Ok(next)
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+    fn node(ids: &[u32], children: &[u32]) -> Node {
+        Node { branch: !children.is_empty(), children: children.to_vec(),
+            entries: ids.iter().map(|&oid| Entry { oid, block: u32::MAX, checksum: 0 }).collect() }
+    }
+    #[test]
+    fn allocation_stays_in_native_range_and_keeps_deletion_markers_occupied() {
+        let tree = HashMap::from([
+            (1, node(&[104, 108], &[2, 3, 4])),
+            (2, node(&[101, 102, 103], &[])),
+            (3, node(&[105, 106, 107], &[])),
+            (4, node(&[109, 1900007330, 1900007841], &[])),
+        ]);
+        for (start, expected) in [(100, 100), (101, 110), (105, 110), (110, 110), (1900007330, 1900007331)] {
+            assert_eq!(first_unused_oid(1, start, &mut |id| Ok(tree[&id].clone())).unwrap(), expected);
+        }
+        assert_eq!(first_unused_oid(0, 101, &mut |_| unreachable!()).unwrap(), 101);
+        assert_eq!(first_unused_oid(1, 103, &mut |_| Ok(node(&[101, 102, 104], &[]))).unwrap(), 103);
+    }
+    #[test]
+    fn allocation_checks_overflow_cycles_and_skips_unrelated_left_subtrees() {
+        assert!(first_unused_oid(1, u32::MAX, &mut |_| Ok(node(&[u32::MAX], &[]))).is_err());
+        assert!(first_unused_oid(1, 100, &mut |_| Ok(node(&[101], &[1, 1]))).is_err());
+        assert_eq!(first_unused_oid(1, 103, &mut |id| match id {
+            1 => Ok(node(&[102], &[2, 3])), 3 => Ok(node(&[103], &[])), _ => panic!("unrelated branch"),
+        }).unwrap(), 104);
+    }
+}
 fn u16at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
 }
@@ -210,6 +259,11 @@ impl MainKey {
             }
             id = *n.children.last().ok_or("MainKey right child absent")?;
         }
+    }
+    /// Allocate above the volume's native base, not above imported OIDs from
+    /// unrelated ranges. Deletion markers remain occupied identifiers.
+    pub(crate) fn first_unused_oid(&mut self, start: u32) -> Result<u32, String> {
+        first_unused_oid(self.root, start, &mut |id| self.node(id))
     }
     /// Read a native index in order, retaining the exact frames replaced by a
     /// write. This does not decode document bodies or unrelated field indexes.

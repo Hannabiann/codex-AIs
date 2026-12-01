@@ -4,6 +4,70 @@ include!("numeric_cases.rs");
 include!("bytecode_cases.rs");
 include!("compatibility_cases.rs");
 include!("finally_cases.rs");
+include!("host_api_cases.rs");
+include!("function_argument_cases.rs");
+
+#[test]
+fn function_arguments_source_and_bytecode_match_native() {
+    let mut failures = Vec::new();
+    for &(name, source, expected) in FUNCTION_ARGUMENT_CASES {
+        for compiled in [false, true] {
+            let result = (if compiled {
+                crate::ks::compiler::compile(source).and_then(|b| crate::ks::compiled::parse(&b))
+            } else { parser::parse(source).map_err(|e| e.to_string()) }).and_then(|a| Runtime::new("/test").run(&a));
+            if result.as_deref() != Ok(expected) {
+                failures.push(format!("{name} compiled={compiled}: {result:?}, expected {expected:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn unavailable_ole_component_is_catchable_without_a_fake_object() {
+    let source = r#"var component;try{component=new OLEobject('CodexAIs.Nonexistent.Host035');}
+        catch(e){Output().PrintS(typeof e,':',e.Code,':',e.errText.indexOf('not implemented')>=0,'|');}
+        Output().PrintS(typeof component);"#;
+    for compiled in [false, true] {
+        let ast = if compiled {
+            crate::ks::compiled::parse(&crate::ks::compiler::compile(source).unwrap()).unwrap()
+        } else { parser::parse(source).unwrap() };
+        assert_eq!(Runtime::new("/test").run(&ast).unwrap(), "Error:7075:True|undefined");
+    }
+}
+
+#[test]
+fn host_api_source_and_emitted_bytecode_match_native() {
+    let mut failures = Vec::new();
+    for &(name, source, expected) in HOST_API_CASES {
+        let expected = if !cfg!(windows) && name.contains("path") {
+            expected.replace('\\', "/")
+        } else { expected.to_owned() };
+        for compiled in [false, true] {
+            let result = (if compiled {
+                crate::ks::compiler::compile(source).and_then(|b| crate::ks::compiled::parse(&b))
+            } else { parser::parse(source).map_err(|e| e.to_string()) }).and_then(|a| Runtime::new("/test").run(&a));
+            if result.as_deref() != Ok(expected.as_str()) {
+                failures.push(format!("{name} compiled={compiled}: {result:?}, expected {expected:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn jdbc_host_errors_are_catchable_in_source_and_bytecode() {
+    let source = r#"var c=DriverManager.getConnection();var s=c.prepareStatement('SELECT OID FROM "test"');s.execute();var r=s.getResultSet();r.next();
+        try {r.getObject(1);} catch(e) {Output().PrintS(typeof e,':',e.Code,':',e.errText,'|');}
+        try {c.close();} catch(e) {Output().PrintS(typeof e,':',e.Code,':',e.errText);}"#;
+    for compiled in [false, true] {
+        let ast = if compiled {
+            crate::ks::compiled::parse(&crate::ks::compiler::compile(source).unwrap()).unwrap()
+        } else { parser::parse(source).unwrap() };
+        let result = Runtime::new("/test").with_query(|_| Ok(vec![17])).run(&ast).unwrap();
+        assert_eq!(result, "Error:668:Ошибка выполнения SQL 22018 \nНевозможное преобразование: Object|Error:7010:");
+    }
+}
 
 #[test]
 fn source_and_bytecode_execute_share_context_and_unwind() {

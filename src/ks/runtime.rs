@@ -72,6 +72,8 @@ mod xls_report;
 mod xml_report;
 #[path = "xml_ole.rs"]
 mod xml_ole;
+#[path = "hashed_data.rs"]
+mod hashed_data;
 #[path = "bras_export.rs"]
 mod bras_export;
 #[path = "xml_sax.rs"]
@@ -107,14 +109,17 @@ type Object = Rc<RefCell<HashMap<String, Value>>>;
 type Loader<'a> = Box<dyn Fn(u32, u16) -> Result<String, String> + 'a>;
 type Documents<'a> = Box<dyn Fn(u32) -> Result<Option<crate::db::fields::Record>, String> + 'a>;
 type Query<'a> = Box<dyn Fn(&str) -> Result<Vec<u32>, String> + 'a>;
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Function {
-    params: Vec<String>,
+    params: Rc<Vec<String>>,
     body: Rc<Vec<Stmt>>,
-    env: Vec<Object>,
+    env: Rc<Vec<Object>>,
     name: Option<String>,
     properties: Object,
     local_assignments: bool,
+    // A native function's own name refers to this invocation, not to the
+    // mutable global declaration. Returned invocation handles retain arguments.
+    activation_args: Option<Object>,
 }
 #[derive(Clone)]
 enum Enumeration {
@@ -206,6 +211,8 @@ impl InputStream {
 }
 #[derive(Clone, Debug)]
 enum Value {
+    HashedData(hashed_data::Handle),
+    HashedDataMethod(hashed_data::Handle, String),
     Xml(Rc<RefCell<xml_ole::XmlObject>>),
     XmlMethod(Rc<RefCell<xml_ole::XmlObject>>, String),
     EditDocument(document_write::Edit),
@@ -263,11 +270,12 @@ enum Value {
     String(String),
     /// A caught native KS string exception (Code 668), distinct from a string.
     ScriptException(String),
+    ApiException(u32, String),
     Function(Rc<Function>),
-    FunctionMethod(Rc<Function>, String),
     Native(String),
     Object(Object),
     Array(Object),
+    Arguments(Object),
     ArrayMethod(Object, String),
     ReadOnlyObject(Object),
     Unavailable(String),
@@ -328,14 +336,20 @@ impl Value {
             Self::File(p) => p.path.to_string_lossy().into_owned(),
             Self::LogFile(p) => p.name.clone(),
             Self::AncestorDirectory(p) => p.to_string_lossy().into_owned(),
-            Self::FilePath(s) => s.borrow().clone(),
+            Self::FilePath(s) => super::path::file_path_text(&s.borrow()),
             Self::Null => "".into(),
+            Self::Array(_) | Self::Arguments(_) => String::new(),
+            Self::Function(f) => if f.activation_args.is_some() { String::new() } else {
+                f.name.clone().or_else(|| f.properties.borrow().get("\0name").map(Value::text)).unwrap_or_default()
+            },
             Self::Xml(_) => "[object OLEobject]".into(),
+            Self::HashedData(_) => "ICPHashedData2".into(),
             Self::Bool(b) => if *b { "True" } else { "False" }.into(),
             Self::Number(Number::Integer(n)) => n.to_string(),
             Self::Number(Number::Real(n)) => native_number_text(*n),
             Self::Decimal(n) => n.text(),
-            Self::String(s) | Self::ScriptException(s) => s.clone(),
+            Self::ApiException(7075, s) => format!("OLE-automation error. {s}"),
+            Self::String(s) | Self::ScriptException(s) | Self::ApiException(_, s) => s.clone(),
             Self::Date(d) => {
                 let p = d.borrow().parts();
                 format!("{:02}.{:02}.{:04}", p[2], p[1] + 1, p[0])
@@ -391,6 +405,11 @@ enum Fault {
     // Native KS can retain a pending try-return when finally returns again,
     // unwinding an additional call. This is control flow, not a catchable error.
     Return(Value, usize),
+}
+impl Fault {
+    fn api(code: u32, text: impl Into<String>) -> Self {
+        Self::Script(Value::ApiException(code, text.into()))
+    }
 }
 impl From<String> for Fault {
     fn from(s: String) -> Self {
@@ -461,6 +480,7 @@ pub struct Runtime<'a> {
     statistics_cache: Option<statistics_cache::Cache>,
     settings_generation: u64,
     startup_registry_defaults: bool,
+    settings_key_initialization: bool,
     pub(crate) settings_revision: String,
     documents: Option<Documents<'a>>,
     data_root: Option<String>,
@@ -546,6 +566,7 @@ impl<'a> Runtime<'a> {
             statistics_cache: None,
             settings_generation: 0,
             startup_registry_defaults: false,
+            settings_key_initialization: false,
             settings_revision: String::new(),
             documents: None,
             data_root: None,
@@ -919,6 +940,9 @@ impl<'a> Runtime<'a> {
         }
     }
     fn assign_member(&mut self, obj: Value, key: String, v: Value) -> Result<(), Fault> {
+        if let Value::HashedData(object) = &obj {
+            return hashed_data::set_property(object, &key, &v);
+        }
         if let Value::Xml(object) = &obj {
             return xml_ole::set_property(object, &key, v);
         }
@@ -929,6 +953,7 @@ impl<'a> Runtime<'a> {
             return Ok(());
         }
         if let Value::Function(f) = &obj {
+            if f.activation_args.is_some() { return Ok(()); }
             if key != "prototype" && !key.starts_with('\0') {
                 if let Some(Value::Object(prototype)) = f.properties.borrow().get("prototype") {
                     if prototype.borrow().len() >= 10000 {
@@ -963,6 +988,20 @@ impl<'a> Runtime<'a> {
             return Ok(());
         }
         if let Value::ReadOnlyObject(o)=&obj {if self.settings_edit.is_some(){return self.assign_config_setting(o,&key,v);}}
+        if let Value::Arguments(o) = &obj {
+            // Native dispatch ID 2001 reads length; assigning it writes slot
+            // 2001, growing the argument vector, rather than resizing to v.
+            let key = if key == "length" { "2001" } else { &key };
+            if let Ok(index) = key.parse::<u32>() {
+                let length = index.checked_add(1).ok_or("KS argument index overflow")?;
+                let mut map = o.borrow_mut();
+                if length as f64 > map["length"].number()? {
+                    map.insert("length".into(), Value::integer(length as i64));
+                }
+                map.insert(key.into(), v);
+            }
+            return Ok(());
+        }
         match obj{Value::EditDocument(d)=>self.edit_set(d,&key,v),Value::WritableField(f)=>self.writable_set(f,&key,v),Value::List(l)=>self.list_set(&mut l.borrow_mut(), &key, v),Value::Array(o)=>{
  self.numeric_arrays.invalidate(&o);
  let mut map=o.borrow_mut();
@@ -1818,7 +1857,7 @@ impl<'a> Runtime<'a> {
         // Enumerate numeric positions, including holes, against the current
         // length. Growing an array inside the loop adds iterations in KS 5.3.
         // Keep a cursor, not a Vec with one allocation per empty position.
-        if let Value::Array(object) = value {
+        if let Value::Array(object) | Value::Arguments(object) = value {
             return Ok(Enumeration::Array { object, next: 0 });
         }
         self.enumeration_keys(value).map(|keys| Enumeration::Keys(keys.into_iter()))
@@ -1826,7 +1865,7 @@ impl<'a> Runtime<'a> {
     fn enumeration_keys(&mut self, value: Value) -> Result<Vec<Value>, Fault> {
         let numeric_keys = matches!(
             &value,
-            Value::Array(_) | Value::List(_) | Value::StoredField(_) | Value::Database(_)
+            Value::Array(_) | Value::Arguments(_) | Value::List(_) | Value::StoredField(_) | Value::Database(_)
         );
         let mut keys = match value {
             Value::RichField(f) => (0..f.borrow().parts.len()).map(|i|i.to_string()).collect(),
@@ -1873,6 +1912,7 @@ impl<'a> Runtime<'a> {
                     .collect()
             }
             Value::Function(f) => {
+                if f.activation_args.is_some() { return Ok(Vec::new()); }
                 let properties = f.properties.borrow();
                 let mut keys = properties
                     .keys()
@@ -1886,7 +1926,7 @@ impl<'a> Runtime<'a> {
                 keys.dedup();
                 keys
             }
-            Value::Array(o) => {
+            Value::Array(o) | Value::Arguments(o) => {
                 let m=o.borrow();
                 m.keys().filter(|k| k.as_str()!="length" && !k.starts_with('\0') &&
                     (!m.contains_key("\0enumerate_numeric") || k.parse::<usize>().is_ok())).cloned().collect()
@@ -1931,12 +1971,13 @@ impl<'a> Runtime<'a> {
             }
         }
         Value::Function(Rc::new(Function {
-            params,
+            params: Rc::new(params),
             body,
-            env,
+            env: Rc::new(env),
             name,
             properties,
             local_assignments,
+            activation_args: None,
         }))
     }
     fn property(o: &Object, key: &str) -> Result<Option<Value>, Fault> {
@@ -1981,6 +2022,23 @@ impl<'a> Runtime<'a> {
         Ok(keys.into_iter().collect())
     }
     fn property_key(base: &Value, key: Value) -> String {
+        if let Value::Arguments(object) = base {
+            if let Value::Number(Number::Integer(index)) = key {
+                return if index == 2001 { "length".into() } else { index.to_string() };
+            }
+            let name = key.text();
+            if name == "length" { return name; }
+            // Unlike Array, Arguments interns named properties as appended
+            // slots, including a missing named read. Integer indices bypass
+            // this name table; real and string indices are property names.
+            let name = format!("\0argument:{name}");
+            let mut map = object.borrow_mut();
+            if let Some(index) = map.get(&name) { return index.text(); }
+            let index = map["length"].number().unwrap() as u32;
+            map.insert(name, Value::integer(index as i64));
+            map.insert("length".into(), Value::integer(index as i64 + 1));
+            return index.to_string();
+        }
         // K5 String has a numeric property slot, not character indexing.
         // Keep the index's type until dispatch: Integer(1) and true select
         // length, Real(1.0) and "1" do not. "01" is its native string alias.
@@ -1989,9 +2047,25 @@ impl<'a> Runtime<'a> {
             return "length".into();
         }
         let key = key.text();
+        // Native Array treats an empty/undefined subscript as index zero and
+        // accepts leading zeroes in decimal indices. Keep nonnumeric names
+        // for method dispatch; do not trim or parse fractions/hex as indices.
+        if matches!(base, Value::Array(_)) {
+            if key.is_empty() {
+                return "0".into();
+            }
+            if key.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(index) = key.parse::<u32>() {
+                    return index.to_string();
+                }
+            }
+        }
         if matches!(base, Value::String(_)) && key == "01" { "length".into() } else { key }
     }
     fn member(&self, base: Value, key: String) -> Result<Value, Fault> {
+        if let Value::HashedData(object) = &base {
+            return hashed_data::member(object, &key);
+        }
         if let Value::Xml(object) = &base {
             return xml_ole::member(object, &key);
         }
@@ -2043,6 +2117,11 @@ impl<'a> Runtime<'a> {
             (Value::ScriptException(text), "errText") => Ok(Value::String(text)),
             (Value::ScriptException(_), "Code") => Ok(Value::numeric(668.0)),
             (Value::ScriptException(_), _) => Ok(Value::Null),
+            (Value::ApiException(_, text), "errText") => Ok(Value::String(text)),
+            (Value::ApiException(code, _), "Code") => Ok(Value::numeric(code as f64)),
+            (Value::ApiException(_, _), _) => Ok(Value::Null),
+            (Value::Native(n), "parse" | "UTC") if n == "Date" =>
+                Ok(Value::DateMethod(Rc::new(RefCell::new(super::date::Date { millis: 0.0 })), key)),
             (Value::Native(n), "stringify" | "parse") if n == "KJSON" => {
                 Ok(Value::Native(format!("KJSON.{key}")))
             }
@@ -2223,15 +2302,10 @@ impl<'a> Runtime<'a> {
             )
             .into()),
             (Value::FilePath(p), _) => Ok(Value::PathMethod(p, key)),
-            (Value::Function(f), "call" | "apply") => Ok(Value::FunctionMethod(f, key)),
-            (Value::Function(f), "arguments") => Ok(self
-                .call_arguments
-                .iter()
-                .rev()
-                .find(|(g, _)| Rc::ptr_eq(g, &f))
-                .map(|(_, a)| Value::Array(a.clone()))
-                .unwrap_or(Value::Null)),
-            (Value::Function(f), "length") => Ok(Value::numeric(f.params.len() as f64)),
+            (Value::Function(f), _) if f.activation_args.is_some() => Ok(if key == "arguments" {
+                Value::Arguments(f.activation_args.as_ref().unwrap().clone())
+            } else { Value::Null }),
+            (Value::Function(f), "prototype") => Ok(Value::Function(f)),
             (Value::Function(f), _) => {
                 let properties = f.properties.borrow();
                 if let Some(value) = properties.get(&key) {
@@ -2516,9 +2590,9 @@ impl<'a> Runtime<'a> {
             }
             (
                 Value::Array(o),
-                "push" | "pop" | "join" | "sort" | "search" | "concat" | "Remove" | "Delete",
+                "push" | "pop" | "join" | "sort" | "search" | "concat" | "Remove" | "Delete" | "toString",
             ) => Ok(Value::ArrayMethod(o, key)),
-            (Value::Array(o), _) => Ok(o.borrow().get(&key).cloned().unwrap_or(Value::Null)),
+            (Value::Array(o) | Value::Arguments(o), _) => Ok(o.borrow().get(&key).cloned().unwrap_or(Value::Null)),
             (Value::Native(n), "Config") if n == "Application" => Ok(Value::ReadOnlyObject(
                 self.config
                     .clone()
@@ -2840,7 +2914,7 @@ impl<'a> Runtime<'a> {
                                 } else {
                                     value
                                 };
-                                if !matches!(value, Value::String(_) | Value::FilePath(_)) {
+                                if !matches!(value, Value::String(_) | Value::FilePath(_) | Value::Number(_) | Value::Bool(_)) {
                                     return Err("FilePath requires a string or FilePath".into());
                                 }
                                 let text = super::path::script_path(&value.text());
@@ -3209,6 +3283,7 @@ impl<'a> Runtime<'a> {
                     let base = self.eval(base)?;
                     let key = self.eval(key)?.text();
                     match base {
+                        Value::Arguments(_) => return Ok(Value::Null),
                         Value::Array(o) => {
                             self.numeric_arrays.invalidate(&o);
                             if let Ok(index) = key.parse::<usize>() {
@@ -3230,6 +3305,7 @@ impl<'a> Runtime<'a> {
                             o.borrow_mut().remove(&key);
                         }
                         Value::Function(f) => {
+                            if f.activation_args.is_some() { return Ok(Value::Null); }
                             if key != "prototype" {
                                 if let Some(Value::Object(prototype)) =
                                     f.properties.borrow().get("prototype")
@@ -3278,6 +3354,7 @@ impl<'a> Runtime<'a> {
                 }
                 let v = self.eval(e)?;
                 if op == "typeof" {
+                    if matches!(v, Value::HashedData(_)) { return Ok(Value::String("SynchronousOLEobject".into())); }
                     if matches!(v, Value::Xml(_)) { return Ok(Value::String("OLEobject".into())); }
                     let field = match &v { Value::StoredField(f)=>Some(f.clone()), Value::WritableField(f)=>Some(f.snapshot()?), _=>None };
                     if field.is_some_and(|f|f.data().wire_type==5) {return Ok(Value::String("LinkField".into()));}
@@ -3290,7 +3367,7 @@ impl<'a> Runtime<'a> {
                         }
                     }
                 }
-                match op.as_str(){"~"=>Ok(Value::integer(!v.arithmetic_number()?.integer().ok_or_else(||Fault::Script(Value::ScriptException("Integer operand required".into())))?)),"!"=>Ok(Value::Bool(!v.truth())),"-"=>Ok(Value::Number(v.arithmetic_number()?.neg())),"+"=>Ok(Value::Number(v.arithmetic_number()?)),"typeof"=>Ok(Value::String(match v{Value::EditDocument(_)|Value::TempDocument(_)=>"Document",Value::ReadStream(_)|Value::TextStream(_)|Value::RichStream(_)|Value::LogFile(_)|Value::File(_)|Value::HttpOutput=>"Stream",Value::Date(_)=>"Date",Value::Database(_)=>"DataBase",Value::Host(super::host::Handle::Rows(_))=>"JDBCResult",Value::Null=>"undefined",Value::ScriptException(_)=>"Error",Value::String(_)=>"String",Value::Decimal(_)=>"LongDouble",Value::Number(_)=>"number",Value::Bool(_)=>"boolean",Value::Array(_)=>"Array",Value::Document(_,_)=>"Document",Value::Volume(_,_)=>"Volume",Value::Object(ref o) if matches!(&self.scopes[0].borrow()["this"],Value::Object(g) if Rc::ptr_eq(g,o))=>"BaseVirtualDir",Value::Object(_)=>"Object",Value::Function(..)=>"Function",_=>"Object"}.into())),_=>Err(format!("unsupported KS unary operator {op}").into())}
+                match op.as_str(){"~"=>Ok(Value::integer(!v.arithmetic_number()?.integer().ok_or_else(||Fault::Script(Value::ScriptException("Integer operand required".into())))?)),"!"=>Ok(Value::Bool(!v.truth())),"-"=>Ok(Value::Number(v.arithmetic_number()?.neg())),"+"=>Ok(Value::Number(v.arithmetic_number()?)),"typeof"=>Ok(Value::String(match v{Value::EditDocument(_)|Value::TempDocument(_)=>"Document",Value::ReadStream(_)|Value::TextStream(_)|Value::RichStream(_)|Value::LogFile(_)|Value::File(_)|Value::HttpOutput=>"Stream",Value::Date(_)=>"Date",Value::Database(_)=>"DataBase",Value::Host(super::host::Handle::Rows(_))=>"JDBCResult",Value::Null=>"undefined",Value::ScriptException(_)|Value::ApiException(_,_)=>"Error",Value::FilePath(_)=>"FilePath",Value::String(_)=>"String",Value::Decimal(_)=>"LongDouble",Value::Number(_)=>"number",Value::Bool(_)=>"boolean",Value::Array(_)=>"Array",Value::Arguments(_)=>"Arguments",Value::Document(_,_)=>"Document",Value::Volume(_,_)=>"Volume",Value::Object(ref o) if matches!(&self.scopes[0].borrow()["this"],Value::Object(g) if Rc::ptr_eq(g,o))=>"BaseVirtualDir",Value::Object(_)=>"Object",Value::Function(..)=>"Function",_=>"Object"}.into())),_=>Err(format!("unsupported KS unary operator {op}").into())}
             }
             Expr::Binary(op, a, b) => {
                 if op == "=" || matches!(op.as_str(), "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | ">>>=") {
@@ -3383,6 +3460,9 @@ impl<'a> Runtime<'a> {
         label: String,
     ) -> Result<Value, Fault> {
         let result = (|| {
+        if let Some(Value::HashedData(object)) = &receiver {
+            return hashed_data::call(object, &label, &values);
+        }
         // A plain List has no cached alternative annotation. CRC zero selects
         // the same document name as the property form used by unsorted lists.
         if label == "Name" && matches!(receiver, Some(Value::Document(_, _)))
@@ -3390,6 +3470,7 @@ impl<'a> Runtime<'a> {
             return Ok(f);
         }
         match f {
+            Value::HashedDataMethod(object, method) => hashed_data::call(&object, &method, &values),
             Value::XmlMethod(object, method) => self.xml_ole_call(object, &method, &values),
             Value::EditMethod(doc, method) => self.edit_call(doc, &method, &values),
             Value::StoredFieldMethod(field, method) => {
@@ -3594,6 +3675,9 @@ impl<'a> Runtime<'a> {
                 Ok(Value::Null)
             }
             Value::RegistryMethod(id, method) => {
+                if method == "CreateKey" && self.initialize_settings_key(&values)? {
+                    return Ok(Value::Null);
+                }
                 if self.statistics_cache_call(id, &method, &values)? {
                     return Ok(Value::Null);
                 }
@@ -3872,6 +3956,7 @@ impl<'a> Runtime<'a> {
                         }
                         Ok(Value::Bool(path.contains('*') || path.contains('?')))
                     }
+                    "toString" if values.is_empty() => Ok(Value::String(super::path::file_path_text(&path))),
                     "GetPath" | "GetName" => {
                         if !values.is_empty() {
                             return Err("FilePath getter takes no arguments".into());
@@ -3884,13 +3969,13 @@ impl<'a> Runtime<'a> {
                                 .map(|n| path[n + 1..].to_string())
                                 .unwrap_or_else(|| path.clone())
                         };
-                        Ok(Value::String(value))
+                        Ok(Value::String(super::path::file_path_text(&value)))
                     }
                     "AddLastSlash" => {
                         if !values.is_empty() {
                             return Err("AddLastSlash takes no arguments".into());
                         }
-                        if !path.ends_with('/') {
+                        if !path.is_empty() && !path.ends_with('/') {
                             path.push('/');
                         }
                         Ok(Value::Null)
@@ -3899,9 +3984,9 @@ impl<'a> Runtime<'a> {
                         if values.len() != 1 {
                             return Err("ChangeName takes one name".into());
                         }
-                        let name = values[0].text();
-                        if name.contains('/') || name.contains('\\') || name.contains('\0') {
-                            return Err("ChangeName requires a filename".into());
+                        let name = super::path::script_path(&values[0].text());
+                        if name.contains('\0') {
+                            return Err("ChangeName contains NUL".into());
                         }
                         let prefix = path.rfind('/').map(|n| n + 1).unwrap_or(0);
                         path.truncate(prefix);
@@ -4115,6 +4200,7 @@ impl<'a> Runtime<'a> {
                 let mut map = o.borrow_mut();
                 let len = map.get("length").unwrap().number()? as usize;
                 match name.as_str() {
+                    "toString" if values.is_empty() => Ok(Value::Null),
                     "push" => {
                         let next = len
                             .checked_add(values.len())
@@ -4721,11 +4807,20 @@ impl<'a> Runtime<'a> {
                 }
             }
             Value::DateMethod(d, method) => {
+                if method == "UTC" {
+                    if values.len() < 3 { return Err(Fault::api(7020, "")); }
+                    let parts = values.iter().take(7).map(|v| match v {
+                        Value::Number(Number::Integer(n)) => Ok(*n as i64),
+                        _ => Err(Fault::api(7002, "")),
+                    }).collect::<Result<Vec<_>, _>>()?;
+                    return super::date::Date::utc(&parts).map(Value::real)
+                        .map_err(|component| Fault::api(786, component));
+                }
                 if method == "parse" {
-                    let value = values.first().ok_or("Date.parse requires a date string")?;
-                    let date = super::date::Date::from_text(&value.text())
-                        .map_err(|e| Fault::Script(Value::String(e)))?;
-                    return Ok(Value::numeric(date.millis));
+                    let text = values.first().map(Value::text).unwrap_or_default();
+                    let date = super::date::Date::from_text(&text)
+                        .map_err(|_| Fault::api(787, text))?;
+                    return Ok(Value::real(date.millis));
                 }
                 if method == "toString" && values.is_empty() {
                     let date = d.borrow();
@@ -4757,13 +4852,15 @@ impl<'a> Runtime<'a> {
                         .map_err(|e| Fault::Script(Value::String(e)))?;
                     d.borrow_mut().set(&method, &nums)
                         .map_err(|e| Fault::Script(Value::String(e)))?;
-                    Ok(Value::Date(d))
+                    Ok(if method.starts_with("setUTC") { Value::integer(0) } else { Value::Date(d) })
                 } else {
                     if !values.is_empty() {
                         return Err("Date getter expects no arguments".into());
                     }
                     let n = d.borrow().get(&method)?;
-                    Ok(Value::numeric(n))
+                    Ok(if method == "getTime" {
+                        Value::real(n)
+                    } else { Value::numeric(n) })
                 }
             }
             Value::DocumentMethod(oid, scope, method) => {
@@ -4976,6 +5073,9 @@ impl<'a> Runtime<'a> {
                     host.prepare_row(&method, &**database.borrow())?;
                 }
                 let result = host.call(&method, &args, &query).map_err(|e| {
+                    if let Some((code, text)) = super::host::error_parts(&e) {
+                        return Fault::api(code, text);
+                    }
                     let syntax=e.strip_prefix("CONTAINS syntax (").and_then(|s| s.split_once(')'))
                         .and_then(|(code, text)|code.parse::<u32>().ok().filter(|c|(720..=728).contains(c)).map(|c|(c,text.strip_prefix(':').unwrap_or(text))));
                     if let Some((code,text))=syntax {
@@ -5902,31 +6002,6 @@ impl<'a> Runtime<'a> {
                 // error. An absent host binding remains a fatal host error.
                 Err(Fault::Script(Value::ScriptException(format!("'{label}' is not callable"))))
             }
-            Value::FunctionMethod(f, method) => {
-                let receiver = values
-                    .first()
-                    .cloned()
-                    .filter(|v| !matches!(v, Value::Null));
-                let args = if method == "call" {
-                    values.iter().cloned().skip(1).collect()
-                } else {
-                    if values.len() > 2 {
-                        return Err("apply expects receiver and array".into());
-                    }
-                    match values.get(1) {
-                        None | Some(Value::Null) => Vec::new(),
-                        Some(Value::Array(a)) => {
-                            let a = a.borrow();
-                            let n = a["length"].number()? as usize;
-                            (0..n)
-                                .map(|i| a.get(&i.to_string()).cloned().unwrap_or(Value::Null))
-                                .collect()
-                        }
-                        _ => return Err("apply expects an array".into()),
-                    }
-                };
-                self.invoke(f, args, receiver, label.clone())
-            }
             Value::Number(n)
                 if label == "length"
                     && values.is_empty()
@@ -5994,31 +6069,27 @@ impl<'a> Runtime<'a> {
         let mut scope = HashMap::new();
         if f.local_assignments { scope.insert("\0local_assignments".into(), Value::Bool(true)); }
         scope.insert("this".into(), receiver.unwrap_or(self.get("this")?));
-        for (i, p) in f.params.iter().enumerate() {
-            scope.insert(p.clone(), values.get(i).cloned().unwrap_or(Value::Null));
-        }
         let mut args = HashMap::new();
         for (i, v) in values.iter().enumerate() {
             args.insert(i.to_string(), v.clone());
         }
         args.insert("length".into(), Value::numeric(values.len() as f64));
         let args = Rc::new(RefCell::new(args));
-        scope.insert("arguments".into(), Value::Array(args.clone()));
-        self.call_arguments.push((f.clone(), args));
+        self.call_arguments.push((f.clone(), args.clone()));
         // Dynamic with bindings belong to the calling statement, not the callee.
         let outer_with = std::mem::take(&mut self.with_objects);
-        if let Some(name) = &f.name {
-            scope.insert(name.clone(), Value::Function(f.clone()));
-        } else if let Some(Value::String(name)) = f.properties.borrow().get("\0name") {
-            // A queued job can retain a generated function after the HTTP
-            // request's globals have been restored. Its own name must still
-            // resolve for the native Function.arguments idiom. Preserve an
-            // existing (possibly reassigned) declaration binding.
-            if !f.env.iter().any(|env| env.borrow().contains_key(name)) {
-                scope.insert(name.clone(), Value::Function(f.clone()));
-            }
+        let name = f.name.clone().or_else(|| f.properties.borrow().get("\0name").map(Value::text));
+        if let Some(name) = name {
+            let mut invocation = (*f).clone();
+            invocation.activation_args = Some(args);
+            scope.insert(name, Value::Function(Rc::new(invocation)));
         }
-        let outer_scopes = std::mem::replace(&mut self.scopes, f.env.clone());
+        // Parameters shadow the invocation name. There is no implicit bare
+        // `arguments` variable in native KS; globals/parameters keep that name.
+        for (i, p) in f.params.iter().enumerate() {
+            scope.insert(p.clone(), values.get(i).cloned().unwrap_or(Value::Null));
+        }
+        let outer_scopes = std::mem::replace(&mut self.scopes, f.env.as_ref().clone());
         self.scopes.push(Rc::new(RefCell::new(scope)));
         self.diagnostic_enter(&_label, &f);
         let profile_start = if self.profile_functions {
@@ -6262,8 +6333,10 @@ fn equal(a: &Value, b: &Value) -> bool {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Object(a), Value::Object(b))
         | (Value::Array(a), Value::Array(b))
+        | (Value::Arguments(a), Value::Arguments(b))
         | (Value::ReadOnlyObject(a), Value::ReadOnlyObject(b)) => Rc::ptr_eq(a, b),
         (Value::Xml(a), Value::Xml(b)) => Rc::ptr_eq(a, b),
+        (Value::HashedData(a), Value::HashedData(b)) => Rc::ptr_eq(a, b),
         _ => false,
     }
 }

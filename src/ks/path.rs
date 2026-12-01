@@ -1,4 +1,8 @@
 //! Script-facing spelling is distinct from filesystem canonicalization.
+pub fn file_path_text(text: &str) -> String {
+    if cfg!(windows) { text.replace('/', "\\") } else { text.to_owned() }
+}
+
 /// Do not expose the Windows verbatim prefix's '?' to KS wildcard detection.
 /// Only drive and UNC prefixes are rewritten; other device namespaces stay intact.
 pub fn script_path(text: &str) -> String {

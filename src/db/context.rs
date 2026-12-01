@@ -167,6 +167,11 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                         },
                     )
                     .map(|(_, s)| super::volume_key(s))
+                    // The primary MappedTo volume has no RedactN entry.
+                    // Kodweb opens it for updates (Volume.readOnly == false),
+                    // including the administrator's KS/KOD import. Request and
+                    // area permissions still gate writes in the runtime.
+                    .chain(std::iter::once(super::volume_key(&dir.mapped_to)))
                     .collect()
             } else {
                 Default::default()
@@ -199,7 +204,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         let schema = Schema::read(&c.engine.volumes[v].path)?;
         let volume = super::volume::metadata(&c.engine.volumes[v].path, c.next_mount)?;
         c.scopes.get_mut(&0).unwrap().push(Mount {
-            writable: false,
+            writable: c.writable.contains(&super::volume_key(key)),
             volume,
             key: key.into(),
             schema,
@@ -696,7 +701,14 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         }))
     }
     fn reserve_document(&mut self, scope: u32, area: u16) -> Result<u32, String> {
-        super::writer::reserve(&self.write_path(scope, area)?)
+        let path = self.write_path(scope, area)?;
+        loop {
+            crate::execution::check().map_err(|e| e.to_string())?;
+            let oid = super::writer::reserve(&path)?;
+            // Older mounted volumes can still contain objects from the same
+            // range. Never allocate over their visible records.
+            if self.read(scope, oid)?.is_none() { return Ok(oid); }
+        }
     }
     fn write_document(
         &mut self,

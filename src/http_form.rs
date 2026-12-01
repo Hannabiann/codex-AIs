@@ -2,6 +2,36 @@
 const MAX_FIELDS: usize = 16_384;
 pub const MAX_UPLOAD_BODY: usize = 64 * 1024 * 1024;
 
+#[cfg(test)]
+mod electronic_attachment_tests {
+    use super::*;
+    fn body(names: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for name in names {
+            out.extend_from_slice(format!("--test\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"binary.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+            out.extend(0u8..=255);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"--test--\r\n"); out
+    }
+    #[test]
+    fn electronic_document_accepts_six_distinct_binary_slots() {
+        let names = ["att_data_path_0", "att_data_path_1", "att_data_path_2", "att_data_path_3", "att_data_path_4", "att_data_path_5"];
+        let (_, files) = decode_request("/20a?regElectroExecDoc&mode=2", "multipart/form-data; boundary=test", &body(&names)).unwrap();
+        assert_eq!(files.len(), 6);
+        for (file, name) in files.iter().zip(names) {
+            assert_eq!(file.name, name); assert_eq!(file.data, (0u8..=255).collect::<Vec<_>>());
+        }
+    }
+    #[test]
+    fn electronic_document_rejects_repeated_or_unexpected_upload_slots() {
+        for names in [&["att_data_path_0", "att_data_path_0"][..], &["att_data_path_6"], &["datum"], &["filekod"]] {
+            assert!(decode_request("/20a?regElectroExecDoc", "multipart/form-data; boundary=test", &body(names)).is_err());
+        }
+        assert!(decode_request("/20a?regdelo", "multipart/form-data; boundary=test", &body(&["att_data_path_0"])).is_err());
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Upload {
     pub name: String,
@@ -14,7 +44,7 @@ pub fn upload_route(target: &str) -> bool {
     matches!(path, "/20a" | "/20a/")
         && matches!(
             query.split('&').next(),
-            Some("savetempfile" | "regdelo" | "regdoc" | "ispravlenieForm")
+            Some("savetempfile" | "regdelo" | "regdoc" | "ispravlenieForm" | "regElectroExecDoc")
         )
 }
 
@@ -101,12 +131,12 @@ pub fn decode_request(
         let value = &body[..end];
         if let Some(filename) = parameter("filename=") {
             if !filename.is_empty() {
-                if name
-                    != if command == "ispravlenieForm" {
-                        "filekod"
-                    } else {
-                        "datum"
-                    }
+                let allowed = match command {
+                    "ispravlenieForm" => name == "filekod",
+                    "regElectroExecDoc" => matches!(name, "att_data_path_0" | "att_data_path_1" | "att_data_path_2" | "att_data_path_3" | "att_data_path_4" | "att_data_path_5"),
+                    _ => name == "datum",
+                };
+                if !allowed
                     || uploads.iter().any(|f| f.name == name) && !crate::vm::kod_restore::is_route(target)
                     || fields.iter().any(|(k, _)| k == name)
                 {

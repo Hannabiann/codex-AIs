@@ -201,6 +201,7 @@ pub trait DatabaseHost {
                     oid: oid,
                     field: id,
                     kind,
+                    present: record.fields.iter().any(|f| f.id == id && f.wire_type == kind),
                 });
                 continue;
             }
