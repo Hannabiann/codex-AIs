@@ -17,6 +17,25 @@ mod sticker;
 fn matches_source(source: &str, expected: (usize, [u8; 32])) -> bool {
     source.len() == expected.0 && fingerprint::sha256(source.as_bytes()) == expected.1
 }
+
+// Guard the operation being replaced, not unrelated layout around it. A
+// duplicated marker is ambiguous and must not silently select the first block.
+fn verified_fragment<'a>(source: &'a str, marker: &str, expected: (usize, [u8; 32])) -> Option<&'a str> {
+    let mut matches = source.match_indices(marker);
+    let (start, _) = matches.next()?;
+    if matches.next().is_some() { return None; }
+    let body = source.get(start..start.checked_add(expected.0)?)?;
+    matches_source(body, expected).then_some(body)
+}
+
+const P_IMPORT_ID: (usize, [u8; 32]) = (2283, [
+    215,181,187,54,202,243,188,224,119,119,229,47,241,35,17,76,
+    52,193,86,50,81,219,212,64,152,17,145,60,89,46,36,110,
+]);
+const P_TEXT_SIZE_ID: (usize, [u8; 32]) = (139, [
+    110,161,17,39,186,74,163,45,67,242,94,196,250,188,120,207,
+    119,59,198,173,155,174,251,78,132,75,76,215,166,109,200,155,
+]);
 pub(crate) fn delete_preview_source(source: &str) -> bool { matches_source(source, DELETE_OBJECT_ID) }
 
 const REPOSITORY_LOOKUP_ID: (usize, [u8; 32]) = (
@@ -194,44 +213,33 @@ pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
                 ),
         );
     }
-    if name == "ispravlenieForm"
-        && matches_source(
-            source,
-            (
-                74011,
-                [
-                    213, 105, 224, 28, 49, 130, 140, 81, 225, 225, 126, 58, 121, 174, 230, 183,
-                    239, 90, 36, 121, 21, 193, 9, 220, 147, 44, 61, 80, 33, 154, 245, 124,
-                ],
-            ),
-        )
-    {
-        let start = source.find("\t\t\tbfIsForm = nDoc.Area == 1002").unwrap();
-        let end = start
-            + source[start..].find("\t\t\tnDoc.Unlock();").unwrap()
-            + "\t\t\tnDoc.Unlock();".len();
-        let mut fixed = source.to_owned();
-        fixed.replace_range(
-            start..end,
+    if name == "ispravlenieForm" {
+        let mut fixed = Cow::Borrowed(source);
+        // These operation bodies are identical in AIS 8679 and 9057; their
+        // surrounding forms differ. Keep the exact write-path fingerprint.
+        if let Some(body) = verified_fragment(source, "\t\t\tbfIsForm = nDoc.Area == 1002", P_IMPORT_ID) {
+            let mut imported = source.replacen(body,
             r###"			if (!g_bfSuperAccess && !checkDisplayArea(nDoc.Area) && nDoc.Area != 900 && nDoc.Area != 901 && nDoc.Area != 1002 && nDoc.Area != 1010) {
                 ErrorMess('Редактирование данного объекта ЗАПРЕЩЕНО!');
                 return;
             }
             __codex_ImportKod(nDoc, writeVol);"###,
-        );
-        // A comparison page opened before 0.25.1 may still be submitted.
-        // Respect its selected fields, but no longer inject a browser version
-        // check or generate the custom comparison page for ordinary editing.
-        fixed = fixed.replacen("var value = this['a' + deffield.Attr];", r#"if (codex_p_merge == '1' && this['codex_pick_a' + deffield.Attr] != 'draft') continue;
+            1);
+            // A comparison page opened before 0.25.1 may still be submitted.
+            // Respect its selected fields, but no longer inject a browser version
+            // check or generate the custom comparison page for ordinary editing.
+            imported = imported.replacen("var value = this['a' + deffield.Attr];", r#"if (codex_p_merge == '1' && this['codex_pick_a' + deffield.Attr] != 'draft') continue;
                 var value = this['a' + deffield.Attr];
                 if (codex_p_merge == '1' && this['codex_absent_a' + deffield.Attr] == '1') value = null;"#, 1);
+            fixed = Cow::Owned(imported);
+        }
         // This form displays byte counts, not formatted text. Counting the
         // decoded text stream also supports embedded objects and old style tables
         // without invoking the HTML/RTF renderer or rewriting their metadata.
-        let count_start = fixed.find("for(i in fld){").unwrap();
-        let count_end = count_start + fixed[count_start..].find("{/ <OPTION > %tVal").unwrap();
-        fixed.replace_range(count_start..count_end, "tVal += __codex_TextFieldSize(fld);\n");
-        return Cow::Owned(fixed);
+        if let Some(body) = verified_fragment(&fixed, "for(i in fld){", P_TEXT_SIZE_ID) {
+            fixed = Cow::Owned(fixed.replacen(body, "tVal += __codex_TextFieldSize(fld);\n", 1));
+        }
+        return fixed;
     }
     if name == "createnewuser" && matches_source(source, USER_REGISTRATION_ID) {
         return Cow::Owned(source.replacen(
@@ -327,6 +335,46 @@ pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
         ));
     }
     Cow::Borrowed(source)
+}
+
+#[cfg(test)]
+mod fragment_tests {
+    use super::*;
+
+    #[test]
+    fn operation_guard_ignores_surrounding_layout_but_rejects_changes_and_ambiguity() {
+        let block = "operation();\ncommit();";
+        let identity = (block.len(), fingerprint::sha256(block.as_bytes()));
+        for source in [block.to_owned(), format!("// оформление\n{block}\n// footer")] {
+            assert_eq!(verified_fragment(&source, "operation();", identity), Some(block));
+        }
+        assert!(verified_fragment("operation();\ncommit(1);", "operation();", identity).is_none());
+        assert!(verified_fragment("operation();", "operation();", identity).is_none());
+        assert!(verified_fragment(&format!("{block}\n{block}"), "operation();", identity).is_none());
+        assert!(verified_fragment("other();", "operation();", identity).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires UTF-8 vendor forms listed in KODEKS_COMPAT_FORMS"]
+    fn p_area_adapters_match_supplied_form_revisions() {
+        let paths = std::env::var_os("KODEKS_COMPAT_FORMS").expect("Set KODEKS_COMPAT_FORMS");
+        let paths: Vec<_> = std::env::split_paths(&paths).collect();
+        assert!(!paths.is_empty());
+        for path in paths {
+            let source = std::fs::read_to_string(&path).unwrap();
+            for text in [source.clone(), format!("// changed page layout\n{source}\n")] {
+                let adapted = request_source("ispravlenieForm", &text);
+                assert_eq!(adapted.matches("__codex_ImportKod(nDoc, writeVol)").count(), 1, "{}", path.display());
+                assert_eq!(adapted.matches("__codex_TextFieldSize(fld)").count(), 1);
+                crate::ks::parser::parse(&adapted).unwrap();
+            }
+            let altered = source.replacen("\t\t\tnDoc.Unlock();", "\t\t\tnDoc.Unlock( );", 1);
+            assert_ne!(source, altered);
+            let adapted = request_source("ispravlenieForm", &altered);
+            assert!(!adapted.contains("__codex_ImportKod(nDoc, writeVol)"));
+            assert!(adapted.contains("__codex_TextFieldSize(fld)"));
+        }
+    }
 }
 
 #[cfg(test)]

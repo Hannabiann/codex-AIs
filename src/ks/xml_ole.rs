@@ -435,16 +435,19 @@ pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
         return Err("OLEobject expects a ProgID string".into());
     };
     let id = progid.to_ascii_lowercase();
+    if id == "cadescom.hasheddata" { return Ok(hashed_data::construct()); }
     let object = match id.as_str() {
         "msxml2.domdocument.6.0" | "msxml2.freethreadeddomdocument.6.0" => {
             XmlObject::Document(XmlDocument::default())
         }
         "msxml2.xmlschemacache.6.0" => XmlObject::Schemas(BTreeMap::new()),
         _ => {
-            return Err(format!(
-                "OLEobject {progid:?} is not implemented; arbitrary COM activation is unavailable"
-            )
-            .into())
+            // Native automation construction failures are catchable (7075).
+            // AIS forms use this to show missing-component UI. Do not pretend
+            // that the component exists or silently activate arbitrary COM.
+            return Err(Fault::api(7075, format!(
+                "OLEobject {progid:?} is not implemented in Codex-AIs; arbitrary COM activation is unavailable"
+            )))
         }
     };
     Ok(Value::Xml(Rc::new(RefCell::new(object))))

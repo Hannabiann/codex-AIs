@@ -1,4 +1,7 @@
-//! UserBase login postings. Other full-text document writes remain guarded.
+//! Login and executable-title postings. Full-text document writes remain guarded.
+#[cfg(test)]
+#[path = "writer_title_tests.rs"]
+mod tests;
 use super::*;
 use crate::db::{
     mainkey::{word_index, MainKey},
@@ -57,25 +60,22 @@ fn title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> 
         .areas
         .get(&record.area)
         .ok_or("UserBase area missing")?;
-    // Do not extend this to documents or arbitrary full-text schemas without
-    // implementing their body frequencies and custom indexing rules.
-    if area.name != "Пользователи"
+    // KS source/code fields with no full-text flag do not contribute body
+    // frequencies. Validate existing title postings below before changing them;
+    // arbitrary document schemas and indexed script bodies remain excluded.
+    let scalar_user = area.name == "Пользователи"
+        && area.fields.values().any(|f| f.kind == 2 && f.name == "Пароль")
+        && record.fields.iter().all(|f| matches!(f.wire_type, 1 | 2 | 3 | 5 | 12 | 13));
+    let executable = super::kod::executable(record.area);
+    if !(scalar_user || executable)
         || !area
             .fields
             .get(&1)
             .is_some_and(|f| f.kind == 2 && matches!(f.name.as_str(), "UserID" | "Наименование"))
-        || !area
-            .fields
-            .values()
-            .any(|f| f.kind == 2 && f.name == "Пароль")
         || area.fields.values().any(|f| f.id != 1 && f.flags & 32 != 0)
-        || record
-            .fields
-            .iter()
-            .any(|f| !matches!(f.wire_type, 1 | 2 | 3 | 5 | 12 | 13))
     {
         return Err(
-            "DB40 global word index write is only supported for scalar UserBase records".into(),
+            "DB40 global word index write requires a supported title-only schema".into(),
         );
     }
     Ok(record
@@ -91,6 +91,13 @@ fn title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> 
         })
         .flat_map(|s| words(s))
         .collect())
+}
+fn legacy_title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> {
+    // The 6.12 image writer has only been verified against scalar UserBase.
+    if super::kod::executable(record.area) {
+        return Err("KS title index writes are not verified for DB40 6.12".into());
+    }
+    title(record, schema)
 }
 fn number(out: &mut Vec<u8>, mut n: u32) {
     let mut buf = [0u8; 5];
@@ -226,7 +233,7 @@ pub(super) fn legacy_candidate(
     let mut affected = BTreeSet::new();
     let mut after = BTreeMap::new();
     for record in changes {
-        title(record, &schema)?;
+        legacy_title(record, &schema)?;
         let oid = record
             .integer(1024)
             .filter(|id| *id != 0)
@@ -245,7 +252,7 @@ pub(super) fn legacy_candidate(
     for &oid in &affected {
         if let Some(entry) = index.lookup(oid)? {
             let record = index.record(entry)?;
-            title(&record, &schema)?;
+            legacy_title(&record, &schema)?;
             if after.get(&oid).is_some_and(|r| r.area != record.area) {
                 return Err("UserBase cannot change object area".into());
             }

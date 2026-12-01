@@ -1,6 +1,6 @@
 [package]
 name = "codex-ais"
-version = "0.34.0"
+version = "0.35.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Portable Rust compatibility server for Kodeks-based court information systems"
@@ -30,6 +30,11 @@ zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate
 mailparse = { version = "=0.18.0", default-features = false }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "=1.0.12"
+streebog = "=0.10.2"
+gost94 = "=0.10.4"
+sha1 = "=0.10.6"
+sha2 = "=0.10.9"
+md-5 = "=0.10.6"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"

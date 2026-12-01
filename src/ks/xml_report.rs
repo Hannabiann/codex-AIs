@@ -1,5 +1,23 @@
 //! Portable XML stream adapters used by the original report libraries.
 use super::*;
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+    #[test]
+    fn writer_encoding_matches_native_and_is_independent_of_stream_charset() {
+        for (encoding, expected) in [
+            ("windows-1251", "PHJvb3Q+0fPkICZhbXA7IPLl6vHyPC9yb290Pg=="),
+            ("utf-8", "PHJvb3Q+0KHRg9C0ICZhbXA7INGC0LXQutGB0YI8L3Jvb3Q+"),
+        ] {
+            let source = format!("var s=new VirtualText();var w=new XMLBaseTagWriter(s,'{encoding}');var f=new SAXTagFilter();f.setHandler(w);f.StartElement('root');f.Characters('Суд & текст');f.EndElement();s.reset();var b=ToBase64(s);Output().PrintS(b.read(b.length));");
+            for compiled in [false, true] {
+                let ast = if compiled { crate::ks::compiled::parse(&crate::ks::compiler::compile(&source).unwrap()).unwrap() }
+                    else { parser::parse(&source).unwrap() };
+                assert_eq!(Runtime::new("/test").run(&ast).unwrap(), expected);
+            }
+        }
+    }
+}
 fn escaped(s: &str, attribute: bool) -> String {
     let s = s
         .replace('&', "&amp;")
@@ -54,6 +72,12 @@ impl Runtime<'_> {
             }
             o.insert("\0target".into(), values[0].clone());
             o.insert("\0stack".into(), Value::String(String::new()));
+            let encoding = values.get(1).filter(|v| !matches!(v, Value::Null))
+                .map(Value::text).unwrap_or_else(|| "windows-1251".into()).to_ascii_lowercase();
+            if !matches!(encoding.as_str(), "utf-8" | "windows-1251") {
+                return Err("unsupported XML output encoding".into());
+            }
+            o.insert("\0encoding".into(), Value::String(encoding));
         } else if !values.is_empty() {
             return Err("SAXTagFilter expects no arguments".into());
         }
@@ -161,25 +185,28 @@ impl Runtime<'_> {
         };
         o.borrow_mut()
             .insert("\0stack".into(), Value::String(stack));
+        let utf8 = o.borrow().get("\0encoding").is_some_and(|v| v.text() == "utf-8");
+        let bytes = if utf8 { std::borrow::Cow::Borrowed(text.as_bytes()) } else {
+            let (bytes, _, bad) = encoding_rs::WINDOWS_1251.encode(&text);
+            if bad { return Err("XML output encoding".into()); }
+            bytes
+        };
         match target {
             Value::ReadStream(s) => {
                 let mut s = s.borrow_mut();
                 if s.closed {
                     return Err("XML output stream closed".into());
                 }
-                let (bytes, _, bad) = encoding_rs::WINDOWS_1251.encode(&text);
-                if bad {
-                    return Err("XML output encoding".into());
-                }
                 if s.data.len() + bytes.len() > 16 * 1024 * 1024 {
                     return Err("XML output size limit".into());
                 }
                 s.data.extend_from_slice(&bytes);
             }
-            Value::HttpOutput => self.write(&text)?,
-            Value::LogFile(_) => {
-                let function=self.member(target.clone(),"PrintS".into())?;
-                self.call_host(function,vec![Value::String(text)],Some(target),"XML.Write".into())?;
+            Value::HttpOutput if !utf8 => self.write(&text)?,
+            Value::HttpOutput | Value::LogFile(_) => {
+                let stream = InputStream::value(&bytes);
+                let copy = self.member(stream.clone(), "copyTo".into())?;
+                self.call_host(copy, vec![target], Some(stream), "XML.Write".into())?;
             },
             _ => return Err("XML writer target is not a stream".into()),
         }

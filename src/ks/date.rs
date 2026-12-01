@@ -1,4 +1,4 @@
-//! KS local-calendar dates. Native setters return this, unlike JavaScript.
+//! KS local-calendar dates. Local setters return this; UTC setters return zero.
 #[derive(Debug, Clone)]
 pub struct Date {
     pub millis: f64,
@@ -25,6 +25,33 @@ fn civil(z: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 impl Date {
+    /// Native UTC takes packed calendar components (signed year/byte fields),
+    /// then converts an OLE Automation date to milliseconds. Keep its floating
+    /// point rounding; integer millisecond arithmetic gives different results.
+    pub fn utc(args: &[i64]) -> Result<f64, &'static str> {
+        let year = args[0] as i16 as i64;
+        let month = args[1] as i8 as i64;
+        let day = args[2] as i8 as i64;
+        let hour = args.get(3).copied().unwrap_or(0) as i8 as i64;
+        let minute = args.get(4).copied().unwrap_or(0) as i8 as i64;
+        let second = args.get(5).copied().unwrap_or(0) as i8 as i64;
+        let millis = args.get(6).copied().unwrap_or(0) as i8 as i64;
+        if year > 9999 { return Err("year"); }
+        if !(0..12).contains(&month) { return Err("month"); }
+        let calendar = days(year, month + 1, day);
+        if day < 1 || civil(calendar) != (year, month + 1, day) { return Err("day"); }
+        if !(0..24).contains(&hour) { return Err("hour"); }
+        if !(0..60).contains(&minute) { return Err("minute"); }
+        if !(0..60).contains(&second) { return Err("second"); }
+        if millis < 0 { return Err("milisecond"); }
+        // Native calendar arithmetic truncates signed year divisions toward
+        // zero. The normal Date helpers use Euclidean Gregorian arithmetic.
+        let calendar = calendar + (year / 4 - year / 100 + year / 400)
+            - (year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400));
+        let time = (hour * 3600000 + minute * 60000 + second * 1000 + millis) as f64;
+        Ok(((calendar + 25569) as f64 + time / DAY as f64 - 25569.0) * DAY as f64)
+    }
+
     pub fn from_text(text: &str) -> Result<Self, String> {
         let text = text.trim();
         // Registry scripts pass Date.parse strings such as "Oct 01, 2026".

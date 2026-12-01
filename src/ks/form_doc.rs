@@ -659,7 +659,7 @@ impl Runtime<'_> {
         let Value::Function(f) = function else {
             return Err(format!("Form function {name} unavailable").into());
         };
-        for env in &f.env {
+        for env in f.env.iter() {
             if env.borrow().contains_key("_is_html") {
                 env.borrow_mut()
                     .insert("_is_html".into(), Value::Bool(false));

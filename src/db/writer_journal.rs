@@ -538,3 +538,41 @@ fn executable_kod_batch_recovers_at_every_publication_stage() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[ignore = "requires KODEKS_KOD_TEST_SCRIPT_VOLUME; modifies only private temporary copies"]
+fn executable_title_rename_recovers_with_word_index() {
+    use super::super::fields::{Field,Record,Value};
+    use std::sync::Arc;
+    let source=PathBuf::from(std::env::var_os("KODEKS_KOD_TEST_SCRIPT_VOLUME").expect("script volume required"));
+    let root=std::env::temp_dir().join(format!("codex-title-journal-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&root).unwrap();
+    let base=root.join("script.dbs");
+    let original=Arc::new(std::fs::read(source).unwrap());
+    std::fs::write(&base,&*original).unwrap();
+    let make=|name: &[u8], code: &[u8]| {
+        super::kod::prepare(&Record{area:900,flags:0,fields:vec![
+            Field{id:1,wire_type:2,value:Value::String(name.to_vec())},
+            Field{id:1024,wire_type:5,value:Value::Integer(1900035040)},
+            Field{id:3,wire_type:4,value:super::plain_text(code.to_vec()).unwrap()},
+        ].into()}).unwrap()
+    };
+    let old_record=make(b"codextitlebefore",b"Output().PrintS(1);");
+    let new_record=make(b"codextitleafter",b"Output().PrintS(2);");
+    let old=Arc::new(super::index_delta::candidate_from_image(&base,&[old_record.clone()],&[],original).unwrap());
+    std::fs::write(&base,&*old).unwrap();
+    let new=super::index_delta::candidate_from_image(&base,&[new_record.clone()],&[],old.clone()).unwrap();
+    let encoded=plan(&old,&new).expect("page journal eligible");
+    for step in [Step::Journal,Step::BackupPage,Step::Backup,Step::BasePage,Step::Base,Step::Marker,Step::Commit] {
+        std::fs::write(&base,&*old).unwrap();
+        std::fs::write(sidecar(&base,".codex-backup"),&new).unwrap();
+        assert!(apply_shared(&base,&old,&new,&encoded,None,|at|if at==step{Err("simulated interruption".into())}else{Ok(())}).is_err());
+        let committed=step==Step::Commit;
+        assert_eq!(recover(&base).unwrap(),Some(committed));
+        assert_eq!(std::fs::read(&base).unwrap(),if committed{new.clone()}else{(*old).clone()});
+        assert_eq!(recover(&base).unwrap(),None);
+        let record=super::super::read_file_oid(&base,1900035040).unwrap().unwrap();
+        assert_eq!(record.string(1),Some(if committed{b"codextitleafter".as_slice()}else{b"codextitlebefore".as_slice()}));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

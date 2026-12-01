@@ -318,12 +318,12 @@ pub(crate) fn reserve(path: &Path) -> Result<u32, String> {
     }
     let mut index = super::mainkey::MainKey::open(path)?;
     let (header, _) = index.writer_parts();
-    let max = index.max_oid()?.unwrap_or(u32at(&header, 7));
     let mut state = writes().lock().map_err(|_| "DB40 writer lock poisoned")?;
-    let next = max
+    let start = u32at(&header, 7)
         .max(*state.reserved.get(&path_key(path)).unwrap_or(&0))
         .checked_add(1)
         .ok_or("DB40 OID space exhausted")?;
+    let next = index.first_unused_oid(start)?;
     state.reserved.insert(path_key(path), next);
     Ok(next)
 }

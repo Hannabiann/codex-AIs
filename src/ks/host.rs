@@ -1,4 +1,4 @@
-//! Bounded read-only JDBC bootstrap. Unsupported SQL is rejected as a whole.
+//! KS SQL handles, independent result cursors and native getter conversions.
 use std::{cell::RefCell, rc::Rc};
 #[derive(Clone, Debug)]
 pub enum Handle {
@@ -6,6 +6,74 @@ pub enum Handle {
     Connection(Rc<RefCell<Connection>>),
     Statement(Rc<RefCell<Statement>>),
     Rows(Rc<RefCell<Rows>>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn handle(value: ResultValue) -> Handle {
+        match value { ResultValue::Handle(h) => h, _ => panic!("expected handle") }
+    }
+    fn query(_: u32, _: &str) -> Result<QueryData, String> {
+        Ok(QueryData { area: Some(1), oids: vec![17], cells: vec![vec![
+            ColumnValues::Identity, ColumnValues::Identity,
+            ColumnValues::Strings(vec!["single".into()]),
+            ColumnValues::Strings(vec!["first".into(), "last".into()]),
+            ColumnValues::Dates(vec![100.0, 200.0]),
+            ColumnValues::Strings(Vec::new()), ColumnValues::Links(vec![9]),
+            ColumnValues::StreamRef { oid:17, field:7, kind:8, present:false },
+        ]], ..Default::default() })
+    }
+    fn setup() -> (Handle, Handle, Handle) {
+        let c = handle(Handle::Manager.call("getConnection", &[], &query).unwrap());
+        let s = handle(c.call("prepareStatement", &[Arg::String(
+            "SELECT OBJECT, OID, \"single\", \"multi\", \"dates\", \"empty\", \"link\", \"binary\" FROM \"test\"".into())], &query).unwrap());
+        s.call("execute", &[], &query).unwrap();
+        let r = handle(s.call("getResultSet", &[], &query).unwrap());
+        (c,s,r)
+    }
+    #[test]
+    fn independent_results_share_bulk_data_and_survive_execute_and_close() {
+        let (c,s,r) = setup();
+        let r2 = handle(s.call("getResultSet", &[], &query).unwrap());
+        if let (Handle::Rows(a), Handle::Rows(b)) = (&r, &r2) {
+            assert!(!Rc::ptr_eq(a,b));
+            assert!(Rc::ptr_eq(&a.borrow().oids,&b.borrow().oids));
+            assert!(Rc::ptr_eq(&a.borrow().cells,&b.borrow().cells));
+            assert!(Rc::ptr_eq(&a.borrow().fulltext,&b.borrow().fulltext));
+        } else { panic!("expected rows"); }
+        assert!(matches!(r.call("next", &[], &query).unwrap(), ResultValue::Bool(true)));
+        assert!(matches!(r2.call("getObject", &[Arg::Number(3.0)], &query).unwrap(), ResultValue::Null));
+        s.call("execute", &[], &query).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(r.call("close", &[], &query).unwrap(), ResultValue::Bool(false)));
+            assert!(matches!(r.call("getObject", &[Arg::Number(3.0)], &query).unwrap(), ResultValue::String(v) if v=="single"));
+        }
+        for h in [&s,&c] {
+            let Err(e) = h.call("close", &[], &query) else { panic!("native method absent"); };
+            assert_eq!(error_parts(&e),Some((7010,"")));
+        }
+        assert!(matches!(r2.call("next", &[], &query).unwrap(), ResultValue::Bool(true)));
+        assert!(matches!(r2.call("getObject", &[Arg::Number(1.0)], &query).unwrap(), ResultValue::Object(17,0)));
+    }
+    #[test]
+    fn typed_object_getters_preserve_missing_values_and_native_conversion_errors() {
+        let (_,_,r) = setup();
+        r.call("next", &[], &query).unwrap();
+        for n in [0,6,8] {
+            assert!(matches!(r.call("getObject", &[Arg::Number(n as f64)], &query).unwrap(),ResultValue::Null));
+        }
+        for n in [2,4,5,7] {
+            let Err(e) = r.call("getObject", &[Arg::Number(n as f64)], &query) else { panic!("conversion should fail"); };
+            assert_eq!(error_parts(&e),Some((668,"Ошибка выполнения SQL 22018 \nНевозможное преобразование: Object")));
+        }
+        assert!(matches!(r.call("getDate", &[Arg::Number(5.0)], &query).unwrap(),ResultValue::Date(200.0)));
+        assert!(matches!(r.call("_getDate", &[Arg::Number(5.0)], &query).unwrap(),ResultValue::DateArray(v) if v==[100.0,200.0]));
+        let Err(e) = r.call("getObject", &[Arg::String("missing".into())], &query) else { panic!("unknown field"); };
+        assert_eq!(error_parts(&e),Some((668,"Ошибка выполнения SQL 42S22 \nНесуществующее поле: missing")));
+        r.call("next", &[], &query).unwrap();
+        assert!(matches!(r.call("getObject", &[Arg::Number(3.0)], &query).unwrap(),ResultValue::Null));
+    }
 }
 impl Handle {
     pub(crate) fn bound_list(&self) -> Option<BoundList> {
@@ -15,7 +83,7 @@ impl Handle {
         let Self::Rows(r)=self else{return Err("Expected SQL result list".into());};
         let r=r.borrow();if r.closed||r.connection.borrow().closed{return Err("SQL result closed".into());}
         let scope = r.connection.borrow().scope;
-        Ok((scope,r.area.unwrap_or(0),r.oids.clone()))
+        Ok((scope,r.area.unwrap_or(0),r.oids.as_ref().clone()))
     }
     pub(crate) fn database_scope(&self) -> Option<u32> {
         match self {
@@ -41,17 +109,17 @@ pub struct Statement {
 }
 #[derive(Clone,Debug)]
 pub struct BoundList { pub scope:u32, pub area:u16, pub ids:std::sync::Arc<Vec<u32>> }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Rows {
     pub area: Option<u16>,
     connection: Rc<RefCell<Connection>>,
-    oids: Vec<u32>,
+    oids: Rc<Vec<u32>>,
     projection: Projection,
-    cells: Vec<Vec<ColumnValues>>,
+    cells: Rc<Vec<Vec<ColumnValues>>>,
     row_cache: Option<(usize, Vec<ColumnValues>)>,
     cursor_fields: Option<Vec<Option<(u16, u16)>>>,
     cursor_window: Option<(usize, usize)>,
-    pub fulltext: crate::db::free_text::ResultData,
+    pub fulltext: Rc<crate::db::free_text::ResultData>,
     position: i64,
     page: Option<(usize, usize)>, // global start and native estimated row count
     closed: bool,
@@ -120,7 +188,7 @@ impl Projection {
                     Column::Field(n) => name == n,
                 })
                 .map(Some)
-                .ok_or_else(|| format!("unknown SQL result column {name}")),
+                .ok_or_else(|| api_error(668, &format!("Ошибка выполнения SQL 42S22 \nНесуществующее поле: {name}"))),
             [Arg::Number(n)]
                 if n.is_finite()
                     && n.fract() == 0.0
@@ -152,9 +220,19 @@ pub enum ColumnValues {
     Links(Vec<u32>),
     Dates(Vec<f64>),
     Decimals(Vec<[u8; 34]>),
-    StreamRef { oid: u32, field: u16, kind: u16 },
+    StreamRef { oid: u32, field: u16, kind: u16, present: bool },
 }
 pub type ScriptQuery = super::sql::Select;
+
+// Preserve catchable, verified native API errors without treating unknown
+// implementation paths or database read failures as script exceptions.
+pub(super) fn api_error(code: u32, text: &str) -> String {
+    format!("\0JDBC:{code}:{text}")
+}
+pub(super) fn error_parts(error: &str) -> Option<(u32, &str)> {
+    let (code, text) = error.strip_prefix("\0JDBC:")?.split_once(':')?;
+    Some((code.parse().ok()?, text))
+}
 
 pub fn script_query(sql: &str) -> Result<ScriptQuery, String> {
     let result = super::sql::parse(sql).or_else(|error| {
@@ -193,9 +271,9 @@ impl Handle {
                 closed: false,
                 scope,
             })),
-            oids,
+            oids: Rc::new(oids),
             projection: script_query(sql)?.projection,
-            cells: Vec::new(),
+            cells: Rc::new(Vec::new()),
             row_cache: None,
             cursor_fields: None,
             cursor_window: None,
@@ -309,8 +387,8 @@ impl Handle {
             }
             Self::Connection(c) => {
                 if method == "close" && args.is_empty() {
-                    c.borrow_mut().closed = true;
-                    return Ok(V::Null);
+                    // JDBCConnection has no close method in kodweb 5.3.
+                    return Err(api_error(7010, ""));
                 }
                 if c.borrow().closed {
                     return Err("SQL connection closed".into());
@@ -339,11 +417,7 @@ impl Handle {
             Self::Statement(s) => {
                 let mut s = s.borrow_mut();
                 if method == "close" && args.is_empty() {
-                    s.closed = true;
-                    if let Some(r) = s.result.take() {
-                        r.borrow_mut().closed = true;
-                    }
-                    return Ok(V::Null);
+                    return Err(api_error(7010, ""));
                 }
                 if s.closed || s.connection.borrow().closed {
                     return Err("SQL statement/connection closed".into());
@@ -364,18 +438,15 @@ impl Handle {
                         if !cells.is_empty() && oids.len() > super::sql::MAX_SQL_ROWS {
                             return Err("SQL row limit".into());
                         }
-                        if let Some(r) = s.result.take() {
-                            r.borrow_mut().closed = true;
-                        }
                         let r = Rc::new(RefCell::new(Rows {
                             area,
                             connection: s.connection.clone(),
-                            oids,
-                            cells,
+                            oids: Rc::new(oids),
+                            cells: Rc::new(cells),
                             row_cache: None,
                             cursor_fields: None,
                             cursor_window: None,
-                            fulltext,
+                            fulltext: Rc::new(fulltext),
                             projection: script_query(&s.sql)?.projection,
                             position: -1,
                             page: None,
@@ -385,13 +456,13 @@ impl Handle {
                         Ok(if method == "execute" {
                             V::Bool(!r.borrow().oids.is_empty())
                         } else {
-                            V::Handle(Self::Rows(r))
+                            V::Handle(Self::Rows(Rc::new(RefCell::new(r.borrow().clone()))))
                         })
                     }
                     "getResultSet" => Ok(s
                         .result
                         .clone()
-                        .map(|r| V::Handle(Self::Rows(r)))
+                        .map(|r| V::Handle(Self::Rows(Rc::new(RefCell::new(r.borrow().clone())))))
                         .unwrap_or(V::Null)),
                     _ => Err(format!("unsupported statement method: {method}")),
                 }
@@ -399,13 +470,9 @@ impl Handle {
             Self::Rows(r) => {
                 let mut r = r.borrow_mut();
                 if method == "close" && args.is_empty() {
-                    r.closed = true;
-                    r.oids.clear();
-                    r.cells.clear();
-                    r.row_cache = None;
-                    r.cursor_fields = None;
-                    r.cursor_window = None;
-                    return Ok(V::Null);
+                    // Native JDBCResult.close returns False and keeps this
+                    // cursor usable. Rust releases its data with the last Rc.
+                    return Ok(V::Bool(false));
                 }
                 if r.closed || r.connection.borrow().closed {
                     return Err("SQL result/connection closed".into());
@@ -447,7 +514,7 @@ impl Handle {
                         if r.position < 0 || r.position as usize >= r.oids.len() {
                             return Ok(V::Null);
                         }
-                        if let Some(ColumnValues::StreamRef { oid, field, kind }) = r.cell(col) {
+                        if let Some(ColumnValues::StreamRef { oid, field, kind, .. }) = r.cell(col) {
                             if method == "_getStream" {
                                 return Ok(V::FieldStreams(*oid, r.connection.borrow().scope, *field, *kind));
                             }
@@ -494,7 +561,7 @@ impl Handle {
                                 } else if method.starts_with('_') {
                                     V::DateArray(values.clone())
                                 } else {
-                                    V::Date(values[0])
+                                    V::Date(if method == "getDate" { *values.last().unwrap() } else { values[0] })
                                 }
                             }
                             ColumnValues::Decimals(values) if method.contains("LongDouble") => {
@@ -561,7 +628,42 @@ impl Handle {
                             value.cloned().map(V::String).unwrap_or(V::Null)
                         })
                     }
-                    "getObject" | "getInt" | "_getInt" => {
+                    "getObject" => {
+                        let Some(col) = r.projection.index(args)? else {
+                            return Ok(V::Null);
+                        };
+                        let Some(&oid) = r.oids.get(r.position as usize) else {
+                            return Ok(V::Null);
+                        };
+                        if r.projection.0[col] == Column::Object {
+                            let oid = match r.cell(col) {
+                                Some(ColumnValues::IdentityOid(id)) => *id,
+                                _ => oid,
+                            };
+                            return Ok(V::Object(oid, r.connection.borrow().scope));
+                        }
+                        if r.projection.0[col] == Column::FreeTextRank {
+                            return Ok(V::Number(r.fulltext.ranks.get(&oid).copied().unwrap_or(0) as f64));
+                        }
+                        // Native getObject converts only a single scalar value.
+                        // OIDs and links are not implicitly opened as documents.
+                        let conversion = || api_error(668,
+                            "Ошибка выполнения SQL 22018 \nНевозможное преобразование: Object");
+                        if !matches!(r.projection.0[col], Column::Field(_)) {
+                            return Err(conversion());
+                        }
+                        Ok(match r.cell(col).ok_or("SQL result column data missing")? {
+                            ColumnValues::Strings(v) if v.len() <= 1 =>
+                                v.first().cloned().map(V::String).unwrap_or(V::Null),
+                            ColumnValues::Dates(v) if v.len() <= 1 =>
+                                v.first().copied().map(V::Date).unwrap_or(V::Null),
+                            ColumnValues::Links(v) if v.is_empty() => V::Null,
+                            ColumnValues::Decimals(v) if v.is_empty() => V::Null,
+                            ColumnValues::StreamRef { present: false, .. } => V::Null,
+                            _ => return Err(conversion()),
+                        })
+                    }
+                    "getInt" | "_getInt" => {
                         let Some(col) = r.projection.index(args)? else {
                             return Err(format!(
                                 "projection has column 1..{} only",
@@ -590,11 +692,6 @@ impl Handle {
                             oid = *joined;
                         }
                         if matches!(r.projection.0[col], Column::Field(_)) {
-                            if method == "getObject" {
-                                return Err(
-                                    "getObject for field projections is not implemented".into()
-                                );
-                            }
                             let cell = r.cell(col).ok_or("SQL result column data missing")?;
                             let values = match cell {
                                 ColumnValues::Links(values) => values.clone(),

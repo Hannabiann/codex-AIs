@@ -26,6 +26,54 @@ fn scalar(value: &Value) -> Result<Option<(String, String)>, String> {
     })
 }
 impl Runtime<'_> {
+    pub fn allow_settings_key_initialization(&mut self) {
+        self.settings_key_initialization = true;
+    }
+
+    pub(super) fn initialize_settings_key(&mut self, values: &[Value]) -> Result<bool, Fault> {
+        if !self.settings_key_initialization || self.settings_edit.is_some() {
+            return Ok(false);
+        }
+        let [Value::String(path)] = values else { return Ok(false); };
+        let reg = self.registry.as_ref().ok_or("Registry unavailable")?;
+        if reg.open(path)?.is_some() { return Ok(false); }
+        let parts: Vec<_> = path.split('\\').filter(|s| !s.is_empty()).collect();
+        // The catalog number varies between installations. Resolve its Path
+        // property rather than hard-coding Path6 or any particular AIS build.
+        if parts.len() < 6 || parts[4] != "Настройки"
+            || parts.iter().any(|s| matches!(*s, "." | "..")) {
+            return Ok(false);
+        }
+        let catalog = parts[..4].join("\\");
+        let Some(directory) = reg.open(&catalog)? else { return Ok(false); };
+        if !reg.query(directory, "Path")?.is_some_and(|e|
+            e.value.trim_end_matches('/') == self.path.trim_end_matches('/')) {
+            return Ok(false);
+        }
+        let root = reg.root;
+        let file = std::path::Path::new(self.data_root.as_deref().ok_or("Data root unavailable")?)
+            .join("config.db4");
+        // CreateKey is idempotent and does not set defaults or overwrite any
+        // values. Reopen after competing configuration writes and merge only
+        // the missing keys. Publication uses the normal recovery journal.
+        loop {
+            if crate::execution::cancelled() { return Err("Settings initialization cancelled".into()); }
+            let mut tx = Transaction::open(&file, root)?;
+            tx.create_key(path)?;
+            let registry = tx.registry.clone();
+            match tx.commit() {
+                Ok(revision) => {
+                    self.registry = Some(registry);
+                    self.settings_revision = revision;
+                    self.settings_generation = u64::MAX;
+                    return Ok(true);
+                }
+                Err(e) if e == "Настройки изменились. Откройте форму заново." => std::thread::yield_now(),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     pub fn load_startup(&mut self, source: &str) -> Result<(), String> {
         self.startup_registry_defaults = true;
         let result = self.load(source);
@@ -399,3 +447,7 @@ impl Runtime<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "system_settings_tests.rs"]
+mod tests;
