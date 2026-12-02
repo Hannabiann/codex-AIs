@@ -69,7 +69,7 @@ flowchart TD
 | [ks/form_doc.rs](../src/ks/form_doc.rs), [ks/form_list.rs](../src/ks/form_list.rs), [classifier_html.rs](../src/classifier_html.rs) | Карточки, списки и адаптация штатного HTML |
 | [ks/xml_report.rs](../src/ks/xml_report.rs), [ks/xls_report.rs](../src/ks/xls_report.rs), [ks/report_rtf.rs](../src/ks/report_rtf.rs) | Отчёты, XLS-шаблоны, аншлаги для Word |
 | [ks/xml_ole.rs](../src/ks/xml_ole.rs), [ks/bras_export.rs](../src/ks/bras_export.rs) | XML-документы, проверка XSD и сохранение выгрузки БРАС |
-| [ks/hashed_data.rs](../src/ks/hashed_data.rs), [ks/hashed_data_cases.rs](../src/ks/hashed_data_cases.rs) | Переносимый `CAdESCOM.HashedData`, ГОСТ-хэши вложений и эталоны kodweb |
+| [ks/hashed_data.rs](../src/ks/hashed_data.rs) | Переносимый `CAdESCOM.HashedData`, ГОСТ-хэши вложений и эталоны kodweb |
 | [settings.rs](../src/settings.rs), [settings_html.rs](../src/settings_html.rs), [network_settings.rs](../src/network_settings.rs), [system_settings.rs](../src/system_settings.rs), [ks/system_settings.rs](../src/ks/system_settings.rs) | Настройки Rust и их группы, общий порт и штатные настройки config.db4 |
 | [distribution.rs](../src/distribution.rs), [distribution_blocking.rs](../src/distribution_blocking.rs), [distribution_html.rs](../src/distribution_html.rs), [registration_settings.rs](../src/registration_settings.rs) | Распределение и регистрационные настройки; диалоги судьи и дат для современных браузеров в [distribution_browser.js](../src/distribution_browser.js) |
 | [kod_restore.rs](../src/kod_restore.rs), [kod_choices.rs](../src/kod_choices.rs), [kod_links.rs](../src/kod_links.rs) | Пакет KOD, конфликты, редакции, сравнение и связи |
@@ -162,7 +162,7 @@ flowchart TD
 
 ## Проверки и выпуск форка
 
-В дереве 0.36 проходят 275 тестов общих очередей, распределения ролей, настроек, выбора пула по CPU, системных метрик, журналов, диагностики KS, XML, служебных операций, архива, сетевого обмена и адаптации формы распределения (`cargo test --locked --bin codex-AIs -- --test-threads=1`). Десять тестов требуют дополнительных фикстур и отключены по умолчанию; прежний исследовательский набор и его данные не включены. Для KS добавлены собственные синтетические программы и эталонный байткод kodweb; проверки охватывают числовые типы, ветвления, исключения и перебор свойств. Для переносимого клиента нагрузки есть `python tools/test_benchmark.py`. Эти проверки не заменяют сравнение DB4/KS на полном комплекте. [Инструкция по нагрузочному тесту](PORTABLE_BENCHMARK.md). Добавляйте синтетические тесты на изменённую семантику и повторяемые HTTP-сценарии без судебных данных и штатных KS.
+Перед выпуском 0.36 локально выполнены 275 автоматических проверок; десять проверок с отдельными фикстурами пропущены. Тестовые модули, фикстуры и нагрузочный инструмент не входят в опубликованные исходники. Для исправлений в форке добавляйте свои синтетические тесты и повторяемые HTTP-сценарии. Проверки сборки и небольшие тесты не заменяют сравнение DB4/KS на полном комплекте.
 
 Минимальная сборочная проверка: `cargo check --locked`, затем `cargo build --release --locked`. `--offline` подходит при заполненном кэше зависимостей. Форматирование дерева неоднородно; проверка rustfmt не заменяет проверку поведения. Не смешивайте массовое форматирование со смысловым исправлением; проверяйте свой участок и указывайте состояние проверки.
 

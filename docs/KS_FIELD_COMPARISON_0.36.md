@@ -31,7 +31,6 @@
 - [comparison.rs](../src/ks/comparison.rs): текстовые сравнения и порядок Windows-1251 без создания перекодированной строки при каждом сравнении.
 - [runtime.rs](../src/ks/runtime.rs): выбор правил операции и идентичность объектов поля.
 - [document_fields.rs](../src/ks/document_fields.rs), [document_write.rs](../src/ks/document_write.rs): представление сохранённых и редактируемых полей.
-- [field_comparison_tests.rs](../src/ks/field_comparison_tests.rs): собственные контрольные случаи для исходника и байткода; судебные данные и штатные KS в тесты не включены.
 
 ## Проверки
 

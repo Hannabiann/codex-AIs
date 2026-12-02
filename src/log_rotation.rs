@@ -266,13 +266,3 @@ pub(super) fn start(days: usize) -> std::io::Result<()> {
         })?;
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "log_rotation_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-pub(super) fn rotate_test(root: &Path, from: &str, to: &str) {
-    let _guard = IO.lock().unwrap();
-    rotate(root, &mut from.to_string(), to).unwrap();
-}

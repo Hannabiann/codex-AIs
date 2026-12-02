@@ -745,13 +745,3 @@ fn put_encoded(p: &mut Paragraph, b: u8, codepage: i32, state: &State) -> Result
     p.put(&bytes, state);
     Ok(())
 }
-
-#[cfg(test)]
-mod exchange_tests {
-    #[test]
-    fn hidden_native_exchange_markers_do_not_enter_document_text() {
-        let value=super::parse(br"{\rtf1\ansi A{\v #G0}\v hidden\v0 B{\v secret}C\v hidden\plain D}").unwrap();
-        let super::Value::TextWithMetadata{data,..}=value else {panic!()};
-        assert_eq!(data,b"ABCD");
-    }
-}

@@ -48,9 +48,7 @@ fn tls_config(ca_file: Option<&std::path::Path>) -> Result<Arc<rustls::ClientCon
 
 pub(super) const MAX_FILE: usize = 512 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(60);
-#[cfg(test)]
-#[path = "exchange_tls_tests.rs"]
-mod tests;
+
 #[derive(Clone, Debug)]
 pub(super) struct Endpoint {
     pub host: String,

@@ -83,24 +83,7 @@ impl ReverseLinks {
             .map(|(_, items)| ReverseHit::Full(items.clone()))
     }
 }
-#[cfg(test)]
-mod report_cache_tests {
-    use super::*;
-    #[test]
-    fn reverse_links_keep_both_generations() {
-        let mut cache = ReverseLinks::default(); let p = PathBuf::from("volume.db4");
-        for (revision, oid) in [(2, 102), (1, 101)] {
-            cache.entries.insert((p.clone(), 7, revision), (revision, Arc::new(vec![(3, 77, oid)])));
-            cache.fields.insert((p.clone(), 8, 3, revision), (revision, Arc::new(vec![(77, oid)])));
-            cache.targets.insert((p.clone(), 9, 77, revision), (revision, Arc::new(std::collections::BTreeMap::from([(3, vec![oid])])), 1));
-        }
-        for area in [7, 8, 9] {
-            assert_eq!(cache.get(&p, area, 3, 77, 1).unwrap().ids(3, 77), vec![101]);
-            assert_eq!(cache.get(&p, area, 3, 77, 2).unwrap().ids(3, 77), vec![102]);
-            assert!(cache.get(&p, area, 3, 77, 3).is_none());
-        }
-    }
-}
+
 /// Complete results for immutable volume indexes, never a restricted subset.
 /// Reports reuse historical date ranges for each judge. Evict the least recently
 /// used range instead of discarding every hot range when one new range arrives.

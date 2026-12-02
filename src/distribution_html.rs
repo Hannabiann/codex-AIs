@@ -19,20 +19,3 @@ pub fn adapt(mut html: String, object: &str) -> String {
     html.insert_str(end, patch);
     html
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_native_distribution_controls_are_adapted() {
-        let form = "<body><form><input name='a123' value='456'></form><script>function showSelect(){};p27.names=[];</script></body>";
-        assert_eq!(adapt(form.into(), "other"), form);
-        assert_eq!(adapt("No access".into(), "Raspred_Del_Auto"), "No access");
-        let actual = adapt(form.into(), "raspred_del_auto");
-        assert!(actual.starts_with(form.trim_end_matches("</body>")));
-        assert!(actual.ends_with("</script>\n</body>"));
-        assert_eq!(actual.matches("<input name='a123' value='456'>").count(), 1);
-        assert!(!include_str!("distribution_browser.js").contains("showModalDialog"));
-    }
-}

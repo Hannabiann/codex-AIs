@@ -175,68 +175,7 @@ pub struct Store {
     token: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn retired_preview_theme_does_not_prevent_startup() {
-        let settings=Settings::default();
-        for theme in ["auto", "light", "dark"] {
-            let read=Settings::parse(&(settings.encode()+&format!("admin_theme={theme}\n"))).unwrap();
-            assert_eq!(read, settings);
-            assert!(!read.encode().contains("admin_theme"));
-        }
-        assert!(Settings::parse(&(settings.encode()+"admin_theme=invalid\n")).is_err());
-        assert!(Settings::parse(&(settings.encode()+"admin_theme=auto\nadmin_theme=dark\n")).is_err());
-    }
-    #[test]
-    fn old_settings_keep_one_interface_and_roundtrip_new_count() {
-        let old="connections=64\nqueue=16\nheader_seconds=10\nbody_seconds=10\nwrite_seconds=15\nhistory=128\nworkers=8\n";
-        let mut s=Settings::parse(old).unwrap();assert_eq!(s.interface_workers,1);
-        assert_eq!(s.log_retention_days,7);
-        s.interface_workers=2;
-        assert_eq!(Settings::parse(&s.encode()).unwrap(),s);
-        assert!(Settings::parse(&(old.to_owned()+"interface_workers=6\n")).is_err());
-        assert!(Settings::parse(&(old.to_owned()+"interface_workers=2\ninterface_workers=2\n")).is_err());
-    }
 
-    #[test]
-    fn auto_stays_symbolic_and_applies_only_after_restart() {
-        let directory=std::env::temp_dir().join(format!("codex-auto-settings-{}",nonce().unwrap()));
-        std::fs::create_dir(&directory).unwrap();
-        let path=directory.join("codex-AIs.settings");
-        let manual=Settings { workers:crate::worker_config::Mode::Manual(4), ..Settings::default() };
-        std::fs::write(&path,manual.encode()).unwrap();
-        let store=Store::at(path.clone()).unwrap();
-        assert_eq!(store.worker_selection.workers,4);
-        assert!(store.worker_selection.explanation.contains("Ручная настройка"));
-        let auto=Settings { interface_workers:2, ..Settings::default() };
-        store.save(auto.clone()).unwrap();
-        assert_eq!(store.worker_selection.workers,4);
-        assert_eq!(store.active,manual);
-        assert!(std::fs::read_to_string(&path).unwrap().contains("workers=auto\n"));
-        assert_eq!(Settings::parse(&std::fs::read_to_string(path.with_extension("settings.bak")).unwrap()).unwrap(),manual);
-        let restarted=Store::at(path.clone()).unwrap();
-        assert_eq!(restarted.active,auto);
-        let layout=crate::pool_layout::Layout::new(restarted.worker_selection.workers,2).unwrap();
-        assert_eq!(layout.interfaces,2);
-        assert!(restarted.worker_selection.explanation.contains("Автоматически"));
-        assert_eq!(restarted.worker_selection.workers,auto.workers.resolve(2).workers);
-        let page=String::from_utf8(restarted.response("GET",&[]).body).unwrap();
-        assert!(page.contains("число тяжёлых исполнителей равно доступным физическим ядрам"));
-        assert!(!page.contains("3, 4 или 6"));
-        let monitor=crate::monitor::Monitor::new(auto.clone(),restarted.worker_selection.clone());
-        let page=monitor.html();
-        assert!(page.contains(&format!("data-workers=\"{}\"",restarted.worker_selection.workers)));
-        assert!(page.contains("data-interface-workers=\"2\""));
-        assert!(page.contains(&format!("data-heavy-workers=\"{}\"",restarted.worker_selection.workers-layout.bulk)));
-        assert!(page.contains("SMT/HT"));
-        drop(restarted);drop(store);
-        std::fs::remove_file(path.with_extension("settings.bak")).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_dir(directory).unwrap();
-    }
-}
 pub(crate) fn nonce() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
     #[cfg(windows)]

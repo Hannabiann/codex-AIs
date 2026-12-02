@@ -1,7 +1,5 @@
 //! Login and executable-title postings. Full-text document writes remain guarded.
-#[cfg(test)]
-#[path = "writer_title_tests.rs"]
-mod tests;
+
 use super::*;
 use crate::db::{
     mainkey::{word_index, MainKey},

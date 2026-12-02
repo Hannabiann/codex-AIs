@@ -190,9 +190,7 @@ pub(crate) fn save(path: &Path, parent: u32, updates: &[Update]) -> Result<(), S
     publish_checked(path, old, candidate, started)
 }
 
-#[cfg(test)]
-#[path = "writer_settings_tests.rs"]
-mod tests;
+
 pub(super) fn legacy(
     index: &mut MainKey,
     old: &[u8],

@@ -8,30 +8,7 @@ pub(crate) enum Event {
     Text(String),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn sax_constructor_accepts_native_encoding_and_decodes_cyrillic() {
-        let mut runtime = Runtime::new("/test");
-        for encoding in ["windows-1251"] {
-            let source = format!("var s=new VirtualText(); s.CharSet='{encoding}'; s.Print('<root name=\"Суд\"/>'); s.reset(); var p=new XMLSAXparser(s, '{encoding}'); p.StartElement=function(n,a) {{ if(n!='root' || a.name!='Суд') throw 'bad XML text'; this.seen=true; }}; p.Parse(); if(!p.seen) throw 'missing callback';");
-            let ast = runtime.parse_cached_named(&source, "sax-constructor-test").unwrap();
-            runtime.render(&ast).unwrap();
-        }
-        let stream = InputStream::value("<root name=\"Суд\"/>".as_bytes());
-        let parser = runtime.xml_sax_parser(&[stream.clone(), Value::String("utf-8".into())]).unwrap();
-        runtime.xml_parse(Some(parser), &[]).unwrap();
-        let Value::ReadStream(stream) = stream else { unreachable!() };
-        assert_eq!(stream.borrow().charset, "utf-8");
-        {let s=stream.borrow();assert_eq!(s.position,s.data.len());}
-        let stream = InputStream::value(b"<root/>");
-        assert!(runtime.xml_sax_parser(&[stream.clone(),Value::Null]).is_ok());
-        assert!(runtime.xml_sax_parser(&[stream.clone()]).is_ok());
-        assert!(runtime.xml_sax_parser(&[stream, Value::String("unknown".into())]).is_err());
-    }
-}
 fn decode(s: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = s;

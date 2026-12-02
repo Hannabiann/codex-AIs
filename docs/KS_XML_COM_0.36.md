@@ -102,8 +102,6 @@ XML-документ содержит синхронизированное де�
 - [xml_ole.rs](../src/ks/xml_ole.rs) — COM-адаптер, схемы, файловые методы, кодировки и проверки.
 - [xml_dom.rs](../src/ks/xml_dom.rs) — узлы, коллекции, изменение дерева, XPath и сериализация.
 - [xml_dom_extra.rs](../src/ks/xml_dom_extra.rs) — атрибуты, текстовые узлы, фрагменты, создание и клонирование.
-- [xml_dom_extra_tests.rs](../src/ks/xml_dom_extra_tests.rs) — сравнение дополнительных API с kodweb.
-- [xml_move_tests.rs](../src/ks/xml_move_tests.rs) — эталонные сценарии переноса, конкурентный доступ, время жизни ссылок и отмена.
 - [xml_report.rs](../src/ks/xml_report.rs) — интеграция XML с отчётами и штатной библиотекой.
 - [runtime.rs](../src/ks/runtime.rs) — различие между чтением свойства и вызовом метода, коды ошибок KS.
 

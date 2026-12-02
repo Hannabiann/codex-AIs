@@ -12,33 +12,7 @@ pub(crate) mod kod_restore;
 mod basis_picker;
 #[derive(Debug)]
 pub struct VmError(pub String);
-#[cfg(test)]
-mod response_tests {
-    use super::*;
-    use crate::db::fields::{Field, Value};
-    fn record(source: &str, compiled: bool) -> Record {
-        let field = if compiled {
-            Field { id: 3, wire_type: 8, value: Value::Binary {
-                data: ks::compiler::compile(source).unwrap(), kind: Some(3), file: None } }
-        } else {
-            Field { id: 3, wire_type: 4, value: crate::db::writer::plain_text(source.as_bytes().to_vec()).unwrap() }
-        };
-        Record { area: 900, flags: 0, fields: vec![field].into() }
-    }
-    #[test]
-    fn source_and_bytecode_preserve_stream_response_and_clear_it_after_errors() {
-        for compiled in [false, true] {
-            let dir = crate::db::VirtualDir { path: "/test".into(), ..Default::default() };
-            let mut sessions = Sessions::default();
-            sessions.runtimes.insert(dir.path.clone(), ks::runtime::Runtime::new(&dir.path));
-            let stream = "Output().PrintS('before');var s=new VirtualText();s.PrintS(FromBase64('AP8='));s.reset();s.copyTo(Output());Output().PrintS('after');";
-            assert_eq!(sessions.render_record(&dir, &record(stream, compiled), "probe").unwrap(), b"before\0\xffafter");
-            let failing = format!("{stream} throw 'failed';");
-            assert!(sessions.render_record(&dir, &record(&failing, compiled), "probe").is_err());
-            assert_eq!(sessions.render_record(&dir, &record("Output().PrintS('next');", compiled), "probe").unwrap(), b"next");
-        }
-    }
-}
+
 pub fn named_with_startup(
     engine: &crate::db::Db4Engine,
     dir: &crate::db::VirtualDir,

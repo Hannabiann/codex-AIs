@@ -38,13 +38,3 @@ pub(super) fn movement(source: &str) -> Cow<'_, str> {
         1,
     ))
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn changed_vendor_script_is_not_rewritten() {
-        let text = "commentList.AddCondition(1, soderg, 2);";
-        assert_eq!(super::adapt(text), text);
-        assert_eq!(super::movement(text), text);
-    }
-}

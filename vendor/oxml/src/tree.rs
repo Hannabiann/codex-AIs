@@ -29,8 +29,7 @@ mod builder;
 mod compact;
 mod error;
 mod mutate;
-#[cfg(test)]
-mod mutation_tests;
+
 mod names;
 
 pub use builder::Builder;
@@ -1140,80 +1139,5 @@ impl Iterator for Descendants<'_> {
         let id = self.stack.pop()?;
         self.stack.extend(self.doc.children(id).iter().rev());
         Some(id)
-    }
-}
-
-#[cfg(test)]
-mod generation_tests {
-    use super::*;
-
-    #[test]
-    fn node_id_stays_eight_bytes() {
-        // `child_ids` and `attr_ids` hold one `NodeId` per parent-child
-        // and parent-attribute edge — millions on a large document.
-        // Widening the identifier would double both.
-        assert_eq!(core::mem::size_of::<NodeId>(), 8);
-    }
-
-    #[test]
-    fn generations_stay_in_lockstep_with_nodes() {
-        // They are indexed together. A length mismatch shifts every
-        // lookup, which is how `root()` briefly stopped resolving.
-        let doc = crate::parse("<a><b/><c>text</c></a>").expect("well-formed");
-        assert_eq!(doc.generations.len(), doc.nodes.len());
-    }
-
-    #[test]
-    fn a_fresh_document_resolves_every_id_it_hands_out() {
-        let doc = crate::parse("<a><b/><c>text</c></a>").expect("well-formed");
-        for id in doc.nodes() {
-            assert!(
-                doc.resolve(id).is_some(),
-                "nodes() handed out an id it cannot resolve: {id:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_id_from_another_generation_does_not_resolve() {
-        let doc = crate::parse("<a/>").expect("well-formed");
-        let live = doc.root();
-        let stale = NodeId {
-            index: live.index,
-            generation: live.generation + 1,
-        };
-        assert!(doc.resolve(live).is_some());
-        assert!(
-            doc.resolve(stale).is_none(),
-            "a mismatched generation must not resolve to the live node"
-        );
-    }
-
-    #[test]
-    fn descendants_of_is_pre_order() {
-        let doc = crate::parse("<a><b><c/></b><d/></a>").expect("well-formed");
-        let names: Vec<&str> = doc
-            .descendants_of(doc.root())
-            .filter_map(|n| doc.element_name(n).map(|e| e.local.as_str()))
-            .collect();
-        assert_eq!(names, ["a", "b", "c", "d"]);
-        let a = doc.root_element().expect("root element");
-        assert_eq!(doc.descendants_of(a).count(), 3, "not including a");
-    }
-
-    #[test]
-    fn document_order_puts_namespaces_and_attributes_before_children() {
-        let mut doc =
-            crate::parse("<a xmlns:p=\"u\" k=\"v\"><b/></a>").expect("valid");
-        let order = doc.document_order().to_vec();
-        let a = doc.root_element().expect("root element");
-        let ns = doc.namespace_nodes(a)[0];
-        let attr = doc.attribute_nodes(a)[0];
-        let b = doc.children(a)[0];
-        assert_eq!(order[doc.root().index()], 0);
-        assert!(order[a.index()] < order[ns.index()]);
-        assert!(order[ns.index()] < order[attr.index()]);
-        assert!(order[attr.index()] < order[b.index()]);
-        assert_eq!(doc.order_key(b), Some(order[b.index()]));
     }
 }

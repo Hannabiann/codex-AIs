@@ -187,10 +187,7 @@ impl Decoder {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn encoding(&self) -> Encoding {
-        self.encoding
-    }
+
 
     /// The source has ended: whatever was held back is judged.
     pub(super) fn finish(&mut self, text: &mut String) -> Result<()> {
@@ -436,89 +433,5 @@ impl Decoder {
             return s.strip_prefix('\u{85}').unwrap_or(s);
         }
         s
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::vec::Vec;
-
-    /// Decode `bytes` in chunks of `n`, as the reader would.
-    fn decoded(
-        bytes: &[u8],
-        n: usize,
-        encoding: Encoding,
-        version: Version,
-    ) -> Result<String> {
-        let mut d = Decoder::new(encoding, version, None);
-        let mut text = String::new();
-        for chunk in bytes.chunks(n) {
-            d.push(chunk, &mut text, 0)?;
-        }
-        d.finish(&mut text)?;
-        Ok(text)
-    }
-
-    #[test]
-    fn line_endings_normalise_the_same_at_every_chunk_size() {
-        let doc = "a\r\nb\rc\nd\r\u{85}e\u{85}f\u{2028}g\r";
-        for version in [Version::V10, Version::V11] {
-            let expected = crate::parser::normalize_line_endings(doc, version)
-                .into_owned();
-            for n in 1..=doc.len() {
-                let got = decoded(doc.as_bytes(), n, Encoding::Utf8, version)
-                    .expect("valid");
-                assert_eq!(got, expected, "{version:?} at chunk {n}");
-            }
-        }
-    }
-
-    #[test]
-    fn utf16_decodes_the_same_at_every_chunk_size() {
-        let doc = "<a>h\u{e9}llo \u{1F600}\r\n</a>";
-        for big_endian in [true, false] {
-            let bytes: Vec<u8> = doc
-                .encode_utf16()
-                .flat_map(|u| {
-                    if big_endian {
-                        u.to_be_bytes()
-                    } else {
-                        u.to_le_bytes()
-                    }
-                })
-                .collect();
-            let encoding = if big_endian {
-                Encoding::Utf16Be
-            } else {
-                Encoding::Utf16Le
-            };
-            for n in 1..=bytes.len() {
-                let got =
-                    decoded(&bytes, n, encoding, Version::V10).expect("valid");
-                assert_eq!(got, "<a>h\u{e9}llo \u{1F600}\n</a>", "chunk {n}");
-            }
-        }
-    }
-
-    #[test]
-    fn decoding_errors_keep_the_offset_decode_reports() {
-        let cases: [(&[u8], Encoding); 4] = [
-            (b"<a>\xFF</a>", Encoding::Utf8),
-            (b"<a>\xE2\x82</a>", Encoding::Utf8),
-            (b"<\x00a\x00>\x00\x00\xDC<\x00", Encoding::Utf16Le),
-            (b"<\x00a\x00>\x00\x3D\xD8", Encoding::Utf16Le),
-        ];
-        for (bytes, encoding) in cases {
-            let expected = crate::encoding::decode(bytes)
-                .expect_err("malformed")
-                .offset;
-            for n in 1..=bytes.len() {
-                let got = decoded(bytes, n, encoding, Version::V10)
-                    .expect_err("malformed");
-                assert_eq!(got.kind, ErrorKind::MalformedEncoding);
-                assert_eq!(got.offset, expected, "{bytes:?} at chunk {n}");
-            }
-        }
     }
 }

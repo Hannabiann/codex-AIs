@@ -11,65 +11,7 @@ pub(super) struct WriteFile {
     generation: std::sync::atomic::AtomicU64,
 }
 
-#[cfg(test)]
-mod log_tests {
-    use super::*;
-    #[test]
-    fn writable_file_reads_preserve_cursor_and_line_endings() {
-        let path=std::env::temp_dir().join(format!("codex-file-read-{}",std::process::id()));
-        let mut file=std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
-        use std::io::{Write,Seek,SeekFrom};
-        file.write_all(b"one\r\ntwo\nlast").unwrap();file.seek(SeekFrom::Start(0)).unwrap();
-        assert_eq!(WriteFile::read(&mut file,"readLine",&[],false).unwrap().text(),"one");
-        assert_eq!(file.stream_position().unwrap(),5);
-        assert_eq!(WriteFile::read(&mut file,"readByte",&[],false).unwrap().number().unwrap(),116.0);
-        assert_eq!(WriteFile::read(&mut file,"readLine",&[],false).unwrap().text(),"wo");
-        assert_eq!(WriteFile::read(&mut file,"read",&[Value::integer(100)],false).unwrap().text(),"last");
-        assert!(matches!(WriteFile::read(&mut file,"readLine",&[],false).unwrap(),Value::Null));
-        assert_eq!(WriteFile::read(&mut file,"readByte",&[],false).unwrap().number().unwrap(),-1.0);
-        drop(file);std::fs::remove_file(path).unwrap();
-    }
-    #[test]
-    fn xml_writer_can_append_fields_before_the_closing_root() {
-        let path=std::env::temp_dir().join(format!("codex-xml-seek-{}",std::process::id()));
-        let file=std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
-        let mut runtime=Runtime::new("/test");
-        runtime.scopes[0].borrow_mut().insert("f".into(),Value::LogFile(WriteFile::new("exchange.xml",file)));
-        runtime.render(&super::super::parser::parse("f.Print('<root></root>'); f.reset(); f.skip(f.length()-7); var w=new XMLBaseTagWriter(f); w.Element('field',{value:'Суд & файл'}); f.Print('</root>'); f.close();").unwrap()).unwrap();
-        let text=crate::db::decode(&std::fs::read(&path).unwrap());
-        assert_eq!(text,"<root><field value=\"Суд &amp; файл\"></field></root>");
-        super::super::xml_sax::events(&text).unwrap();
-        std::fs::remove_file(path).unwrap();
-    }
-    #[test]
-    fn writable_file_charset_controls_encoded_bytes() {
-        let path=std::env::temp_dir().join(format!("codex-charset-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let file=std::fs::File::create(&path).unwrap();
-        let mut runtime=Runtime::new("/test");
-        runtime.scopes[0].borrow_mut().insert("f".into(),Value::LogFile(WriteFile::new("test.log",file)));
-        runtime.render(&super::super::parser::parse("f.CharSet='windows-1251'; f.PrintS('Тест'); if (f.lastModified() <= 0 || f.isDirectory()) throw 'bad file probe'; f.CharSet='utf-8'; f.Print('Тест'); f.close();").unwrap()).unwrap();
-        let mut expected=encoding_rs::WINDOWS_1251.encode("Тест").0.into_owned();
-        expected.extend_from_slice("Тест".as_bytes());
-        assert_eq!(std::fs::read(&path).unwrap(),expected);
-        std::fs::remove_file(path).unwrap();
-    }
-    #[test]
-    fn ks_log_handle_reopens_after_daily_rotation() {
-        let root=std::env::temp_dir().join(format!("codex-ks-logs-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(root.join(crate::runtime_logs::DIRECTORY)).unwrap();
-        let root=root.canonicalize().unwrap();let logs=root.join(crate::runtime_logs::DIRECTORY);
-        let mut runtime=Runtime::new("/test").with_data_root(root.to_str().unwrap());
-        runtime.log_root=Some(logs.clone());
-        let ast=super::super::parser::parse("var f=new File('Log/test.log', true); f.PrintS('before');").unwrap();
-        runtime.render(&ast).unwrap();
-        crate::runtime_logs::rotate_for_test(&logs,"2026-11-20","2026-11-21");
-        runtime.render(&super::super::parser::parse("f.PrintS('after'); f.close();").unwrap()).unwrap();
-        assert_eq!(std::fs::read(logs.join("test.log")).unwrap(),b"after");
-        let segment=std::fs::read_dir(logs.join("OLD_Log")).unwrap().next().unwrap().unwrap().path();
-        assert_eq!(std::fs::read(segment.join("test.log")).unwrap(),b"before");
-        assert!(!root.join("Log").exists());
-    }
-}
+
 impl WriteFile {
     pub(super) fn read(file:&mut std::fs::File,method:&str,args:&[Value],utf8:bool)->Result<Value,Fault> {
         use std::io::{BufRead,Read,Seek,SeekFrom};

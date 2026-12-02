@@ -220,36 +220,3 @@ impl Db4Engine {
         Ok(Some(column))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn physical_order_keeps_sorted_unique_matches_and_exact_coverage() {
-        let mut column = Column::new(&[3, 9, 20]);
-        for (oid, value) in [(20, ""), (9, "yes"), (3, "yes"), (3, "yes")] {
-            assert!(column.add(oid, value.into()));
-        }
-        assert_eq!(column.matches(&crate::ks::sql::matcher("yes", false).unwrap()).unwrap(), vec![3, 9]);
-        assert_eq!(column.matches(&crate::ks::sql::matcher("", false).unwrap()).unwrap(), vec![20]);
-        let mut cache = TextColumns::default();
-        let key = (PathBuf::from("synthetic.db4"), 1, 7, 27, 12);
-        cache.insert(key.clone(), Arc::new(column));
-        assert!(cache.get(&key, &[3, 9, 20]).is_some());
-        assert!(cache.get(&key, &[3, 9]).is_none());
-        let mut revised = key; revised.1 += 1;
-        assert!(cache.get(&revised, &[3, 9, 20]).is_none());
-    }
-    #[test]
-    fn text_columns_keep_live_and_report_generations() {
-        let mut cache = TextColumns::default();
-        let key = (PathBuf::from("synthetic.db4"), 1, 7, 27, 12);
-        let mut revised = key.clone(); revised.1 = 2;
-        for k in [revised.clone(), key.clone()] {
-            let mut c = Column::new(&[3]); c.add(3, k.1.to_string());
-            cache.insert(k, Arc::new(c));
-        }
-        assert!(cache.get(&key, &[3]).unwrap().values.contains_key("1"));
-        assert!(cache.get(&revised, &[3]).unwrap().values.contains_key("2"));
-    }
-}

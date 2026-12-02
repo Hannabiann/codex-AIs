@@ -195,38 +195,3 @@ pub(super) fn call(object: &Handle, method: &str, values: &[Value]) -> Result<Va
     }
     Ok(Value::Null)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    include!("hashed_data_cases.rs");
-
-    #[test]
-    fn source_and_bytecode_match_kodweb_cadescom() {
-        let mut failures = Vec::new();
-        for &(name, source, expected) in HASHED_DATA_CASES {
-            for compiled in [false, true] {
-                let result = (if compiled {
-                    crate::ks::compiler::compile(source).and_then(|b| crate::ks::compiled::parse(&b))
-                } else { parser::parse(source).map_err(|e| e.to_string()) })
-                    .and_then(|ast| Runtime::new("/test").run(&ast));
-                if result.as_deref() != Ok(expected) {
-                    failures.push(format!("{name} compiled={compiled}: {result:?}; expected {expected:?}"));
-                }
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    #[test]
-    fn binary_hash_is_streaming_and_matches_native_at_65537_bytes() {
-        let bytes: Vec<u8> = (0..65537).map(|i| (i * 37 + 19) as u8).collect();
-        let mut h = HashedData { algorithm: 101, encoding: 1, ..Default::default() };
-        for chunk in bytes.chunks(1023) {
-            h.hash(&base64::encode_bytes(chunk).unwrap()).unwrap();
-        }
-        let expected = "382E7F3EBB37D12DB5F64BA0F48F5B12E2592179EFCEB04C32BD2F86B1E1F268";
-        assert_eq!(h.value().unwrap(), expected);
-        assert_eq!(h.value().unwrap(), expected);
-    }
-}

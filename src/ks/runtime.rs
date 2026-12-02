@@ -16,9 +16,7 @@ pub(crate) mod shared_state;
 pub(crate) mod shared_graph;
 #[path = "comparison.rs"]
 mod comparison;
-#[cfg(test)]
-#[path = "language_tests.rs"]
-mod language_tests;
+
 #[path = "path_settings.rs"]
 mod path_settings;
 #[path = "system_settings.rs"]
@@ -52,9 +50,7 @@ mod rtf_bookmarks;
 mod document_write;
 #[path = "document_instance.rs"]
 mod document_instance;
-#[cfg(test)]
-#[path = "document_instance_tests.rs"]
-mod document_instance_tests;
+
 #[path = "file_access.rs"]
 mod file_access;
 #[path = "kjson.rs"]

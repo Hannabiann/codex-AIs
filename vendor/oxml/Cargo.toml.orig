@@ -13,14 +13,12 @@ keywords = ["xml", "xpath", "parser", "tree", "safe"]
 categories = ["parser-implementations", "encoding", "data-structures"]
 autoexamples = false
 include = [
-    "/benches/**",
     "/Cargo.toml",
     "/examples/**",
     "/LICENSE-APACHE",
     "/LICENSE-MIT",
     "/README.md",
     "/src/**",
-    "/tests/**",
 ]
 
 [lib]
@@ -50,37 +48,6 @@ tracing = ["dep:tracing"]
 libm = { version = "0.2", optional = true }
 tokio = { version = "1.0", optional = true, default-features = false, features = ["io-util"] }
 tracing = { version = "0.1", optional = true, default-features = false }
-
-[dev-dependencies]
-tokio = { version = "1.0", features = ["rt", "rt-multi-thread", "macros", "io-util"] }
-proptest = "1"
-criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
-quick-xml = "0.42"
-roxmltree = "0.21"
-
-[[bench]]
-name = "parse"
-harness = false
-
-[[bench]]
-name = "xpath"
-harness = false
-
-[[bench]]
-name = "encoding"
-harness = false
-
-[[bench]]
-name = "tree"
-harness = false
-
-[[bench]]
-name = "entities"
-harness = false
-
-[[bench]]
-name = "throughput"
-harness = false
 
 [[example]]
 name = "build_a_document"
@@ -153,26 +120,6 @@ required-features = ["std", "async"]
 name = "telemetry_tracing"
 path = "examples/telemetry_tracing.rs"
 required-features = ["std", "tracing"]
-
-[[bench]]
-name = "arena_recycling"
-harness = false
-
-[[bench]]
-name = "async_stream"
-harness = false
-required-features = ["std", "async"]
-
-[[bench]]
-name = "comparison"
-path = "benches/comparison.rs"
-harness = false
-required-features = ["std", "xpath"]
-
-[[test]]
-name = "doc_examples"
-path = "tests/doc_examples.rs"
-required-features = ["std", "xpath"]
 
 [lints]
 workspace = true

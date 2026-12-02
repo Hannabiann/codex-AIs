@@ -66,20 +66,7 @@ pub enum NodeError {
 }
 
 impl NodeError {
-    /// Every variant, in declaration order.
-    #[cfg(test)]
-    const ALL: [Self; 10] = [
-        Self::Stale,
-        Self::NotAnElement,
-        Self::NotAContainer,
-        Self::NotAChild,
-        Self::NotText,
-        Self::NotRemovable,
-        Self::RootElementExists,
-        Self::WouldCycle,
-        Self::InvalidName,
-        Self::InvalidText,
-    ];
+
 
     /// What went wrong, in a sentence.
     ///
@@ -111,27 +98,3 @@ impl core::fmt::Display for NodeError {
 
 #[cfg(feature = "std")]
 impl std::error::Error for NodeError {}
-
-#[cfg(test)]
-mod error_tests {
-    use super::NodeError;
-
-    #[test]
-    fn every_error_has_its_own_message() {
-        let messages: alloc::vec::Vec<&str> =
-            NodeError::ALL.iter().map(|e| e.message()).collect();
-        for (i, m) in messages.iter().enumerate() {
-            assert!(!m.is_empty());
-            assert!(
-                !messages[..i].contains(m),
-                "{:?} shares a message with an earlier variant",
-                NodeError::ALL[i]
-            );
-        }
-        assert_eq!(NodeError::NotText.message(), "the node is not a text node");
-        assert_eq!(
-            NodeError::InvalidText.message(),
-            "the text cannot be written as XML"
-        );
-    }
-}

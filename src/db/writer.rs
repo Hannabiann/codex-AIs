@@ -287,16 +287,7 @@ fn path_key(path: &Path) -> String {
         key
     }
 }
-#[cfg(all(test, windows))]
-mod path_identity_tests {
-    use super::*;
-    #[test]
-    fn extended_paths_share_volume_identity_with_normal_windows_paths() {
-        assert_eq!(path_key(Path::new(r"C:\Data\Work.DB4")), path_key(Path::new(r"\\?\c:\data\work.db4")));
-        assert_eq!(path_key(Path::new(r"\\HOST\Share\Work.DB4")), path_key(Path::new(r"\\?\UNC\host\share\work.db4")));
-        assert_ne!(path_key(Path::new(r"C:\Data\Work.DB4")), path_key(Path::new(r"C:\Data2\Work.DB4")));
-    }
-}
+
 pub(crate) fn epoch() -> u64 {
     cascade::epoch().or_else(report::epoch).unwrap_or_else(|| EPOCH.load(Ordering::Acquire))
 }

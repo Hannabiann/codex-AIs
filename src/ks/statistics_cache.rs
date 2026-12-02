@@ -218,7 +218,3 @@ impl Runtime<'_> {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "statistics_cache_tests.rs"]
-mod tests;

@@ -271,7 +271,3 @@ pub(in crate::db) fn catalog(
     });
     Ok(index)
 }
-
-#[cfg(test)]
-#[path = "writer_report_tests.rs"]
-mod tests;

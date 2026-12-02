@@ -78,6 +78,5 @@ Codex-AIs воспроизводит этот порядок. Наблюдаем
 - [runtime.rs](../src/ks/runtime.rs): значения, сравнения, сортировка, вызов `Execute`.
 - [comparison.rs](../src/ks/comparison.rs): порядок Windows-1251 и сравнения полей.
 - [report_document.rs](../src/ks/report_document.rs): скрипты временных документов.
-- [scalar_order_cases.rs](../src/ks/scalar_order_cases.rs), [language_tests.rs](../src/ks/language_tests.rs): собственные программы и ответы kodweb, без судебных данных и штатных KS.
 
 Для символов вне Windows-1251 соответствие kodweb не подтверждено. Сохраняются другие ограничения хостовых API и адаптеры отдельных форм. Эти результаты закрывают перечисленные расхождения, но не доказывают совместимость с любым будущим комплектом АИС. [Общий загрузчик KS](KS_PROGRAM_LOADING_0.36.md), [сравнение полей](KS_FIELD_COMPARISON_0.36.md).

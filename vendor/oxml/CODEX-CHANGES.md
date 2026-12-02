@@ -9,4 +9,6 @@ introduce several document root elements. It validates node kinds, cycles and
 root-level character data before moving any node. Ordinary insertion and XML
 parsing continue to enforce the single-root rule.
 
-The compatibility tests live in `src/ks/xml_dom_extra_tests.rs` in Codex-AIs.
+Compatibility tests are maintained locally outside the publication. Test modules,
+fixtures, benchmarks and development-only dependencies have been omitted from
+this copy; the runtime library and its original licenses are retained.
