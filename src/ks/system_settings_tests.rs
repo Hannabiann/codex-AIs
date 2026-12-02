@@ -55,7 +55,7 @@ fn settings_key_initialization_is_scoped_idempotent_and_preserves_values() {
                 .with_registry(&Transaction::open(&file, root).unwrap().registry);
             rt.allow_settings_key_initialization();
             barrier.wait();
-            rt.initialize_settings_key(&[Value::String(format!("{leaf}\\Concurrent{i}"))]).unwrap();
+            rt.initialize_settings_key(&[Value::String(format!("{leaf}\\Concurrent{i}").into())]).unwrap();
         })
     }).collect::<Vec<_>>();
     for join in joins { join.join().unwrap(); }

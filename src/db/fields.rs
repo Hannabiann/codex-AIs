@@ -279,6 +279,18 @@ impl From<&Record> for RecordMetadata {
         }
     }
 }
+impl Field {
+    /// Both native encodings occur in KS attributes: tagged code and the
+    /// older binary-file wrapper (kind 0). Call only for an executable attr.
+    pub fn compiled_code(&self, attribute: u16) -> Option<&[u8]> {
+        match &self.value {
+            Value::Binary { data, kind: Some(kind), .. }
+                if self.id == attribute && self.wire_type == 8
+                    && (*kind == attribute || *kind == 0) => Some(data),
+            _ => None,
+        }
+    }
+}
 impl Record {
     pub fn integer(&self, id: u16) -> Option<u32> {
         self.fields.iter().find_map(|f| {
@@ -307,13 +319,10 @@ impl Record {
         })
     }
     pub fn code(&self) -> Option<&[u8]> {
-        self.fields.iter().find_map(|f| match &f.value {
-            Value::Binary {
-                data,
-                kind: Some(3),
-                ..
-            } if f.id == 3 => Some(data.as_slice()),
-            _ => None,
+        self.fields.iter().find_map(|f| {
+            if !matches!(self.area, 900 | 901 | 1010)
+                && matches!(f.value, Value::Binary { kind: Some(0), .. }) { return None; }
+            f.compiled_code(3)
         })
     }
     pub fn source(&self) -> Option<&[u8]> {

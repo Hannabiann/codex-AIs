@@ -78,14 +78,6 @@ fn statistics_helpers(source: &str) -> Option<&str> {
     matches_source(candidate, STATISTICS_JUDGES_ID).then_some(candidate)
 }
 
-const ISSUED_WRITS_ID: (usize, [u8; 32]) = (
-    1188,
-    [
-        254, 61, 218, 15, 188, 223, 95, 125, 103, 97, 253, 54, 43, 114, 53, 248, 157, 180, 160, 20,
-        156, 191, 57, 250, 105, 132, 177, 19, 148, 80, 230, 155,
-    ],
-);
-
 const REGISTRY_LIBRARY_ID: (usize, [u8; 32]) = (
     74065,
     [
@@ -180,17 +172,6 @@ pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
     }
     if name == "mgmt" { return maintenance::adapt(source); }
     if name == "arx" { return archive::adapt(source); }
-    // Stored anshlag 52571 contains a semicolon before this function's body.
-    // Its native bytecode executes that body; correct only this verified source.
-    if name == "anshlag" && matches_source(source, (106160, [153, 94, 29, 88, 8, 129, 155, 92, 167, 92, 210, 153, 32, 250, 168, 7, 123, 138, 177, 18, 168, 178, 121, 113, 98, 45, 97, 19, 49, 60, 121, 109])) {
-        return Cow::Owned(source
-            .replacen("function xml_docforAnshlag();{", "function xml_docforAnshlag(){", 1)
-            // This native comparison orders case links by their displayed names,
-            // not by OID. The later stable time sort keeps that order for ties.
-            .replacen("var aCase\t=\ta.Attr", "var aCase = '' + a.Attr", 1)
-            .replacen("var bCase\t=\tb.Attr", "var bCase = '' + b.Attr", 1));
-    }
-
     // Bound the SQL materialization to the requested P-area page.
     if name == "createNewObject"
         && matches_source(
@@ -395,19 +376,6 @@ pub fn document_source(oid: u32, attribute: u16, source: &str) -> Cow<'_, str> {
     if attribute == 3 {
         if let Some(source) = exchange::library(source) { return Cow::Owned(source); }
     }
-    // This native registry wrapper stringifies booleans as True/False.
-    // Preserve explicit string values and the interpreter's existing HTML/JS
-    // formatting; change only the verified registry serialization function.
-    if attribute == 3 {
-        if let Some(start) = source.find("function mp_CReg_setValue (") {
-            if let Some(body) = source.get(start..start + 548) {
-                if matches_source(body, (548, [121,244,83,141,41,53,163,115,137,122,224,49,122,57,145,60,236,25,9,182,134,78,127,193,137,156,150,206,57,164,187,170])) {
-                    let fixed = body.replacen("Value\t=\t''+Value;", "Value = typeof(Value) == 'boolean' ? (Value ? 'True' : 'False') : ''+Value;", 1);
-                    return Cow::Owned(source.replacen(body, &fixed, 1));
-                }
-            }
-        }
-    }
     // mp_CReg creates its origin even for a read. For a missing year/month,
     // native kodweb creates empty keys, reads no BasicPath, and falls back to
     // FileDocPath. Keep that lookup/fallback without a configuration write.
@@ -416,18 +384,6 @@ pub fn document_source(oid: u32, attribute: u16, source: &str) -> Cow<'_, str> {
         if let Some(body) = repository_lookup(source) {
             return Cow::Owned(source.replacen(body, READ_ONLY_REPOSITORY_LOOKUP, 1));
         }
-    }
-    // The native server executes the compiled attribute 9 of this registry
-    // successfully (full-data control 2026-10-01). Its saved source puts the
-    // closing brace of globalPreRequestFunc inside the trailing line comment.
-    // Require the complete source to match, so a changed vendor script is not
-    // silently rewritten. Only restore that function boundary.
-    if oid == 705000262 && attribute == 9 && matches_source(source, ISSUED_WRITS_ID) {
-        return Cow::Owned(source.replacen(
-            "// ИЛ/ИЛ - дубликат }\n",
-            "// ИЛ/ИЛ - дубликат\n}\n",
-            1,
-        ));
     }
     // Direct HTML is our portable output path; an empty header has no first
     // cell whose width could be normalized. Keep all nested registry work.

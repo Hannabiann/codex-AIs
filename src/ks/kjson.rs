@@ -97,7 +97,7 @@ pub(super) fn parse(source: &str) -> Result<Value, String> {
             }
             self.ws();
             Ok(match self.s.get(self.at).copied() {
-                Some(b'"') => Value::String(self.string()?),
+                Some(b'"') => Value::String(self.string()?.into()),
                 Some(b'{') => {
                     self.at += 1;
                     self.ws();

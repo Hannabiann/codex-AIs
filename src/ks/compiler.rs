@@ -3,7 +3,7 @@ use super::{
     number::Number,
     parser::{self, Expr, Part, Stmt},
 };
-use std::rc::Rc;
+use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, String>;
 #[derive(Default)]
@@ -626,7 +626,7 @@ pub(crate) fn compile(source: &str) -> Result<Vec<u8>> {
     }
     let ast = parser::parse_named(source, "Compile(KS)").map_err(|e| format!("KS: {e}"))?;
     let mut e = Emitter::default();
-    let mut functions: Vec<(String, Vec<String>, Rc<Vec<Stmt>>, usize)> = Vec::new();
+    let mut functions: Vec<(String, Vec<String>, Arc<Vec<Stmt>>, usize)> = Vec::new();
     // Source spans use UTF-8 offsets; native bytecode uses CP1251 offsets.
     // Build the mapping once, including spans emitted out of source order.
     e.source_positions = vec![0; source.len() + 1];

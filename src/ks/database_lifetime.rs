@@ -48,14 +48,17 @@ impl Reachable {
                     }
                     if let Some(arguments) = &f.activation_args { self.object(arguments); }
                 }
-                Value::Document(_, s) | Value::DocumentMethod(_, s, _) | Value::Volume(s, _) => {
-                    self.scope(s, runtime)
+                Value::Document(_, s, o) | Value::DocumentMethod(_, s, _, o) => {
+                    self.scope(s, runtime);
+                    self.object(&o);
                 }
+                Value::Volume(s, _) => self.scope(s, runtime),
                 Value::StoredField(f) | Value::StoredFieldMethod(f, _) => {
                     self.scope(f.scope, runtime)
                 }
                 Value::EditDocument(d) | Value::EditMethod(d, _) => {
-                    self.scope(d.borrow().scope, runtime)
+                    self.scope(d.borrow().scope, runtime);
+                    self.object(&d.borrow().properties);
                 }
                 Value::WritableField(f) => self.scope(f.doc.borrow().scope, runtime),
                 Value::List(l) | Value::ListMethod(l, _) => self.scope(l.borrow().scope, runtime),
@@ -66,7 +69,7 @@ impl Reachable {
                     }
                 }
                 Value::RichField(r) | Value::RichMethod(r, _) => {
-                    for o in &r.borrow().parts {
+                    for o in &r.borrow().local_parts() {
                         self.object(o);
                     }
                 }
@@ -87,7 +90,7 @@ impl Reachable {
                 | Value::Unavailable(_)
                 | Value::StringMethod(_, _)
                 | Value::Css(_)
-                | Value::CssRules(_)
+                | Value::CssRules(_, _)
                 | Value::CssMethod(_, _)
                 | Value::Signal(_)
                 | Value::SignalMethod(_, _)
@@ -124,7 +127,6 @@ impl Reachable {
 }
 impl Runtime<'_> {
     pub(super) fn release_unused_databases(&mut self) {
-        let Some(host) = &self.dbhost else { return };
         let mut live = Reachable::default();
         live.scope(0, self);
         if let Some(scope) = self.user_scope {
@@ -145,6 +147,16 @@ impl Runtime<'_> {
         }
         live.pending.extend(self.caught.iter().cloned());
         live.drain(self);
+        // Document properties may reference the same document, another handle
+        // or a closure. Break unreachable cycles only after request roots have
+        // been restored; retained directory/library objects must stay intact.
+        self.document_cells.borrow_mut().retain(|weak| {
+            let Some(object) = weak.upgrade() else { return false };
+            if live.objects.contains(&(Rc::as_ptr(&object) as usize)) { return true; }
+            object.borrow_mut().clear();
+            false
+        });
+        let Some(host) = &self.dbhost else { return };
         self.dbobjects.borrow_mut().retain(|scope, object| {
             let keep = live.scopes.contains(scope);
             // Unreachable custom properties can point back to the DataBase.

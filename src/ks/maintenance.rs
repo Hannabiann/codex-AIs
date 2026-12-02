@@ -97,7 +97,7 @@ impl Runtime<'_> {
             return Err("mgmt export expects case and seven object lists".into());
         }
         let (oid, scope) = match &args[0] {
-            Value::Document(oid, scope) => (*oid, *scope),
+            Value::Document(oid, scope, _) => (*oid, *scope),
             Value::EditDocument(doc) => {
                 let d = doc.borrow();
                 (d.oid, d.scope)
@@ -129,7 +129,7 @@ impl Runtime<'_> {
                     for i in 0..count {
                         let item = items.get(&i.to_string()).ok_or("mgmt array item missing")?;
                         match item {
-                            Value::Document(id, scope) => objects.push((prefix, *scope, *id)),
+                            Value::Document(id, scope, _) => objects.push((prefix, *scope, *id)),
                             Value::EditDocument(doc) => {
                                 let d = doc.borrow();
                                 objects.push((prefix, d.scope, d.oid));
@@ -206,7 +206,7 @@ impl Runtime<'_> {
             let _ = std::fs::remove_file(&temporary);
         }
         result?;
-        Ok(Value::String(format!("Upload/{base}.zip")))
+        Ok(Value::String(format!("Upload/{base}.zip").into()))
     }
 
     pub(super) fn maintenance_import(&mut self, args: &[Value]) -> Result<Value, Fault> {
@@ -349,7 +349,7 @@ impl Runtime<'_> {
                 escaped(
                     &self
                         .member(
-                            Value::Document(record.integer(1024).unwrap(), 0),
+                            self.document(record.integer(1024).unwrap(), 0),
                             "Name".into()
                         )?
                         .text()
@@ -362,7 +362,7 @@ impl Runtime<'_> {
             "</table><p>Успешно загружено файлов: {}.</p>",
             plan.len()
         ));
-        Ok(Value::String(report))
+        Ok(Value::String(report.into()))
     }
 }
 

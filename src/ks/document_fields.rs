@@ -2,20 +2,19 @@
 //! Native dispatch: 0077fced, 0077ff05; wrapper/filter: 0077d220.
 use super::{Fault, Runtime, Value};
 use crate::db::fields::{Field as DbField, Record, Value as DbValue};
-use std::{cell::RefCell, rc::Rc};
 
 pub(super) fn binary_property(field: &DbField, key: &str) -> Result<Value, Fault> {
     let DbValue::Binary {file,..}=&field.value else {return Err("invalid binary field".into());};
     let Some(file)=file else {return Ok(Value::Null);};
     match key {
-        "FileName" => Ok(Value::String(crate::db::decode(&file.name))),
+        "FileName" => Ok(Value::String(crate::db::decode(&file.name).into())),
         "FileDate" if file.timestamp!=0 => {
             // Native file metadata uses a packed DOS date/time, not Unix time.
             let t=file.timestamp;
-            Ok(Value::Date(Rc::new(RefCell::new(crate::ks::date::Date::from_parts([
+            Ok(Value::Date(crate::ks::date::Date::from_parts([
                 1980+(t>>25) as i64, ((t>>21)&15) as i64-1, ((t>>16)&31) as i64,
                 ((t>>11)&31) as i64, ((t>>5)&63) as i64, (t&31) as i64*2, 0,
-            ])?))))
+            ])?.handle()))
         }
         // The DB4 binary-file descriptor does not carry MIME/charset values.
         "FileDate" | "CharSet" | "Mime" => Ok(Value::Null),
@@ -28,7 +27,7 @@ pub(super) struct Field {
     pub display: String,
     pub oid: u32,
     pub scope: u32,
-    pub record: Rc<Record>,
+    pub record: std::sync::Arc<Record>,
     pub index: usize,
 }
 
@@ -51,7 +50,7 @@ impl Field {
         // Native SStringField is used for both type 2 and type 3; numbers
         // stored as strings must not be silently converted to floating point.
         match (&self.data().value, self.data().wire_type) {
-            (DbValue::String(bytes), 2 | 3) => Ok(Value::String(crate::db::decode(bytes))),
+            (DbValue::String(bytes), 2 | 3) => Ok(Value::String(crate::db::decode(bytes).into())),
             (DbValue::Integer(oid), 5) => Ok(Value::numeric(*oid as i32 as f64)),
             (DbValue::Decimal(bytes),13) => Ok(Value::Decimal(super::decimal::Decimal::from_native(bytes)?)),
             (DbValue::Binary { data, kind, .. }, 8 | 14) if *kind != Some(3) => Ok(super::InputStream::value(data)),
@@ -63,13 +62,13 @@ impl Field {
                     bytes[3] as i8 as i64,
                     0, 0, 0, 0,
                 ])?;
-                Ok(Value::Date(Rc::new(RefCell::new(date))))
+                Ok(Value::Date(date.handle()))
             }
             // Native 007ed950 / 007eda30: big-endian year, month/day,
             // hours/minutes/seconds and hundredths of a second.
-            (DbValue::Timestamp(b),12) => Ok(Value::Date(Rc::new(RefCell::new(
+            (DbValue::Timestamp(b),12) => Ok(Value::Date(
                 crate::ks::date::Date::from_parts([u16::from_be_bytes([b[0],b[1]]) as i64,b[2] as i64-1,b[3] as i64,b[4] as i64,b[5] as i64,b[6] as i64,b[7] as i64*10])?
-            )))),
+            .handle())),
             _ => Err(format!(
                 "Field.Value conversion for native type {} is not implemented (Document({}), attribute {})",
                 self.data().wire_type, self.oid, self.data().id
@@ -81,7 +80,7 @@ impl Field {
 fn u16_arg(v: &Value, what: &str) -> Result<u16, Fault> {
     let n = v.number()?;
     if !n.is_finite() || n.fract() != 0.0 || !(0.0..=65535.0).contains(&n) {
-        return Err(Fault::Script(Value::String(format!("invalid {what}"))));
+        return Err(Fault::Script(Value::String(format!("invalid {what}").into())));
     }
     Ok(n as u16)
 }
@@ -98,7 +97,7 @@ impl Runtime<'_> {
         if self.document_write_allowed
             && self.path.trim_end_matches('/') == "/99"
             && area == 7341
-            && matches!(key, Value::String(s) if s=="Наим.классиф.")
+            && matches!(key, Value::String(s) if **s==*"Наим.классиф.")
         {
             if let Some(host) = &self.dbhost {
                 let schema = host.borrow().shared_schema(scope)?;
@@ -120,15 +119,15 @@ impl Runtime<'_> {
         }
         let name = match key {
             Value::String(name) => name.clone(),
-            value => u16_arg(value, "attribute number")?.to_string(),
+            value => u16_arg(value, "attribute number")?.to_string().into(),
         };
-        let field = self.member(area, name)?;
+        let field = self.member(area, name.to_string())?;
         if matches!(field, Value::Null) {
             return Ok(None);
         }
         if let Value::String(name) = key {
             // String arguments are names, including digit-only strings.
-            if self.member(field.clone(), "Name".into())?.text() != *name {
+            if *self.member(field.clone(), "Name".into())?.text() != **name {
                 return Ok(None);
             }
         }
@@ -153,7 +152,7 @@ impl Runtime<'_> {
         if args.len() > 3 {
             return Err("Document.Attr expects [attribute[, checkLinks[, nativeType]]]".into());
         }
-        let record = Rc::new(self.read_document(oid, scope)?);
+        let record = std::sync::Arc::new(self.read_document(oid, scope)?);
         let key = args.first().cloned().unwrap_or(Value::numeric(65535.0));
         if let Value::Number(n) = key {
             let tab = self
@@ -221,6 +220,7 @@ impl Runtime<'_> {
             }
             field.display = match &candidate.value {
                 DbValue::String(s) => crate::db::decode(s),
+                DbValue::Binary { file: Some(file), .. } => crate::db::decode(&file.name),
                 DbValue::Decimal(d) => super::decimal::Decimal::from_native(d)?.text(),
                 DbValue::Date(d) => format!(
                     "{:02}.{:02}.{:04}",
@@ -248,7 +248,7 @@ impl Runtime<'_> {
                 },
                 _ => String::new(),
             };
-            return Ok(Value::StoredField(field));
+            return Ok(Value::StoredField(std::sync::Arc::new(field)));
         }
         Ok(Value::Null)
     }
@@ -279,7 +279,7 @@ impl Runtime<'_> {
             )));
         }
         self.read_document(oid, scope)?;
-        let mut next = previous.clone();
+        let mut next = previous.as_ref().clone();
         next.index += 1;
         let Some(candidate) = next.record.fields.get(next.index) else {
             return Ok(Value::Null);

@@ -47,6 +47,7 @@ struct Mount {
     volume: Volume,
     key: String,
     schema: Schema,
+    lease: Option<std::sync::Weak<crate::ks::database::VolumeLease>>,
 }
 fn conflict_text<'a>(
     scope: u32,
@@ -79,7 +80,7 @@ pub struct Contexts<E> {
     extra: Db4Engine,
     root: PathBuf,
     scopes: BTreeMap<u32, Vec<Mount>>,
-    next_scope: u32,
+    shared_scopes: BTreeMap<u32, (crate::ks::database::ScopeHandle, u64)>,
     next_mount: u32,
     trace: bool,
     record_mounts: RefCell<ClockCache<(u32, u32), Option<u32>>>,
@@ -181,7 +182,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             extra: Db4Engine::default(),
             root,
             scopes: BTreeMap::from([(0, vec![])]),
-            next_scope: 1,
+            shared_scopes: BTreeMap::new(),
             next_mount: 1,
             trace: std::env::var_os("KODEKS_TRACE").is_some_and(|s| s == "1"),
             record_mounts: RefCell::new(ClockCache::default()),
@@ -204,6 +205,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         let schema = Schema::read(&c.engine.volumes[v].path)?;
         let volume = super::volume::metadata(&c.engine.volumes[v].path, c.next_mount)?;
         c.scopes.get_mut(&0).unwrap().push(Mount {
+            lease: None,
             writable: c.writable.contains(&super::volume_key(key)),
             volume,
             key: key.into(),
@@ -252,6 +254,29 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         self.scopes
             .get(&scope)
             .ok_or_else(|| "unknown DataBase identity".into())
+    }
+    fn publish_scope(&mut self, scope: u32) -> Result<(), String> {
+        if scope == 0 { return Ok(()); }
+        let mounts = self.mounts(scope)?.iter().map(|m| crate::ks::database::SharedMount {
+            volume: m.volume.clone(), key: m.key.clone(), writable: m.writable,
+            schema: std::sync::Arc::new(m.schema.clone()),
+            lease: m.lease.clone(),
+        }).collect();
+        let (shared, seen) = self.shared_scopes.get_mut(&scope).ok_or("DataBase shared identity missing")?;
+        let mut shared = shared.lock().map_err(|_| "DataBase mount table poisoned")?;
+        shared.mounts = mounts;
+        shared.revision = shared.revision.checked_add(1).ok_or("DataBase revision overflow")?;
+        *seen = shared.revision;
+        Ok(())
+    }
+    fn clear_scope_cache(&mut self, scope: u32) {
+        self.schemas.borrow_mut().remove(&scope);
+        self.record_mounts.borrow_mut().retain(|(s, _), _| *s != scope);
+        self.queries.borrow_mut().retain(|(s, _), _| *s != scope);
+        self.object_pages.borrow_mut().retain(|(s, _), _| *s != scope);
+        self.fulltext.borrow_mut().retain(|(s, _), _| *s != scope);
+        self.word_statistics.borrow_mut().retain(|(s, _), _| *s != scope);
+        *self.records.borrow_mut() = RecordCache::default();
     }
     fn dir(&self, scope: u32) -> Result<VirtualDir, String> {
         Ok(VirtualDir {
@@ -516,6 +541,33 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
     }
 }
 impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
+    fn export_scope(&self, scope: u32) -> Option<crate::ks::database::ScopeHandle> {
+        self.shared_scopes.get(&scope).map(|(s, _)| s.clone())
+    }
+    fn import_scope(&mut self, shared: &crate::ks::database::ScopeHandle) -> Result<(), String> {
+        let descriptor = shared.lock().map_err(|_| "DataBase mount table poisoned")?;
+        if descriptor.root != self.root || descriptor.id == 0 {
+            return Err("Shared DataBase belongs to a different data root".into());
+        }
+        let scope = descriptor.id;
+        if self.shared_scopes.get(&scope).is_some_and(|(old, seen)|
+            std::sync::Arc::ptr_eq(old, shared) && *seen == descriptor.revision) { return Ok(()); }
+        if !self.scopes.contains_key(&scope) && self.scopes.len() >= 128 {
+            return Err("DataBase context limit".into());
+        }
+        let mut mounts = Vec::with_capacity(descriptor.mounts.len());
+        for m in &descriptor.mounts {
+            self.extra.mount_readonly(&self.root, &m.key)?;
+            mounts.push(Mount { volume: m.volume.clone(), key: m.key.clone(),
+                schema: (*m.schema).clone(), writable: m.writable, lease: m.lease.clone() });
+            self.next_mount = self.next_mount.max(m.volume.id.checked_add(1).ok_or("Volume identity overflow")?);
+        }
+        self.scopes.insert(scope, mounts);
+        self.shared_scopes.insert(scope, (shared.clone(), descriptor.revision));
+        self.next_mount = self.next_mount.checked_add(1).ok_or("Volume revision overflow")?;
+        self.clear_scope_cache(scope);
+        Ok(())
+    }
     fn deletion_preview(&self, scope: u32, oid: u32, cascade: bool, all: bool) -> Result<Option<Vec<u32>>, String> {
         if !super::writer::report::active() { return Ok(None); }
         self.preview_closure(scope, oid, cascade, all).map(Some)
@@ -835,6 +887,7 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         let keep = |scope: &u32| *scope == 0 || live.contains(scope);
         let before = self.scopes.len();
         self.scopes.retain(|scope, _| keep(scope));
+        self.shared_scopes.retain(|scope, _| keep(scope));
         if before == self.scopes.len() {
             return;
         }
@@ -865,12 +918,16 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         if self.scopes.len() >= 128 {
             return Err("DataBase context limit".into());
         }
-        let id = self.next_scope;
-        self.next_scope = self
-            .next_scope
-            .checked_add(1)
-            .ok_or("DataBase identity exhausted")?;
+        // IDs are process-wide: a retained JDBC handle must never resolve to
+        // an unrelated mount table created by another executor.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let id = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| "DataBase identity exhausted")?;
         self.scopes.insert(id, vec![]);
+        self.shared_scopes.insert(id, (std::sync::Arc::new(std::sync::Mutex::new(
+            crate::ks::database::SharedScope { id, root: self.root.clone(), revision: 0, mounts: vec![] }
+        )), 0));
         Ok(id)
     }
     fn open(&mut self, scope: u32, path: &str, flags: &[bool]) -> Result<Volume, OpenError> {
@@ -903,11 +960,26 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
                         && (self.user_administration || !self.writable.is_empty())
                         && flags.first() == Some(&true),
                 volume: volume.clone(),
+                lease: None,
                 key,
                 schema,
             },
         )?;
         self.next_mount += 1;
+        self.publish_scope(scope).map_err(OpenError::Unsupported)?;
+        Ok(volume)
+    }
+    fn open_script(&mut self, scope:u32, path:&str, flags:&[bool]) -> Result<Volume, OpenError> {
+        let mut volume = self.open(scope, path, flags)?;
+        if let Some((scope_handle, _)) = self.shared_scopes.get(&scope) {
+            let lease = std::sync::Arc::new(crate::ks::database::VolumeLease {
+                id: volume.id, scope: std::sync::Arc::downgrade(scope_handle),
+            });
+            let mount = self.scopes.get_mut(&scope).unwrap().iter_mut().find(|m|m.volume.id==volume.id).unwrap();
+            mount.lease = Some(std::sync::Arc::downgrade(&lease));
+            volume.lease = Some(lease);
+            self.publish_scope(scope).map_err(OpenError::Unsupported)?;
+        }
         Ok(volume)
     }
     fn remove(&mut self, scope: u32, volume: u32) -> Result<(), String> {
@@ -937,13 +1009,14 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         self.record_mounts
             .borrow_mut()
             .retain(|(s, _), _| *s != scope);
+        self.publish_scope(scope)?;
         Ok(())
     }
     fn volumes(&self, scope: u32) -> Result<Vec<Volume>, String> {
         Ok(self
             .mounts(scope)?
             .iter()
-            .map(|m| m.volume.clone())
+            .map(|m| { let mut v=m.volume.clone(); v.lease=m.lease.as_ref().and_then(std::sync::Weak::upgrade); v })
             .collect())
     }
     fn schema(&self, scope: u32) -> Result<Schema, String> {

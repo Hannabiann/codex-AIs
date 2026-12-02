@@ -12,7 +12,7 @@ fn scalar(value: &Value) -> Result<Option<(String, String)>, String> {
         // Native Config/SaveState serializes null as an empty REG_SZ value.
         // DeleteValue is a distinct registry operation.
         Value::Null => Some(("REG_SZ".into(), String::new())),
-        Value::String(s) => Some(("REG_SZ".into(), s.clone())),
+        Value::String(s) => Some(("REG_SZ".into(), s.to_string())),
         Value::Number(n)
             if n.is_finite()
                 && *n >= i32::MIN as f64
@@ -74,12 +74,6 @@ impl Runtime<'_> {
         }
     }
 
-    pub fn load_startup(&mut self, source: &str) -> Result<(), String> {
-        self.startup_registry_defaults = true;
-        let result = self.load(source);
-        self.startup_registry_defaults = false;
-        result
-    }
     pub(super) fn initialize_startup_export_date(
         &mut self,
         parent: u32,
@@ -97,7 +91,7 @@ impl Runtime<'_> {
         if *kind != 1.0 { return Ok(false); }
         const NAME: &str = "Дата последнего успешного экспорта";
         const KEY: &str = "SOFTWARE\\Kodeks\\Web\\Настройки\\Обмен с БРАС";
-        if name != NAME {
+        if **name != *NAME {
             return Ok(false);
         }
         // Native startup initializes this empty date even when KAD exchange is
@@ -206,7 +200,7 @@ impl Runtime<'_> {
                 let v = if e.kind == "REG_DWORD" {
                     Value::numeric(e.value.parse::<i32>().map_err(|_| "invalid REG_DWORD")? as f64)
                 } else {
-                    Value::String(e.value.clone())
+                    Value::String(e.value.clone().into())
                 };
                 o.insert(e.name.clone(), v);
             }

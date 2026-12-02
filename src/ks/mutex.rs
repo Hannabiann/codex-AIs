@@ -1,7 +1,7 @@
 //! Named locks shared by KS contexts in this process. ScriptMutex re-entry
 //! through the same handle is idempotent (native FUN_00772ef0).
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Condvar, Mutex, OnceLock, Weak},
     thread::ThreadId,
     time::{Duration, Instant},
@@ -9,7 +9,7 @@ use std::{
 #[derive(Debug, Default)]
 struct State {
     owner: Option<ThreadId>,
-    holds: u32,
+    holds: HashSet<u64>,
 }
 #[derive(Debug, Default)]
 struct Lock {
@@ -21,13 +21,17 @@ static POOL: OnceLock<Pool> = OnceLock::new();
 #[derive(Debug)]
 pub struct NamedMutex {
     lock: Arc<Lock>,
-    held: bool,
+    id: u64,
 }
 impl NamedMutex {
+    fn identity() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
     pub fn unnamed() -> Self {
         Self {
             lock: Arc::new(Lock::default()),
-            held: false,
+            id: Self::identity(),
         }
     }
     pub fn new(name: &str) -> Result<Self, String> {
@@ -49,12 +53,9 @@ impl NamedMutex {
             pool.insert(name.into(), Arc::downgrade(&v));
             v
         };
-        Ok(Self { lock, held: false })
+        Ok(Self { lock, id: Self::identity() })
     }
-    pub fn acquire(&mut self, timeout: Option<Duration>) -> Result<bool, String> {
-        if self.held {
-            return Ok(true);
-        }
+    pub fn acquire(&self, timeout: Option<Duration>) -> Result<bool, String> {
         let owner = std::thread::current().id();
         let start = Instant::now();
         let mut s = self.lock.state.lock().map_err(|_| "mutex poisoned")?;
@@ -82,21 +83,17 @@ impl NamedMutex {
             };
         }
         s.owner = Some(owner);
-        s.holds = s.holds.checked_add(1).ok_or("mutex recursion limit")?;
-        self.held = true;
+        s.holds.insert(self.id);
         Ok(true)
     }
-    pub fn release(&mut self) -> Result<(), String> {
-        if !self.held {
-            return Ok(());
-        }
+    pub fn release(&self) -> Result<(), String> {
         let mut s = self.lock.state.lock().map_err(|_| "mutex poisoned")?;
+        if !s.holds.contains(&self.id) { return Ok(()); }
         if s.owner != Some(std::thread::current().id()) {
             return Err("mutex belongs to another thread".into());
         }
-        s.holds -= 1;
-        self.held = false;
-        if s.holds == 0 {
+        s.holds.remove(&self.id);
+        if s.holds.is_empty() {
             s.owner = None;
             self.lock.changed.notify_one();
         }
@@ -105,6 +102,32 @@ impl NamedMutex {
 }
 impl Drop for NamedMutex {
     fn drop(&mut self) {
-        let _ = self.release();
+        // No script can access this handle after its last Arc is dropped.
+        // The last reference may be released by a different executor.
+        if let Ok(mut s) = self.lock.state.lock() {
+            if s.holds.remove(&self.id) && s.holds.is_empty() {
+                s.owner = None;
+                self.lock.changed.notify_one();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_handle_does_not_treat_another_threads_hold_as_reentry() {
+        let m=Arc::new(NamedMutex::unnamed());
+        m.acquire(None).unwrap();m.acquire(None).unwrap();
+        let other=m.clone();
+        std::thread::spawn(move || {
+            assert!(!other.acquire(Some(Duration::ZERO)).unwrap());
+            assert!(other.release().is_err());
+        }).join().unwrap();
+        m.release().unwrap();
+        std::thread::spawn(move || {
+            assert!(m.acquire(Some(Duration::ZERO)).unwrap());m.release().unwrap();
+        }).join().unwrap();
     }
 }

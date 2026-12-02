@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="510" viewBox="0 0 1000 510"><rect width="1000" height="510" rx="12" fill="#101820"/><g font-family="Segoe UI,Arial,sans-serif" fill="#edf3f7"><text x="30" y="38" font-size="21">Время до полного HTTP-ответа, секунды</text><text x="30" y="65" font-size="14" fill="#b9c6d2">АИС 8679 · новый процесс · одинаковые исходные данные · кэш ОС не очищался</text>
+<text x="30" y="103" font-size="16">Один документ 2026</text>
+<text x="30" y="127" font-size="13" fill="#b9c6d2">kodweb</text><rect x="135" y="113" width="640" height="17" rx="3" fill="#27343e"/><rect x="135" y="113" width="114.41" height="17" rx="3" fill="#a8bbce"/><text x="796" y="127" font-size="14">217,198 с</text>
+<text x="30" y="150" font-size="13" fill="#b9c6d2">Codex-AIs</text><rect x="135" y="136" width="640" height="17" rx="3" fill="#27343e"/><rect x="135" y="136" width="6.93" height="17" rx="3" fill="#56c3bf"/><text x="796" y="150" font-size="14">13,149 с</text>
+<text x="30" y="194" font-size="16">Два документа 2020</text>
+<text x="30" y="218" font-size="13" fill="#b9c6d2">kodweb</text><rect x="135" y="204" width="640" height="17" rx="3" fill="#27343e"/><rect x="135" y="204" width="640.00" height="17" rx="3" fill="#a8bbce"/><text x="796" y="218" font-size="14">1214,934 с</text>
+<text x="30" y="241" font-size="13" fill="#b9c6d2">Codex-AIs</text><rect x="135" y="227" width="640" height="17" rx="3" fill="#27343e"/><rect x="135" y="227" width="10.78" height="17" rx="3" fill="#56c3bf"/><text x="796" y="241" font-size="14">20,470 с</text>
+<text x="30" y="285" font-size="16">Отчёт о работе суда — 1АС</text>
+<text x="30" y="309" font-size="13" fill="#b9c6d2">kodweb</text><rect x="135" y="295" width="640" height="17" rx="3" fill="#27343e"/><rect x="135" y="295" width="205.25" height="17" rx="3" fill="#a8bbce"/><text x="796" y="309" font-size="14">389,640 с</text>
+<text x="30" y="332" font-size="13" fill="#b9c6d2">Codex-AIs</text><rect x="135" y="318" width="640" height="17" rx="3" fill="#27343e"/><rect x="135" y="318" width="21.02" height="17" rx="3" fill="#56c3bf"/><text x="796" y="332" font-size="14">39,904 с</text>
+<text x="30" y="376" font-size="16">Нерегламентная статистика — Z22.1</text>
+<text x="30" y="400" font-size="13" fill="#b9c6d2">kodweb</text><rect x="135" y="386" width="640" height="17" rx="3" fill="#27343e"/><rect x="135" y="386" width="249.12" height="17" rx="3" fill="#a8bbce"/><text x="796" y="400" font-size="14">472,909 с</text>
+<text x="30" y="423" font-size="13" fill="#b9c6d2">Codex-AIs</text><rect x="135" y="409" width="640" height="17" rx="3" fill="#27343e"/><rect x="135" y="409" width="8.68" height="17" rx="3" fill="#56c3bf"/><text x="796" y="423" font-size="14">16,472 с</text>
+<text x="30" y="484" font-size="13" fill="#b9c6d2">kodweb: 1 запуск на сценарий · Codex-AIs: медиана 3 запусков · отчёты за 1–7 января 2026</text></g></svg>

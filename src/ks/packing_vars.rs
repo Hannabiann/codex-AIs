@@ -33,7 +33,7 @@ pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
                 }
                 fields.insert(
                     key,
-                    Value::String(crate::server::percent_decode(&value.replace('+', " "))?),
+                    Value::String(crate::server::percent_decode(&value.replace('+', " "))?.into()),
                 );
             }
         }

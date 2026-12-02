@@ -310,7 +310,7 @@ pub(super) fn receive(access: &mut Access) -> Result<Value, Fault> {
         .map(|(i, g)| {
             object(vec![
                 ("token", Value::numeric(i as f64)),
-                ("archive", Value::String(g.head.clone())),
+                ("archive", Value::String(g.head.clone().into())),
             ])
         })
         .collect();
@@ -448,7 +448,7 @@ impl Runtime<'_> {
         let names = ftp
             .list(&folder)?
             .into_iter()
-            .map(|(name, _)| object(vec![("Name", Value::String(name))]))
+            .map(|(name, _)| object(vec![("Name", Value::String(name.into()))]))
             .collect();
         ftp.quit()?;
         Ok(array(names))

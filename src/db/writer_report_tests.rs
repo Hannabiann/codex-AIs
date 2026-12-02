@@ -111,6 +111,25 @@ fn preview_view_resumes_on_another_worker_and_keeps_late_volumes() {
     assert!(!active());
 }
 
+#[cfg(windows)]
+#[test]
+fn report_keeps_one_snapshot_when_windows_path_prefix_changes() {
+    let f = Fixture::new();
+    let ordinary = PathBuf::from(f.a.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+    let guard = Guard::begin(&f.root).unwrap();
+    assert_eq!(value(&ordinary), 7);
+    publish(f.a.clone(), f.change(8));
+    assert_eq!(value(&ordinary), 7);
+    assert_eq!(value(&f.a), 7);
+    publish(ordinary.clone(), f.change(9));
+    assert_eq!(value(&ordinary), 7);
+    assert_eq!(value(&f.a), 7);
+    CURRENT.with(|s| assert_eq!(s.borrow().as_ref().unwrap().pins.lock().unwrap().len(), 1));
+    drop(guard);
+    assert_eq!(value(&ordinary), 9);
+    assert_eq!(value(&f.a), 9);
+}
+
 #[test]
 fn overlapping_reports_keep_different_epochs_and_release_pins() {
     let f = Fixture::new();

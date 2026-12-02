@@ -4,11 +4,17 @@ use super::*;
 use streebog::digest::DynDigest;
 use std::borrow::Cow;
 
-pub(super) type Handle = Rc<RefCell<HashedData>>;
+pub(super) type Handle = Arc<super::super::shared_cell::Cell<HashedData>>;
+trait SharedDigest: DynDigest + Send {
+    fn clone_shared(&self) -> Box<dyn SharedDigest>;
+}
+impl<T: DynDigest + Clone + Send + 'static> SharedDigest for T {
+    fn clone_shared(&self) -> Box<dyn SharedDigest> { Box::new(self.clone()) }
+}
 pub(super) struct HashedData {
     algorithm: i32,
     encoding: i32,
-    pending: Option<Box<dyn DynDigest>>,
+    pending: Option<Box<dyn SharedDigest>>,
     value: Option<String>,
 }
 impl std::fmt::Debug for HashedData {
@@ -25,7 +31,7 @@ impl Default for HashedData {
 fn error(message: impl Into<String>) -> Fault {
     Fault::api(7075, format!("CAdESCOM.HashedData: {}", message.into()))
 }
-fn engine(algorithm: i32) -> Result<Box<dyn DynDigest>, Fault> {
+fn engine(algorithm: i32) -> Result<Box<dyn SharedDigest>, Fault> {
     Ok(match algorithm {
         0 => Box::<sha1::Sha1>::default(),
         3 => Box::<md5::Md5>::default(),
@@ -68,7 +74,7 @@ impl HashedData {
         if let Some(hash) = self.pending.take() { self.value = Some(hex(&hash.finalize())); }
         self.value.clone().ok_or_else(|| error("hash is not initialized"))
     }
-    fn begin(&mut self) -> Result<&mut dyn DynDigest, Fault> {
+    fn begin(&mut self) -> Result<&mut dyn SharedDigest, Fault> {
         if self.pending.is_none() { self.pending = Some(engine(self.algorithm)?); self.value = None; }
         Ok(self.pending.as_deref_mut().unwrap())
     }
@@ -76,7 +82,7 @@ impl HashedData {
         // Validate Base64 before feeding any bytes: a rejected chunk must not
         // corrupt an already accumulated hash. Decoding uses a bounded buffer.
         let mut staged = match &self.pending {
-            Some(hash) => hash.box_clone(), None => engine(self.algorithm)?,
+            Some(hash) => hash.clone_shared(), None => engine(self.algorithm)?,
         };
         match self.encoding {
             0 => {
@@ -159,13 +165,13 @@ fn visit_base64(text: &str, mut output: impl FnMut(&[u8]) -> Result<(), Fault>) 
     output(&buf[..used])
 }
 
-pub(super) fn construct() -> Value { Value::HashedData(Rc::new(RefCell::new(HashedData::default()))) }
+pub(super) fn construct() -> Value { Value::HashedData(Arc::new(super::super::shared_cell::Cell::new(HashedData::default()))) }
 pub(super) fn member(object: &Handle, key: &str) -> Result<Value, Fault> {
     let mut h = object.borrow_mut();
     match key.to_ascii_lowercase().as_str() {
         "algorithm" => Ok(Value::integer(h.algorithm as i64)),
         "dataencoding" => Ok(Value::integer(h.encoding as i64)),
-        "value" => h.value().map(Value::String),
+        "value" => h.value().map(|s| Value::String(s.into())),
         "hash" | "sethashvalue" => Ok(Value::HashedDataMethod(object.clone(), key.into())),
         _ => Err(error(format!("unknown member {key}"))),
     }

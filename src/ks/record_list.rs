@@ -33,6 +33,7 @@ pub(super) struct ListIds {
     values: RefCell<Option<Vec<u32>>>,
     members: RefCell<Option<HashSet<u32>>>,
     pub reverse: Cell<bool>,
+    pub order_pending: Cell<bool>,
 }
 impl ListIds {
     pub(super) fn new(values: Option<Vec<u32>>) -> Self {
@@ -40,6 +41,7 @@ impl ListIds {
             values: RefCell::new(values),
             members: RefCell::new(None),
             reverse: Cell::new(false),
+            order_pending: Cell::new(false),
         }
     }
     pub(super) fn borrow(&self) -> Ref<'_, Option<Vec<u32>>> {
@@ -48,6 +50,7 @@ impl ListIds {
     pub(super) fn borrow_mut(&self) -> RefMut<'_, Option<Vec<u32>>> {
         // Replacement, deletion, filtering and sorting all go through here.
         *self.members.borrow_mut() = None;
+        self.order_pending.set(false);
         self.values.borrow_mut()
     }
     pub(super) fn contains(&self, id: u32) -> bool {
@@ -87,6 +90,7 @@ impl ListIds {
             return Err("List row limit".into());
         }
         ids.extend(added);
+        self.order_pending.set(true);
         Ok(())
     }
 }
@@ -111,6 +115,7 @@ impl Runtime<'_> {
         Ok(self.list_ids(list)?.len())
     }
     pub(super) fn list_item(&self, list: &RecordList, index: usize) -> Result<Option<u32>, Fault> {
+        if list.ids.order_pending.get() { self.list_ids(list)?; }
         if let Some(ids) = list.ids.borrow().as_ref() {
             return Ok(if list.ids.reverse.get() { ids.len().checked_sub(index.saturating_add(1)).and_then(|i|ids.get(i)) } else {ids.get(index)}.copied());
         }
@@ -121,7 +126,7 @@ impl Runtime<'_> {
         let area = match value {
             Value::String(name) if !name.is_empty() && name.parse::<f64>().is_err() => {
                 let structure = self.member(self.database_for(scope)?, "Struct".into())?;
-                let definition = self.member(structure, name.clone())?;
+                let definition = self.member(structure, name.to_string())?;
                 if matches!(definition, Value::Null) {
                     return Err(format!("List area absent: {name}").into());
                 }
@@ -149,7 +154,8 @@ impl Runtime<'_> {
         }
         match key {
             "isReverse" => {
-                let reverse=value.truth();
+                let Value::Bool(reverse)=value else { return Err(Fault::api(7002,"")); };
+                if list.order.as_ref().is_none_or(|order| order.is_empty() || order.iter().all(|a| *a==0 || *a==u16::MAX)) { return Ok(()); }
                 if reverse != list.ids.reverse.get() {
                     // Native reverses sort direction while keeping equal-key
                     // records stable. Indexing below reverses traversal, so
@@ -262,12 +268,21 @@ impl Runtime<'_> {
         Ok(Value::Null)
     }
     pub(super) fn list_ids(&self, list: &RecordList) -> Result<Vec<u32>, Fault> {
-        if let Some(ids) = list.ids.borrow().as_ref() {
-            return Ok(ids.clone());
+        let cached=list.ids.borrow().clone();
+        if let Some(mut ids) = cached {
+            if list.ids.order_pending.get() {
+                if let Some(attrs)=&list.order {
+                    if list.area!=0 && attrs.iter().all(|a| *a!=0 && *a!=u16::MAX) {
+                        for &attr in attrs.iter().rev() { ids=self.ordered_ids(ids,list.scope,attr)?; }
+                    } else { ids.sort_unstable(); }
+                } else { ids.sort_unstable(); }
+                *list.ids.borrow_mut()=Some(ids.clone());
+            }
+            return Ok(ids);
         }
-        // Area zero also contains named service documents. A blank mixed list
-        // stays empty; explicit conditions search the service area.
-        if list.conditions.is_empty() && (list.area == 0 || !list.query_all) {
+        // An explicit area (including zero) is a lazy query. Add switches to
+        // an explicit membership set before that query is materialized.
+        if list.conditions.is_empty() && !list.query_all {
             return Ok(Vec::new());
         }
         let host = self
@@ -302,6 +317,7 @@ impl Runtime<'_> {
         &self,
         list: &mut RecordList,
         values: &[Value],
+        incoming: Option<&[u32]>,
     ) -> Result<Value, Fault> {
         if !(2..=3).contains(&values.len()) {
             return Err("List.AddCondition expects field, value[, mode]".into());
@@ -321,7 +337,7 @@ impl Runtime<'_> {
             return Ok(Value::Null);
         };
         let field = match &values[0] {
-            Value::String(name) => area.fields.values().find(|f| f.name == *name),
+            Value::String(name) => area.fields.values().find(|f| *f.name == **name),
             v => area.fields.get(&(v.number()? as u16)),
         }
         .ok_or("List field absent")?;
@@ -341,11 +357,10 @@ impl Runtime<'_> {
                 .into())
             }
         };
-        if let Value::List(other) = &values[1] {
+        if let Some(ids) = incoming {
             if field.kind != 5 {
                 return Err("List condition with a List requires a link field".into());
             }
-            let ids = self.list_ids(&other.borrow())?;
             list.conditions.push(if ids.is_empty() {
                 "OID=0".into()
             } else {

@@ -1,0 +1,465 @@
+{
+  "date": "2026-12-02",
+  "version": "0.36",
+  "machine": {
+    "machine": {
+      "Manufacturer": "Microsoft Corporation",
+      "Model": "Virtual Machine",
+      "TotalPhysicalMemory": 34358624256
+    },
+    "os": {
+      "Caption": "Майкрософт Windows Server 2025 Standard",
+      "Version": "10.0.26100",
+      "BuildNumber": "26100"
+    },
+    "cpu": {
+      "Name": "INTEL(R) XEON(R) SILVER 4516Y+",
+      "NumberOfCores": 6,
+      "NumberOfLogicalProcessors": 12
+    }
+  },
+  "report_period": [
+    "2026-01-01",
+    "2026-01-07"
+  ],
+  "native_samples_per_scenario": 1,
+  "codex_samples_per_scenario": 3,
+  "os_cache_purged": false,
+  "scenarios": [
+    {
+      "key": "delete-single",
+      "title": "Удаление одного архивного документа 2026 года",
+      "short": "Один документ 2026",
+      "native": {
+        "wall_s": 217.1975917816162,
+        "cpu_s": 177.484375,
+        "peak_rss_mib": 289.265625,
+        "peak_private_mib": 284.296875,
+        "exe_sha256": "9949c3e918b763912820987b3db565b0a1865be8bee22fb38da387fedef5b799",
+        "io": {
+          "read_count": 1276403,
+          "write_count": 279,
+          "read_bytes": 5223047453,
+          "write_bytes": 367332,
+          "other_count": 6612939,
+          "other_bytes": 121348596
+        },
+        "auxiliary_processes_sampled": []
+      },
+      "codex_runs": [
+        {
+          "wall_s": 27.823192596435547,
+          "cpu_s": 17.0625,
+          "peak_rss_mib": 582.7265625,
+          "peak_private_mib": 616.24609375,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 351148,
+            "write_count": 54,
+            "read_bytes": 14755144255,
+            "write_bytes": 91818945,
+            "other_count": 9107,
+            "other_bytes": 284540
+          },
+          "auxiliary_processes_sampled": []
+        },
+        {
+          "wall_s": 13.148674726486206,
+          "cpu_s": 12.453125,
+          "peak_rss_mib": 604.8203125,
+          "peak_private_mib": 639.58984375,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 351148,
+            "write_count": 2572,
+            "read_bytes": 14755144255,
+            "write_bytes": 102132673,
+            "other_count": 8984,
+            "other_bytes": 299406
+          },
+          "auxiliary_processes_sampled": []
+        },
+        {
+          "wall_s": 13.024523496627808,
+          "cpu_s": 12.171875,
+          "peak_rss_mib": 596.46484375,
+          "peak_private_mib": 634.72265625,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 351148,
+            "write_count": 2568,
+            "read_bytes": 14755144255,
+            "write_bytes": 102116289,
+            "other_count": 8984,
+            "other_bytes": 299374
+          },
+          "auxiliary_processes_sampled": []
+        }
+      ],
+      "codex_median_s": 13.148674726486206
+    },
+    {
+      "key": "delete-pair",
+      "title": "Два одновременных удаления документов 2020 года",
+      "short": "Два документа 2020",
+      "native": {
+        "wall_s": 1214.9335067272186,
+        "cpu_s": 1678.3125,
+        "peak_rss_mib": 489.4296875,
+        "peak_private_mib": 485.71875,
+        "exe_sha256": "9949c3e918b763912820987b3db565b0a1865be8bee22fb38da387fedef5b799",
+        "io": {
+          "read_count": 11969681,
+          "write_count": 3825,
+          "read_bytes": 48992905208,
+          "write_bytes": 5187597,
+          "other_count": 32021328,
+          "other_bytes": 695345600
+        },
+        "auxiliary_processes_sampled": []
+      },
+      "codex_runs": [
+        {
+          "wall_s": 20.941051244735718,
+          "cpu_s": 22.0625,
+          "peak_rss_mib": 753.0234375,
+          "peak_private_mib": 797.65625,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 373055,
+            "write_count": 4385,
+            "read_bytes": 15032629018,
+            "write_bytes": 262149066,
+            "other_count": 32113,
+            "other_bytes": 1005170
+          },
+          "auxiliary_processes_sampled": []
+        },
+        {
+          "wall_s": 20.47049069404602,
+          "cpu_s": 22.171875,
+          "peak_rss_mib": 756.16796875,
+          "peak_private_mib": 801.91015625,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 373011,
+            "write_count": 4373,
+            "read_bytes": 15032496231,
+            "write_bytes": 262082297,
+            "other_count": 31624,
+            "other_bytes": 991330
+          },
+          "auxiliary_processes_sampled": []
+        },
+        {
+          "wall_s": 20.366941928863525,
+          "cpu_s": 21.390625,
+          "peak_rss_mib": 757.85546875,
+          "peak_private_mib": 802.04296875,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 373041,
+            "write_count": 4392,
+            "read_bytes": 15032600346,
+            "write_bytes": 262177738,
+            "other_count": 32118,
+            "other_bytes": 1005202
+          },
+          "auxiliary_processes_sampled": []
+        }
+      ],
+      "codex_median_s": 20.47049069404602
+    },
+    {
+      "key": "1ac",
+      "title": "Отчёт о работе суда, форма 1АС",
+      "short": "Отчёт о работе суда — 1АС",
+      "native": {
+        "wall_s": 389.6398870944977,
+        "cpu_s": 151.5,
+        "peak_rss_mib": 748.3046875,
+        "peak_private_mib": 750.5703125,
+        "exe_sha256": "9949c3e918b763912820987b3db565b0a1865be8bee22fb38da387fedef5b799",
+        "io": {
+          "read_count": 1263148,
+          "write_count": 1196,
+          "read_bytes": 961558016,
+          "write_bytes": 4891282,
+          "other_count": 1184617,
+          "other_bytes": 30683848
+        },
+        "auxiliary_processes_sampled": [
+          {
+            "name": "kdb.exe",
+            "cpu_s": 33.796875,
+            "peak_rss_mib": 25.44921875
+          },
+          {
+            "name": "EXCEL.EXE",
+            "cpu_s": 235.703125,
+            "peak_rss_mib": 1258.94921875
+          }
+        ]
+      },
+      "codex_runs": [
+        {
+          "wall_s": 51.11915636062622,
+          "cpu_s": 47.0625,
+          "peak_rss_mib": 766.1015625,
+          "peak_private_mib": 806.5390625,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 799535,
+            "write_count": 16,
+            "read_bytes": 1675103277,
+            "write_bytes": 523,
+            "other_count": 15181,
+            "other_bytes": 227898
+          },
+          "auxiliary_processes_sampled": []
+        },
+        {
+          "wall_s": 39.904314279556274,
+          "cpu_s": 40.65625,
+          "peak_rss_mib": 766.6875,
+          "peak_private_mib": 807.26171875,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 799535,
+            "write_count": 16,
+            "read_bytes": 1675103277,
+            "write_bytes": 522,
+            "other_count": 15181,
+            "other_bytes": 227898
+          },
+          "auxiliary_processes_sampled": []
+        },
+        {
+          "wall_s": 33.25599527359009,
+          "cpu_s": 33.78125,
+          "peak_rss_mib": 758.33203125,
+          "peak_private_mib": 796.76171875,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 799535,
+            "write_count": 16,
+            "read_bytes": 1675103277,
+            "write_bytes": 523,
+            "other_count": 15182,
+            "other_bytes": 227882
+          },
+          "auxiliary_processes_sampled": []
+        }
+      ],
+      "codex_median_s": 39.904314279556274
+    },
+    {
+      "key": "z221",
+      "title": "Нерегламентная статистика, форма Z22.1",
+      "short": "Нерегламентная статистика — Z22.1",
+      "native": {
+        "wall_s": 472.90916109085083,
+        "cpu_s": 207.59375,
+        "peak_rss_mib": 587.25,
+        "peak_private_mib": 587.0078125,
+        "exe_sha256": "9949c3e918b763912820987b3db565b0a1865be8bee22fb38da387fedef5b799",
+        "io": {
+          "read_count": 1581880,
+          "write_count": 604,
+          "read_bytes": 5417143588,
+          "write_bytes": 2468707,
+          "other_count": 3196670,
+          "other_bytes": 72368400
+        },
+        "auxiliary_processes_sampled": [
+          {
+            "name": "EXCEL.EXE",
+            "cpu_s": 22.921875,
+            "peak_rss_mib": 329.1328125
+          },
+          {
+            "name": "kdb.exe",
+            "cpu_s": 3.046875,
+            "peak_rss_mib": 20.625
+          }
+        ]
+      },
+      "codex_runs": [
+        {
+          "wall_s": 38.28787279129028,
+          "cpu_s": 25.125,
+          "peak_rss_mib": 519.640625,
+          "peak_private_mib": 556.3828125,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 1235584,
+            "write_count": 16,
+            "read_bytes": 4375406728,
+            "write_bytes": 525,
+            "other_count": 8512,
+            "other_bytes": 225412
+          },
+          "auxiliary_processes_sampled": []
+        },
+        {
+          "wall_s": 16.155901670455933,
+          "cpu_s": 16.578125,
+          "peak_rss_mib": 520.47265625,
+          "peak_private_mib": 556.6328125,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 1235584,
+            "write_count": 16,
+            "read_bytes": 4375406728,
+            "write_bytes": 525,
+            "other_count": 8456,
+            "other_bytes": 221776
+          },
+          "auxiliary_processes_sampled": []
+        },
+        {
+          "wall_s": 16.472214937210083,
+          "cpu_s": 16.75,
+          "peak_rss_mib": 520.53515625,
+          "peak_private_mib": 555.33203125,
+          "exe_sha256": "5bc4c921bbe0fdce875ac8f85761c8fbca480fe99f35c0b9b81586277d1c320c",
+          "io": {
+            "read_count": 1235584,
+            "write_count": 16,
+            "read_bytes": 4375406728,
+            "write_bytes": 524,
+            "other_count": 8456,
+            "other_bytes": 221776
+          },
+          "auxiliary_processes_sampled": []
+        }
+      ],
+      "codex_median_s": 16.472214937210083
+    }
+  ],
+  "validation": [
+    {
+      "scenario": "delete-single",
+      "run": "rust-delete-single-r1",
+      "decoded_equal_files": 1,
+      "byte_identical_files": 1
+    },
+    {
+      "scenario": "delete-single",
+      "run": "rust-delete-single-r2",
+      "decoded_equal_files": 1,
+      "byte_identical_files": 1
+    },
+    {
+      "scenario": "delete-single",
+      "run": "rust-delete-single-r3",
+      "decoded_equal_files": 1,
+      "byte_identical_files": 1
+    },
+    {
+      "scenario": "delete-pair",
+      "run": "rust-delete-pair-r1",
+      "decoded_equal_files": 9,
+      "byte_identical_files": 3
+    },
+    {
+      "scenario": "delete-pair",
+      "run": "rust-delete-pair-r2",
+      "decoded_equal_files": 9,
+      "byte_identical_files": 3
+    },
+    {
+      "scenario": "delete-pair",
+      "run": "rust-delete-pair-r3",
+      "decoded_equal_files": 9,
+      "byte_identical_files": 3
+    },
+    {
+      "scenario": "1ac",
+      "run": "rust-1ac-r1",
+      "sheetNamesEqual": true,
+      "constants": 37947,
+      "formulas": 17250,
+      "equivalentFormulas": 0,
+      "extraEmptyCells": 70,
+      "differenceCount": 0
+    },
+    {
+      "scenario": "1ac",
+      "run": "rust-1ac-r2",
+      "sheetNamesEqual": true,
+      "constants": 37947,
+      "formulas": 17250,
+      "equivalentFormulas": 0,
+      "extraEmptyCells": 70,
+      "differenceCount": 0
+    },
+    {
+      "scenario": "1ac",
+      "run": "rust-1ac-r3",
+      "sheetNamesEqual": true,
+      "constants": 37947,
+      "formulas": 17250,
+      "equivalentFormulas": 0,
+      "extraEmptyCells": 70,
+      "differenceCount": 0
+    },
+    {
+      "scenario": "z221",
+      "run": "rust-z221-r1",
+      "sheetNamesEqual": true,
+      "constants": 42447,
+      "formulas": 476,
+      "equivalentFormulas": 7,
+      "extraEmptyCells": 30,
+      "differenceCount": 0
+    },
+    {
+      "scenario": "z221",
+      "run": "rust-z221-r2",
+      "sheetNamesEqual": true,
+      "constants": 42447,
+      "formulas": 476,
+      "equivalentFormulas": 7,
+      "extraEmptyCells": 30,
+      "differenceCount": 0
+    },
+    {
+      "scenario": "z221",
+      "run": "rust-z221-r3",
+      "sheetNamesEqual": true,
+      "constants": 42447,
+      "formulas": 476,
+      "equivalentFormulas": 7,
+      "extraEmptyCells": 30,
+      "differenceCount": 0
+    }
+  ],
+  "excluded_runs": [
+    {
+      "scenario": "z221",
+      "wall_s": 16.381637811660767,
+      "reason": "Параллельная сверка XLS/KOD могла повлиять на время; выполнен изолированный повтор."
+    }
+  ],
+  "client_recalculation": [
+    {
+      "report": "1ac",
+      "open_seconds": 4.5183916,
+      "recalculate_seconds": 0.2638273,
+      "save_seconds": 2.7915686,
+      "excel_version": "16.0",
+      "formula_results_checked": 17250,
+      "differences": 0
+    },
+    {
+      "report": "z221",
+      "open_seconds": 1.2117964,
+      "recalculate_seconds": 0.0075134,
+      "save_seconds": 0.7111191,
+      "excel_version": "16.0",
+      "formula_results_checked": 476,
+      "differences": 0
+    }
+  ]
+}

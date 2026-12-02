@@ -2,11 +2,84 @@
 //! These are data objects, not general COM activation or external resolvers.
 use super::*;
 use std::collections::BTreeMap;
+#[path = "xml_dom.rs"]
+mod dom;
+#[cfg(test)]
+#[path = "xml_dom_extra_tests.rs"]
+mod extra_tests;
+#[cfg(test)]
+#[path = "xml_move_tests.rs"]
+mod move_tests;
 
-type Handle = Rc<RefCell<XmlObject>>;
+pub(super) type Handle = Arc<crate::ks::shared_cell::Cell<XmlObject>>;
 const NOT_WELL_FORMED: u32 = 0xc00ce223;
 const NO_SCHEMA: u32 = 0xc00ce224;
 const INVALID_CONTENT: u32 = 0xc00ce014;
+
+fn file_encoding(source: &str) -> Result<&'static encoding_rs::Encoding, String> {
+    let prefix = source.trim_start_matches('\u{feff}');
+    if !prefix.starts_with("<?xml ") {
+        return Ok(encoding_rs::UTF_8);
+    }
+    let end = prefix.find("?>").ok_or("Invalid XML declaration")?;
+    let attrs = parse(&format!("<n {}/>", &prefix[6..end]))?;
+    let name = attrs
+        .attribute(attrs.root_element().unwrap(), "encoding")
+        .unwrap_or("utf-8");
+    encoding_rs::Encoding::for_label(name.as_bytes())
+        .ok_or_else(|| format!("Unknown XML encoding {name}"))
+}
+fn decode_file(bytes: &[u8]) -> Result<String, String> {
+    let (encoding, skip) = if bytes.starts_with(&[0xff, 0xfe]) {
+        (encoding_rs::UTF_16LE, 2)
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        (encoding_rs::UTF_16BE, 2)
+    } else if bytes.starts_with(&[b'<', 0, b'?', 0]) {
+        (encoding_rs::UTF_16LE, 0)
+    } else if bytes.starts_with(&[0, b'<', 0, b'?']) {
+        (encoding_rs::UTF_16BE, 0)
+    } else {
+        // The declaration is ASCII even when the body is Windows-1251.
+        let end = bytes
+            .windows(2)
+            .position(|s| s == b"?>")
+            .map(|i| i + 2)
+            .unwrap_or(0);
+        (
+            file_encoding(std::str::from_utf8(&bytes[..end]).map_err(|e| e.to_string())?)?,
+            0,
+        )
+    };
+    let (s, _, bad) = encoding.decode(&bytes[skip..]);
+    if bad {
+        return Err("Invalid encoded XML file".into());
+    }
+    Ok(s.into_owned())
+}
+fn encode_file(source: &str) -> Result<Vec<u8>, String> {
+    let encoding = file_encoding(source)?;
+    if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+        let little = encoding == encoding_rs::UTF_16LE;
+        let mut out = if little {
+            vec![0xff, 0xfe]
+        } else {
+            vec![0xfe, 0xff]
+        };
+        for c in source.encode_utf16() {
+            out.extend_from_slice(&if little {
+                c.to_le_bytes()
+            } else {
+                c.to_be_bytes()
+            });
+        }
+        return Ok(out);
+    }
+    let (out, _, bad) = encoding.encode(source);
+    if bad {
+        return Err("XML contains characters outside its declared encoding".into());
+    }
+    Ok(out.into_owned())
+}
 
 #[derive(Clone, Debug, Default)]
 struct ParseError {
@@ -19,6 +92,168 @@ mod tests {
     use super::*;
     const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="Case"><xs:complexType><xs:sequence><xs:element name="Number" type="xs:nonNegativeInteger"/><xs:element name="Name" type="xs:string" minOccurs="0" maxOccurs="2"/></xs:sequence><xs:attribute name="version" fixed="7" use="required"/></xs:complexType></xs:element></xs:schema>"#;
 
+    fn run(source: &str, compiled: bool) -> String {
+        let ast = if compiled {
+            crate::ks::compiled::parse(&crate::ks::compiler::compile(source).unwrap()).unwrap()
+        } else {
+            crate::ks::parser::parse(source).unwrap()
+        };
+        Runtime::new("/xml-test").render(&ast).unwrap()
+    }
+    #[test]
+    fn dom_views_mutation_xpath_and_reload_match_msxml() {
+        for compiled in [false, true] {
+            assert_eq!(
+                run(
+                    r#"
+                var d=new OLEobject('Msxml2.DOMDocument.6.0');d.validateOnParse=false;
+                d.loadXML('<r><x a="1">one</x><x a="2">two</x></r>');
+                var r=d.documentElement;var first=r.firstChild;var live=r.childNodes;var fixed=d.selectNodes('//x');
+                var fresh=d.createElement('x');fresh.text='three';r.appendChild(fresh);
+                Output().PrintS(live.length,'/',fixed.length,'/',d.selectSingleNode('//x[@a="2"]').text,'/');
+                r.removeChild(first);Output().PrintS(first.xml,'/',first.parentNode,'/',live.length,'/');
+                var clone=r.cloneNode(true);clone.firstChild.text='changed';Output().PrintS(r.text,'/',clone.text,'/');
+                d.loadXML('<new/>');Output().PrintS(r.text,'/',r.parentNode,'/',d.xml);
+            "#,
+                    compiled
+                ),
+                "3/2/two/<x a=\"1\">one</x>//2/twothree/changedthree/twothree//<new/>\r\n"
+            );
+            assert_eq!(
+                run(
+                    r#"
+                var d=new OLEobject('Msxml2.DOMDocument.6.0');d.loadXML('<r xmlns:q="urn:q"><q:x q:a="v"/></r>');
+                d.setProperty('SelectionNamespaces','xmlns:p="urn:q"');var x=d.selectSingleNode('//p:x');
+                Output().PrintS(x.nodeName,'/',x.namespaceURI,'/',x.attributes.length,'/',x.attributes.item(0).nodeName,'/',x.ownerDocument.nodeName);
+            "#,
+                    compiled
+                ),
+                "q:x/urn:q/1/q:a/#document"
+            );
+            assert_eq!(
+                run(
+                    r#"
+                var d=new OLEobject('Msxml2.DOMDocument.6.0');var t=d.createTextNode('text');var r=d.createElement('r');d.appendChild(r);r.appendChild(t);
+                var c=d.createCDATASection('<&');r.appendChild(c);Output().PrintS(d.xml,'/',c.nodeType,'/');
+                try{r.appendChild(r);}catch(e){Output().PrintS(e.Code,'/');}
+                try{Output().PrintS(d.selectSingleNode('//absent').text);}catch(e){Output().PrintS(e.Code);}
+            "#,
+                    compiled
+                ),
+                "<r>text<![CDATA[<&]]></r>\r\n/4/7075/7010"
+            );
+        }
+    }
+    #[test]
+    fn dom_validation_observes_edits_and_read_only_errors_are_catchable() {
+        for compiled in [false, true] {
+            let source = format!(
+                r#"
+                var schema=new OLEobject('Msxml2.DOMDocument.6.0');schema.loadXML('{}');
+                var cache=new OLEobject('Msxml2.XMLSchemaCache.6.0');cache.add('',schema);
+                var d=new OLEobject('Msxml2.DOMDocument.6.0');d.schemas=cache;d.validateOnParse=false;
+                d.loadXML('<Case version="7"><Number>1</Number></Case>');
+                Output().PrintS(d.validate().errorCode==0,'/');d.selectSingleNode('//Number').text='-1';
+                Output().PrintS(d.validate().errorCode!=0,'/',d.parseError.errorCode,'/');
+                try{{d.selectNodes('count(//Case)');}}catch(e){{Output().PrintS(e.Code,'/');}}
+                try{{var f=d.loadXML;}}catch(e){{Output().PrintS(e.Code);}}
+            "#,
+                SCHEMA
+            );
+            assert_eq!(run(&source, compiled), "True/True/0/7075/7075");
+        }
+    }
+    #[test]
+    fn dom_cdata_declaration_cursor_and_owner_document() {
+        for compiled in [false, true] {
+            assert_eq!(run(r#"
+                var d=new OLEobject('Msxml2.DOMDocument.6.0');
+                d.loadXML('<?xml version="1.0" encoding="windows-1251"?><r><![CDATA[a<&]]><x/>text<![CDATA[b]]>end</r>');
+                var r=d.documentElement;Output().PrintS(r.childNodes.length,'/',r.firstChild.nodeType,'/',r.xml,'/',d.firstChild.xml,'/',d.firstChild.text,'/');
+                var l=r.childNodes;l.nextNode();l.item(1);Output().PrintS(l.nextNode().nodeName,'/');
+                r.ownerDocument.loadXML('<new/>');Output().PrintS(d.xml,'/',r.parentNode);
+            "#,compiled),"5/4/<r><![CDATA[a<&]]><x/>text<![CDATA[b]]>end</r>/<?xml version=\"1.0\"?>/version=\"1.0\" encoding=\"windows-1251\"/x/<new/>\r\n/");
+        }
+    }
+    #[test]
+    fn dom_file_encodings_and_namespace_fragments_round_trip() {
+        for encoding in ["utf-8", "windows-1251", "utf-16", "utf-16be"] {
+            let source =
+                format!("<?xml version=\"1.0\" encoding=\"{encoding}\"?><r>Суд &amp; документ</r>");
+            let tree = dom::Tree::parse(&source, false).unwrap();
+            let bytes = encode_file(&tree.file_xml()).unwrap();
+            let decoded = decode_file(&bytes).unwrap();
+            assert_eq!(
+                parse(&decoded)
+                    .unwrap()
+                    .text(parse(&decoded).unwrap().root_element().unwrap()),
+                "Суд & документ"
+            );
+        }
+        for compiled in [false, true] {
+            assert_eq!(run(r#"
+                var d=new OLEobject('Msxml2.DOMDocument.6.0');d.loadXML('<r xmlns:q="urn:q"><q:x q:a="v"><q:z/></q:x></r>');
+                var x=d.documentElement.firstChild;Output().PrintS(x.xml,'/',x.cloneNode(true).xml);
+            "#,compiled),"<q:x xmlns:q=\"urn:q\" q:a=\"v\"><q:z/></q:x>/<q:x xmlns:q=\"urn:q\" q:a=\"v\"><q:z/></q:x>");
+        }
+    }
+    #[test]
+    fn dom_load_and_save_use_existing_scoped_file_access() {
+        let root = std::env::temp_dir().join(format!(
+            "codex-dom-files-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(crate::runtime_logs::DIRECTORY)).unwrap();
+        std::fs::write(root.join("source.xml"), b"<r>source</r>").unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut r = Runtime::new("/xml-test").with_data_root(root.to_str().unwrap());
+        r.log_root = Some(root.join(crate::runtime_logs::DIRECTORY));
+        let source = r#"
+            var d=new OLEobject('Msxml2.DOMDocument.6.0');d.validateOnParse=false;
+            Output().PrintS(d.load('source.xml'),'/',d.documentElement.text,'/');
+            d.loadXML('<?xml version="1.0" encoding="windows-1251"?><r>Суд</r>');d.save('Log/result.xml');
+            d.loadXML('<empty/>');Output().PrintS(d.load('Log/result.xml'),'/',d.documentElement.text,'/');
+            Output().PrintS(d.load('Log/absent.xml'),'/',d.parseError.errorCode!=0);
+        "#;
+        assert_eq!(
+            r.render(&crate::ks::parser::parse(source).unwrap())
+                .unwrap(),
+            "True/source/True/Суд/False/True"
+        );
+        drop(r);
+        std::fs::remove_file(root.join("source.xml")).unwrap();
+        std::fs::remove_file(root.join(crate::runtime_logs::DIRECTORY).join("result.xml")).unwrap();
+        std::fs::remove_dir(root.join(crate::runtime_logs::DIRECTORY)).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn shared_dom_mutations_from_worker_threads_keep_all_nodes() {
+        let Value::Xml(handle) = from_source("<r/>".into(), false).unwrap() else {
+            panic!()
+        };
+        let weak = Arc::downgrade(&handle);
+        let workers:Vec<_>=(0..4).map(|i|{let handle=handle.clone();std::thread::spawn(move||{
+            let mut r=Runtime::new("/xml-worker");r.scopes[0].borrow_mut().insert("d".into(),Value::Xml(handle));
+            let script=format!("var root=d.documentElement;for(var i=0;i<50;i++){{var x=d.createElement('x');x.setAttribute('worker',{});x.text='value';root.appendChild(x);}}",i);
+            r.render(&crate::ks::parser::parse(&script).unwrap()).unwrap();
+        })}).collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let n = dom::context(&handle).unwrap();
+        let count = dom::call(&n, "selectNodes", &[Value::String("//x".into())]).unwrap();
+        let Value::Xml(count) = count else { panic!() };
+        assert_eq!(member(&count, "length").unwrap().text(), "200");
+        drop(count);
+        drop(n);
+        drop(handle);
+        assert!(weak.upgrade().is_none());
+    }
+
     fn document(source: &str, cache: Option<Handle>) -> XmlDocument {
         let mut d = XmlDocument {
             schemas: cache,
@@ -29,10 +264,9 @@ mod tests {
         d
     }
     fn cache() -> Handle {
-        Rc::new(RefCell::new(XmlObject::Schemas(BTreeMap::from([(
-            String::new(),
-            compile(SCHEMA, "").unwrap(),
-        )]))))
+        Arc::new(crate::ks::shared_cell::Cell::new(XmlObject::Schemas(
+            BTreeMap::from([(String::new(), compile(SCHEMA, "").unwrap())]),
+        )))
     }
     #[test]
     fn xsd_checks_values_structure_attributes_and_occurrences() {
@@ -113,10 +347,9 @@ mod tests {
         let root =
             std::path::PathBuf::from(std::env::var("CODEX_XSD_CORPUS").expect("CODEX_XSD_CORPUS"));
         let source = std::fs::read_to_string(root.join("schema.xsd")).unwrap();
-        let cache = Rc::new(RefCell::new(XmlObject::Schemas(BTreeMap::from([(
-            String::new(),
-            compile(&source, "").unwrap(),
-        )]))));
+        let cache = Arc::new(crate::ks::shared_cell::Cell::new(XmlObject::Schemas(
+            BTreeMap::from([(String::new(), compile(&source, "").unwrap())]),
+        )));
         let expected = std::fs::read_to_string(root.join("expected.tsv")).unwrap();
         let mut count = 0;
         for line in expected.lines() {
@@ -144,20 +377,28 @@ impl ParseError {
     fn value(&self) -> Value {
         Value::ReadOnlyObject(Rc::new(RefCell::new(HashMap::from([
             ("errorCode".into(), Value::numeric(self.code as i32 as f64)),
-            ("reason".into(), Value::String(self.reason.clone())),
+            ("reason".into(), Value::String(self.reason.clone().into())),
         ]))))
     }
 }
 
 pub(super) enum XmlObject {
+    Implementation,
     Document(XmlDocument),
+    DocumentView(Handle),
     Schemas(BTreeMap<String, SchemaEntry>),
+    Node(dom::NodeHandle),
+    Nodes(dom::Nodes),
 }
 impl std::fmt::Debug for XmlObject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Document(d) => write!(f, "XMLDocument({} bytes)", d.source.len()),
+            Self::Implementation => f.write_str("XMLDOMImplementation"),
+            Self::Document(d) => write!(f, "XMLDocument({} nodes)", d.tree.borrow().doc.len()),
+            Self::DocumentView(_) => write!(f, "XMLDocumentView"),
             Self::Schemas(s) => write!(f, "XMLSchemaCache({} schemas)", s.len()),
+            Self::Node(_) => write!(f, "XMLNode"),
+            Self::Nodes(_) => write!(f, "XMLNodeList"),
         }
     }
 }
@@ -166,8 +407,9 @@ pub(super) struct SchemaEntry {
     schema: xmlschema::Schema,
 }
 pub(super) struct XmlDocument {
-    source: String,
-    parsed: Option<oxml::Document>,
+    tree: dom::TreeHandle,
+    preserve: bool,
+    namespaces: String,
     schemas: Option<Handle>,
     validate_on_parse: bool,
     asynchronous: bool,
@@ -176,8 +418,9 @@ pub(super) struct XmlDocument {
 impl Default for XmlDocument {
     fn default() -> Self {
         Self {
-            source: String::new(),
-            parsed: None,
+            tree: dom::tree_handle(dom::Tree::new(oxml::Document::empty(), "", false)),
+            preserve: false,
+            namespaces: String::new(),
             schemas: None,
             validate_on_parse: true,
             asynchronous: true,
@@ -304,9 +547,11 @@ fn compile(source: &str, namespace: &str) -> Result<SchemaEntry, Fault> {
 }
 
 fn validate(doc: &XmlDocument) -> ParseError {
-    let Some(parsed) = &doc.parsed else {
+    let tree = doc.tree.borrow();
+    let parsed = &tree.doc;
+    if parsed.root_element().is_none() {
         return ParseError::new(NOT_WELL_FORMED, "XML document has no valid root element");
-    };
+    }
     let Some(cache) = &doc.schemas else {
         return ParseError::new(NO_SCHEMA, "No XML schema is associated with this document");
     };
@@ -399,13 +644,20 @@ fn validate(doc: &XmlDocument) -> ParseError {
 }
 
 fn load(doc: &mut XmlDocument, source: String) -> bool {
-    doc.parsed = None;
-    doc.source.clear();
+    // Old element handles remain usable after loadXML, but cease to be children
+    // of the document. Do not invalidate their arena IDs.
+    {
+        let mut old = doc.tree.borrow_mut();
+        let root = old.doc.root();
+        for child in old.doc.children(root).to_vec() {
+            let _ = old.doc.detach(child);
+        }
+    }
+    doc.tree = dom::tree_handle(dom::Tree::new(oxml::Document::empty(), "", doc.preserve));
     doc.parse_error = ParseError::default();
-    match parse(&source) {
-        Ok(parsed) => {
-            doc.source = source;
-            doc.parsed = Some(parsed);
+    match dom::Tree::parse(&source, doc.preserve) {
+        Ok(tree) => {
+            doc.tree = dom::tree_handle(tree);
         }
         Err(e) => {
             doc.parse_error = ParseError::new(NOT_WELL_FORMED, e);
@@ -427,7 +679,9 @@ pub(super) fn from_source(source: String, validate_on_parse: bool) -> Result<Val
     if !source.is_empty() && !load(&mut doc, source) {
         return Err(doc.parse_error.reason.into());
     }
-    Ok(Value::Xml(Rc::new(RefCell::new(XmlObject::Document(doc)))))
+    Ok(Value::Xml(Arc::new(crate::ks::shared_cell::Cell::new(
+        XmlObject::Document(doc),
+    ))))
 }
 
 pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
@@ -435,11 +689,19 @@ pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
         return Err("OLEobject expects a ProgID string".into());
     };
     let id = progid.to_ascii_lowercase();
-    if id == "cadescom.hasheddata" { return Ok(hashed_data::construct()); }
+    if id == "cadescom.hasheddata" {
+        return Ok(hashed_data::construct());
+    }
     let object = match id.as_str() {
-        "msxml2.domdocument.6.0" | "msxml2.freethreadeddomdocument.6.0" => {
-            XmlObject::Document(XmlDocument::default())
-        }
+        "msxml2.domdocument.6.0"
+        | "msxml2.freethreadeddomdocument.6.0"
+        | "msxml2.domdocument.4.0"
+        | "msxml2.freethreadeddomdocument.4.0"
+        | "msxml2.domdocument.3.0"
+        | "msxml2.freethreadeddomdocument.3.0"
+        | "msxml2.domdocument"
+        | "msxml2.freethreadeddomdocument"
+        | "microsoft.xmldom" => XmlObject::Document(XmlDocument::default()),
         "msxml2.xmlschemacache.6.0" => XmlObject::Schemas(BTreeMap::new()),
         _ => {
             // Native automation construction failures are catchable (7075).
@@ -447,16 +709,44 @@ pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
             // that the component exists or silently activate arbitrary COM.
             return Err(Fault::api(7075, format!(
                 "OLEobject {progid:?} is not implemented in Codex-AIs; arbitrary COM activation is unavailable"
-            )))
+            )));
         }
     };
-    Ok(Value::Xml(Rc::new(RefCell::new(object))))
+    Ok(Value::Xml(Arc::new(crate::ks::shared_cell::Cell::new(
+        object,
+    ))))
 }
 
 pub(super) fn member(object: &Handle, key: &str) -> Result<Value, Fault> {
+    let _guard = dom::read_guard();
+    member_inner(object, key)
+}
+fn member_inner(object: &Handle, key: &str) -> Result<Value, Fault> {
+    if let Some(target) = document_view(object) {
+        return member_inner(&target, key);
+    }
+    if let Some(n) = dom::context(object) {
+        if !matches!(
+            key,
+            "parseError"
+                | "schemas"
+                | "validateOnParse"
+                | "async"
+                | "resolveExternals"
+                | "readyState"
+                | "preserveWhiteSpace"
+        ) {
+            return dom::member(&n, key);
+        }
+    }
     match &*object.borrow() {
+        XmlObject::Implementation => Err(dom::error(format!(
+            "Implementation member {key} is unavailable"
+        ))),
+        XmlObject::Node(_) => Err(dom::error(format!("node member {key} is unavailable"))),
+        XmlObject::DocumentView(_) => unreachable!(),
+        XmlObject::Nodes(list) => dom::list_member(list, key),
         XmlObject::Document(doc) => match key {
-            "xml" => Ok(Value::String(doc.source.clone())),
             "parseError" => Ok(doc.parse_error.value()),
             "schemas" => Ok(doc
                 .schemas
@@ -465,57 +755,151 @@ pub(super) fn member(object: &Handle, key: &str) -> Result<Value, Fault> {
                 .unwrap_or(Value::Null)),
             "validateOnParse" => Ok(Value::Bool(doc.validate_on_parse)),
             "async" => Ok(Value::Bool(doc.asynchronous)),
+            "preserveWhiteSpace" => Ok(Value::Bool(doc.preserve)),
             "resolveExternals" => Ok(Value::Bool(false)),
-            "readyState" => Ok(Value::numeric(if doc.parsed.is_some() { 4.0 } else { 0.0 })),
+            "readyState" => Ok(Value::numeric(4.0)),
             "loadXML" | "validate" | "setProperty" | "getProperty" => {
                 Ok(Value::XmlMethod(object.clone(), key.into()))
             }
-            _ => Err(format!("MSXML document member {key} is not implemented").into()),
+            _ => Err(dom::error(format!(
+                "MSXML document member {key} is not implemented"
+            ))),
         },
         XmlObject::Schemas(entries) => match key {
             "length" => Ok(Value::numeric(entries.len() as f64)),
             "add" | "get" | "remove" | "namespaceURI" => {
                 Ok(Value::XmlMethod(object.clone(), key.into()))
             }
-            _ => Err(format!("MSXML schema cache member {key} is not implemented").into()),
+            _ => Err(dom::error(format!(
+                "MSXML schema cache member {key} is not implemented"
+            ))),
         },
     }
 }
+fn document_view(object: &Handle) -> Option<Handle> {
+    match &*object.borrow() {
+        XmlObject::DocumentView(target) => Some(target.clone()),
+        XmlObject::Node(handle) => {
+            let n = handle.borrow().clone();
+            if n.id == n.tree.borrow().doc.root() {
+                Some(n.owner.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn member_for_call(object: &Handle, key: &str) -> Result<Value, Fault> {
+    if dom::is_method(key)
+        || matches!(
+            key,
+            "loadXML"
+                | "hasFeature"
+                | "load"
+                | "save"
+                | "validate"
+                | "setProperty"
+                | "getProperty"
+                | "add"
+                | "get"
+                | "remove"
+                | "namespaceURI"
+        )
+    {
+        return Ok(Value::XmlMethod(object.clone(), key.into()));
+    }
+    member(object, key)
+}
 
 pub(super) fn set_property(object: &Handle, key: &str, value: Value) -> Result<(), Fault> {
+    let _guard = dom::property_guard(object, key);
+    set_property_inner(object, key, value)
+}
+fn set_property_inner(object: &Handle, key: &str, value: Value) -> Result<(), Fault> {
+    if let Some(target) = document_view(object) {
+        return set_property_inner(&target, key, value);
+    }
+    if key == "documentElement" {
+        return dom::set_root(object, &value);
+    }
+    if matches!(
+        key,
+        "text" | "nodeValue" | "value" | "data" | "nodeTypedValue"
+    ) {
+        if let Some(n) = dom::context(object) {
+            return dom::set(&n, key, &value);
+        }
+    }
     let schemas = if key == "schemas" {
         match &value {
             Value::Null => None,
             Value::Xml(other)
-                if !Rc::ptr_eq(object, other)
+                if !Arc::ptr_eq(object, other)
                     && matches!(&*other.borrow(), XmlObject::Schemas(_)) =>
             {
                 Some(other.clone())
             }
-            _ => return Err("XML document schemas requires an XMLSchemaCache".into()),
+            _ => {
+                return Err(dom::error(
+                    "XML document schemas requires an XMLSchemaCache",
+                ))
+            }
         }
     } else {
         None
     };
     let mut object = object.borrow_mut();
     let XmlObject::Document(doc) = &mut *object else {
-        return Err("XML schema cache properties are read-only".into());
+        return Err(dom::error("XML schema cache properties are read-only"));
     };
     match key {
         "schemas" => doc.schemas = schemas,
         "validateOnParse" => doc.validate_on_parse = value.truth(),
         "async" => doc.asynchronous = value.truth(),
+        "preserveWhiteSpace" => {
+            doc.preserve = value.truth();
+            doc.tree.borrow_mut().preserve = doc.preserve;
+        }
         "resolveExternals" if !value.truth() => {}
         _ => {
-            return Err(
-                format!("MSXML document property {key} is not supported with this value").into(),
-            )
+            return Err(dom::error(format!(
+                "MSXML document property {key} is not supported with this value"
+            )))
         }
     }
     Ok(())
 }
 
 impl Runtime<'_> {
+    pub(super) fn xml_file_text(&self, name: &str) -> Result<String, Fault> {
+        fn read(file: &mut std::fs::File) -> Result<Vec<u8>, Fault> {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            file.take(128 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(dom::error)?;
+            if bytes.len() > 128 * 1024 * 1024 {
+                return Err(dom::error("XML input exceeds parser size limit"));
+            }
+            Ok(bytes)
+        }
+        let bytes = match self.open_file(name, false).map_err(dom::error)? {
+            Value::File(file) => read(&mut std::fs::File::open(&file.path).map_err(dom::error)?)?,
+            Value::LogFile(file) => {
+                let _log = file.lock_log().map_err(dom::error)?;
+                let mut handle = file.file.borrow_mut();
+                read(
+                    handle
+                        .as_mut()
+                        .ok_or_else(|| dom::error("XML input file is closed"))?,
+                )?
+            }
+            _ => return Err(dom::error("XML.load expects a readable local file")),
+        };
+        decode_file(&bytes).map_err(dom::error)
+    }
     pub(super) fn xml_ole_call(
         &mut self,
         object: Handle,
@@ -523,22 +907,61 @@ impl Runtime<'_> {
         values: &[Value],
     ) -> Result<Value, Fault> {
         crate::execution::check()?;
+        let _guard = dom::operation_guard(&object, method, values);
+        let object = document_view(&object).unwrap_or(object);
+        if method == "setNamedItem"
+            && matches!(values.first(),Some(Value::Xml(other)) if Arc::ptr_eq(&object,other))
+        {
+            return Err(dom::error("Attribute node expected"));
+        }
+        if matches!(&*object.borrow(), XmlObject::Implementation) {
+            return match (method, values) {
+                ("hasFeature", [feature, version]) => Ok(Value::Bool(
+                    feature.text().eq_ignore_ascii_case("XML")
+                        && (version.text().is_empty() || version.text() == "1.0"),
+                )),
+                _ => Err(dom::error("Invalid DOM implementation method")),
+            };
+        }
+        if dom::is_method(method) {
+            let n = dom::context(&object);
+            let result = if let Some(n) = n {
+                dom::call(&n, method, values)
+            } else {
+                let mut o = object.borrow_mut();
+                if let XmlObject::Nodes(list) = &mut *o {
+                    dom::list_call(list, method, values)
+                } else {
+                    Err(dom::error("DOM method requires a node"))
+                }
+            };
+            crate::execution::check()?;
+            return result;
+        }
         if matches!(&*object.borrow(), XmlObject::Schemas(_)) {
             match (method, values) {
                 ("add", [namespace, source]) => {
                     let source = match source {
-                        Value::Xml(doc) if !Rc::ptr_eq(&object, doc) => match &*doc.borrow() {
-                            XmlObject::Document(doc) => doc.source.clone(),
-                            _ => return Err("XMLSchemaCache.add requires an XML document".into()),
+                        Value::String(path) => self.xml_file_text(path)?,
+                        Value::Xml(doc) if !Arc::ptr_eq(&object, doc) => match &*doc.borrow() {
+                            XmlObject::Document(doc) => {
+                                let t = doc.tree.borrow();
+                                t.xml(t.doc.root(), true)
+                            }
+                            _ => {
+                                return Err(dom::error(
+                                    "XMLSchemaCache.add requires an XML document",
+                                ))
+                            }
                         },
                         _ => {
-                            return Err(
-                                "XMLSchemaCache.add requires an in-memory XML document".into()
-                            )
+                            return Err(dom::error(
+                                "XMLSchemaCache.add requires an in-memory XML document",
+                            ))
                         }
                     };
                     let namespace = namespace.text();
-                    let entry = compile(&source, &namespace)?;
+                    let entry = compile(&source, &namespace).map_err(dom::error)?;
                     crate::execution::check()?;
                     let mut cache = object.borrow_mut();
                     let XmlObject::Schemas(entries) = &mut *cache else {
@@ -568,7 +991,7 @@ impl Runtime<'_> {
                 ("namespaceURI", [index]) => {
                     let index = index.number()?;
                     if !index.is_finite() || index < 0.0 || index.fract() != 0.0 {
-                        return Err("Invalid schema cache index".into());
+                        return Err(dom::error("Invalid schema cache index"));
                     }
                     let cache = object.borrow();
                     let XmlObject::Schemas(entries) = &*cache else {
@@ -578,25 +1001,77 @@ impl Runtime<'_> {
                         .keys()
                         .nth(index as usize)
                         .cloned()
-                        .map(Value::String)
-                        .ok_or_else(|| "Schema cache index is out of range".into());
+                        .map(|s| Value::String(s.into()))
+                        .ok_or_else(|| dom::error("Schema cache index is out of range"));
                 }
-                _ => return Err(format!("XMLSchemaCache.{method}: unsupported arguments").into()),
+                _ => {
+                    return Err(dom::error(format!(
+                        "XMLSchemaCache.{method}: unsupported arguments"
+                    )))
+                }
             }
         }
+        if !matches!(&*object.borrow(), XmlObject::Document(_)) {
+            return Err(dom::error(format!("{method} requires an XML document")));
+        }
         match (method, values) {
+            ("load", [Value::String(path)]) => {
+                let source = self.xml_file_text(path);
+                crate::execution::check()?;
+                let mut o = object.borrow_mut();
+                let XmlObject::Document(doc) = &mut *o else {
+                    unreachable!()
+                };
+                match source {
+                    Ok(s) => Ok(Value::Bool(load(doc, s))),
+                    Err(e) => {
+                        load(doc, String::new());
+                        doc.parse_error = ParseError::new(NOT_WELL_FORMED, e.to_string());
+                        Ok(Value::Bool(false))
+                    }
+                }
+            }
+            ("save", [Value::String(path)]) => {
+                let source = {
+                    let o = object.borrow();
+                    let XmlObject::Document(doc) = &*o else {
+                        unreachable!()
+                    };
+                    let source = doc.tree.borrow().file_xml();
+                    source
+                };
+                let bytes = encode_file(&source).map_err(dom::error)?;
+                crate::execution::check()?;
+                let Value::LogFile(file) = self.open_file(path, true).map_err(dom::error)? else {
+                    return Err(dom::error("XML.save expects an authorized writable file"));
+                };
+                let _log = file.lock_log().map_err(dom::error)?;
+                {
+                    use std::io::Write;
+                    let mut f = file.file.borrow_mut();
+                    let f = f
+                        .as_mut()
+                        .ok_or_else(|| dom::error("XML output file is closed"))?;
+                    f.write_all(&bytes)
+                        .and_then(|_| f.flush())
+                        .and_then(|_| f.sync_all())
+                        .map_err(dom::error)?;
+                }
+                file.file.borrow_mut().take();
+                Ok(Value::Null)
+            }
             ("loadXML", [Value::String(source)]) => {
                 let mut object = object.borrow_mut();
                 let XmlObject::Document(doc) = &mut *object else {
                     unreachable!()
                 };
-                let loaded = load(doc, source.clone());
+                let loaded = load(doc, source.to_string());
                 crate::execution::check()?;
                 Ok(Value::Bool(loaded))
             }
             ("validate", []) => {
-                let object = object.borrow();
-                let XmlObject::Document(doc) = &*object else {
+                let mut object = object.borrow_mut();
+                let XmlObject::Document(doc) = &mut *object else {
                     unreachable!()
                 };
                 // validate() returns a separate error object, without replacing parseError.
@@ -606,20 +1081,45 @@ impl Runtime<'_> {
             }
             ("setProperty", [Value::String(name), value]) => {
                 match name.to_ascii_lowercase().as_str() {
-                    "validateonparse" => set_property(&object, "validateOnParse", value.clone())?,
-                    "resolveexternals" => set_property(&object, "resolveExternals", value.clone())?,
+                    "selectionlanguage" if value.text().eq_ignore_ascii_case("XPath") => {}
+                    "selectionnamespaces" => {
+                        let text = value.text();
+                        parse(&format!("<n {text}/>")).map_err(dom::error)?;
+                        if let XmlObject::Document(d) = &mut *object.borrow_mut() {
+                            d.namespaces = text;
+                        }
+                    }
+                    "validateonparse" => {
+                        set_property_inner(&object, "validateOnParse", value.clone())?
+                    }
+                    "resolveexternals" => {
+                        set_property_inner(&object, "resolveExternals", value.clone())?
+                    }
                     "prohibitdtd" if value.truth() => {}
-                    _ => return Err(format!("MSXML setProperty {name} is not supported").into()),
+                    _ => {
+                        return Err(dom::error(format!(
+                            "MSXML setProperty {name} is not supported"
+                        )))
+                    }
                 }
                 Ok(Value::Null)
             }
             ("getProperty", [Value::String(name)]) => match name.to_ascii_lowercase().as_str() {
-                "validateonparse" => member(&object, "validateOnParse"),
-                "resolveexternals" => member(&object, "resolveExternals"),
+                "selectionlanguage" => Ok(Value::String("XPath".into())),
+                "selectionnamespaces" => match &*object.borrow() {
+                    XmlObject::Document(d) => Ok(Value::String(d.namespaces.clone().into())),
+                    _ => Err(dom::error("Document expected")),
+                },
+                "validateonparse" => member_inner(&object, "validateOnParse"),
+                "resolveexternals" => member_inner(&object, "resolveExternals"),
                 "prohibitdtd" => Ok(Value::Bool(true)),
-                _ => Err(format!("MSXML getProperty {name} is not supported").into()),
+                _ => Err(dom::error(format!(
+                    "MSXML getProperty {name} is not supported"
+                ))),
             },
-            _ => Err(format!("MSXML document {method}: unsupported arguments").into()),
+            _ => Err(dom::error(format!(
+                "MSXML document {method}: unsupported arguments"
+            ))),
         }
     }
 }

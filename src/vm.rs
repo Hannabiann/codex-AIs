@@ -64,14 +64,13 @@ pub fn execute_with_startup(
     record: &Record,
     object: &str,
 ) -> Result<Vec<u8>, VmError> {
-    let runtime = create_runtime(engine, dir.clone())?;
-    let source = record
-        .source()
-        .ok_or_else(|| VmError(format!("{object}: KS source missing")))?;
-    let ast = ks::parser::parse(&decode(source)).map_err(|e| VmError(format!("{object}: {e}")))?;
+    let mut runtime = create_runtime(engine, dir.clone())?;
+    let ast = runtime.record_program(record, 3, object, str::to_owned).map_err(VmError)?
+        .ok_or_else(|| VmError(format!("{object}: executable attribute missing")))?;
     let html = runtime
-        .run(&ast)
+        .render(&ast)
         .map_err(|e| VmError(format!("{object}: {e}")))?;
+    if let Some(bytes) = runtime.take_binary_output() { return Ok(bytes); }
     let (bytes, _, errors) = encoding_rs::WINDOWS_1251.encode(&html);
     if errors {
         return Err(VmError("output cannot be encoded as Windows-1251".into()));
@@ -108,10 +107,7 @@ fn create_runtime_mode<'a>(
         .with_http_paths(&engine.virtual_dirs)
         .with_replica_startup(replica);
     if let Some(startup) = engine.named(&dir.mapped_to, "startup").map_err(VmError)? {
-        let source = startup
-            .source()
-            .ok_or_else(|| VmError("startup has no KS source".into()))?;
-        if let Err(e) = runtime.load_startup(&decode(source)) {
+        if let Err(e) = runtime.load_startup_record(&startup) {
             let diagnostic = runtime.take_error_diagnostic();
             crate::runtime_logs::error_detail("KS startup", &format!("url={}/startup error={e}", dir.path), &diagnostic);
             runtime.end_request();
@@ -130,14 +126,24 @@ fn create_runtime_mode<'a>(
 pub struct Sessions {
     failures: std::collections::HashMap<String, String>,
     runtimes: std::collections::HashMap<String, ks::runtime::Runtime<'static>>,
-    owner: Option<tokio::sync::mpsc::Sender<crate::db::VirtualDir>>,
+    owner: Option<tokio::sync::mpsc::Sender<WarmRequest>>,
+    shared_catalogs: SharedCatalogs,
+}
+pub(crate) type SharedCatalogs = std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, std::sync::Arc<ks::runtime::shared_state::Globals>>>>;
+pub(crate) struct WarmRequest {
+    pub dir: crate::db::VirtualDir,
+    pub reply: std::sync::mpsc::Sender<Result<std::sync::Arc<ks::runtime::shared_state::Globals>, String>>,
 }
 impl Sessions {
-    pub fn replica(owner: tokio::sync::mpsc::Sender<crate::db::VirtualDir>) -> Self {
+    pub fn replica(owner: tokio::sync::mpsc::Sender<WarmRequest>, shared_catalogs: SharedCatalogs) -> Self {
         Self {
             owner: Some(owner),
+            shared_catalogs,
             ..Default::default()
         }
+    }
+    pub(crate) fn with_catalogs(shared_catalogs: SharedCatalogs) -> Self {
+        Self { shared_catalogs, ..Default::default() }
     }
     pub fn warm(
         &mut self,
@@ -145,6 +151,14 @@ impl Sessions {
         dir: &crate::db::VirtualDir,
     ) -> Result<(), VmError> {
         self.ensure_runtime(engine, dir)
+    }
+    pub(crate) fn warm_shared(
+        &mut self,
+        engine: std::sync::Arc<crate::db::Db4Engine>,
+        dir: &crate::db::VirtualDir,
+    ) -> Result<std::sync::Arc<ks::runtime::shared_state::Globals>, String> {
+        self.ensure_runtime(engine, dir).map_err(|e| e.0)?;
+        Ok(self.runtimes[&dir.path].shared_startup())
     }
     pub fn scheduled(&self) -> Vec<String> {
         self.runtimes
@@ -432,11 +446,24 @@ impl Sessions {
             if self.runtimes.len() + self.failures.len() >= 32 {
                 return Err(VmError("KS catalog context limit (32)".into()));
             }
-            if let Some(owner) = &self.owner {
+            let ready = self.shared_catalogs.read()
+                .map_err(|_| VmError("KS catalog state poisoned".into()))?.get(&dir.path).cloned();
+            let globals = if ready.is_some() { ready } else if let Some(owner) = &self.owner {
+                let (reply, receive) = std::sync::mpsc::channel();
                 owner
-                    .try_send(dir.clone())
+                    .try_send(WarmRequest { dir: dir.clone(), reply })
                     .map_err(|_| VmError("Catalog owner unavailable".into()))?;
-            }
+                // One initialization barrier, never a lock around HTTP work.
+                // Replica startup must not replace the owner's live counters.
+                Some(loop {
+                    crate::execution::check().map_err(VmError)?;
+                    match receive.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(result) => break result.map_err(VmError)?,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => return Err(VmError("Catalog owner unavailable".into())),
+                    }
+                })
+            } else { None };
             let mut runtime =
                 match create_runtime_mode(engine.clone(), dir.clone(), self.owner.is_some()) {
                     Ok(r) => r,
@@ -450,6 +477,11 @@ impl Sessions {
                 };
             if self.owner.is_some() {
                 runtime.make_http_replica();
+            }
+            let globals = runtime.share_startup(globals).map_err(VmError)?;
+            if self.owner.is_none() {
+                self.shared_catalogs.write().map_err(|_| VmError("KS catalog state poisoned".into()))?
+                    .insert(dir.path.clone(), globals);
             }
             // Failed startup never activates its pending At tasks.
             self.runtimes.insert(dir.path.clone(), runtime);
@@ -467,74 +499,43 @@ impl Sessions {
         object: &str,
     ) -> Result<Vec<u8>, VmError> {
         let runtime = self.runtimes.get_mut(&dir.path).unwrap();
-        if record.code().is_some() && record.source().is_none_or(|s| s.is_empty())
-        {
-            let ast = ks::compiled::parse(
-                record
-                    .code()
-                    .ok_or_else(|| VmError("compiled script missing".into()))?,
-            )
-            .map_err(VmError)?;
-            let rendered = runtime.render(&ast);
-            runtime.finish_function_profile();
-            let html = rendered.map_err(|e| VmError(format!("{object}: {e}")))?;
-            // Compiled forms use the same Output/copyTo protocol as source
-            // forms. Their response may be HTML buffered in a VirtualText,
-            // or arbitrary bytes; render() alone returns only the text channel.
-            if let Some(bytes) = runtime.take_binary_output() {
-                return Ok(bytes);
-            }
-            let html = crate::classifier_html::adapt(html, object);
-            let html = if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") { crate::runtime_logs::admin_html(html, object) } else { html };
-            let (bytes, _, bad) = encoding_rs::WINDOWS_1251.encode(&html);
-            if bad {
-                return Err(VmError(
-                    "compiled output cannot be encoded as Windows-1251".into(),
-                ));
-            }
-            return Ok(bytes.into_owned());
-        }
         // Work size is determined by the connected court database. Ordinary
         // requests, cascades and reports have no instruction-count quota.
-        let source = record
-            .source()
-            .ok_or_else(|| VmError(format!("{object}: compiled execution required")))?;
-        let mut source = decode(source);
-        source = ks::source_compat::request_source(object, &source).into_owned();
-        if object == "StatOtchet221" {
-            // The shipped section-2 query for condition 26 contains one unmatched ')'.
-            // Correct the source expression before executing the same report logic.
-            source = source.replace(
-                "getColPage2(ascVid, '', '\"Отказано б\" '+sBetween +   \n\t\t') AND",
-                "getColPage2(ascVid, '', '\"Отказано б\" '+sBetween +   \n\t\t' AND",
-            );
-        }
-        if object == "classifforispr" {
-            // The SQL generated by linked search can contain literal line
-            // breaks. Its hash key is embedded in a JS string by legacy KS.
-            // Base64 is a stable, JS-safe representation of that same key.
-            source = regex::Regex::new(r"var sIdRequest\s*=.*?;").unwrap()
-                .replace(&source, "var sIdRequest = ToBase64(requesttext ? requesttext : area + attr + nattr + context);")
-                .into_owned();
-        }
-        if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") && object == "bar" {
-            source = source.replace("<A HREF=\" %pPath() title\"", "<A HREF=\" %pPath() status\" TARGET=\"target\">СОСТОЯНИЕ</A><BR>\n<A HREF=\" %pPath() title\"");
-        }
-        // The legacy version is retained for KS feature detection. System information
-        // must identify this executable, not the emulated 32-bit API version.
-        if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") && object == "title" {
-            source = source.replace("Application.Version", "Application.RuntimeVersion");
-            source = source
-                .replace(
-                    "var localHost = new INetAddr();",
-                    "var localHost = [Application.RuntimeListenAddress];",
-                )
-                .replace("IP-адрес:", "Адрес HTTP-сервера:")
-                .replace("pPath() cookies", "pPath() status");
-        }
-        let ast = runtime
-            .parse_cached_named(&source, &format!("{}/{}", dir.mapped_to, object))
-            .map_err(|e| VmError(e.to_string()))?;
+        let ast = runtime.record_program(record, 3, &format!("{}/{}", dir.mapped_to, object), |source| {
+            let mut source = ks::source_compat::request_source(object, source).into_owned();
+            if object == "StatOtchet221" {
+                // The shipped section-2 query for condition 26 contains one unmatched ')'.
+                // Correct the source expression before executing the same report logic.
+                source = source.replace(
+                    "getColPage2(ascVid, '', '\"Отказано б\" '+sBetween +   \n\t\t') AND",
+                    "getColPage2(ascVid, '', '\"Отказано б\" '+sBetween +   \n\t\t' AND",
+                );
+            }
+            if object == "classifforispr" {
+                // The SQL generated by linked search can contain literal line
+                // breaks. Its hash key is embedded in a JS string by legacy KS.
+                // Base64 is a stable, JS-safe representation of that same key.
+                source = regex::Regex::new(r"var sIdRequest\s*=.*?;").unwrap()
+                    .replace(&source, "var sIdRequest = ToBase64(requesttext ? requesttext : area + attr + nattr + context);")
+                    .into_owned();
+            }
+            if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") && object == "bar" {
+                source = source.replace("<A HREF=\" %pPath() title\"", "<A HREF=\" %pPath() status\" TARGET=\"target\">СОСТОЯНИЕ</A><BR>\n<A HREF=\" %pPath() title\"");
+            }
+            // The legacy version is retained for KS feature detection. System information
+            // must identify this executable, not the emulated 32-bit API version.
+            if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") && object == "title" {
+                source = source.replace("Application.Version", "Application.RuntimeVersion");
+                source = source
+                    .replace(
+                        "var localHost = new INetAddr();",
+                        "var localHost = [Application.RuntimeListenAddress];",
+                    )
+                    .replace("IP-адрес:", "Адрес HTTP-сервера:")
+                    .replace("pPath() cookies", "pPath() status");
+            }
+            source
+        }).map_err(VmError)?.ok_or_else(|| VmError(format!("{object}: executable attribute missing")))?;
         let rendered = runtime.render(&ast);
         // Failed reports must not leak their timings into the next request.
         runtime.finish_function_profile();

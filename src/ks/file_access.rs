@@ -5,15 +5,30 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug)]
 pub(super) struct WriteFile {
     pub name: String,
-    pub charset: RefCell<String>,
-    pub file: Rc<RefCell<Option<std::fs::File>>>,
+    pub charset: crate::ks::shared_cell::Cell<String>,
+    pub file: crate::ks::shared_cell::Cell<Option<std::fs::File>>,
     log_path: Option<PathBuf>,
-    generation: std::cell::Cell<u64>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(test)]
 mod log_tests {
     use super::*;
+    #[test]
+    fn writable_file_reads_preserve_cursor_and_line_endings() {
+        let path=std::env::temp_dir().join(format!("codex-file-read-{}",std::process::id()));
+        let mut file=std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        use std::io::{Write,Seek,SeekFrom};
+        file.write_all(b"one\r\ntwo\nlast").unwrap();file.seek(SeekFrom::Start(0)).unwrap();
+        assert_eq!(WriteFile::read(&mut file,"readLine",&[],false).unwrap().text(),"one");
+        assert_eq!(file.stream_position().unwrap(),5);
+        assert_eq!(WriteFile::read(&mut file,"readByte",&[],false).unwrap().number().unwrap(),116.0);
+        assert_eq!(WriteFile::read(&mut file,"readLine",&[],false).unwrap().text(),"wo");
+        assert_eq!(WriteFile::read(&mut file,"read",&[Value::integer(100)],false).unwrap().text(),"last");
+        assert!(matches!(WriteFile::read(&mut file,"readLine",&[],false).unwrap(),Value::Null));
+        assert_eq!(WriteFile::read(&mut file,"readByte",&[],false).unwrap().number().unwrap(),-1.0);
+        drop(file);std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn xml_writer_can_append_fields_before_the_closing_root() {
         let path=std::env::temp_dir().join(format!("codex-xml-seek-{}",std::process::id()));
@@ -56,18 +71,47 @@ mod log_tests {
     }
 }
 impl WriteFile {
-    fn new(name: &str, file: std::fs::File) -> Rc<Self> {
-        Rc::new(Self { name: name.into(), charset: RefCell::new("windows-1251".into()), file: Rc::new(RefCell::new(Some(file))), log_path: None, generation: std::cell::Cell::new(0) })
+    pub(super) fn read(file:&mut std::fs::File,method:&str,args:&[Value],utf8:bool)->Result<Value,Fault> {
+        use std::io::{BufRead,Read,Seek,SeekFrom};
+        let mut bytes=Vec::new();
+        if method=="readLine" {
+            if !args.is_empty(){return Err("readLine expects no arguments".into());}
+            let start=file.stream_position().map_err(|e|e.to_string())?;
+            let input=Read::take(&mut *file,16*1024*1024+1);
+            std::io::BufReader::new(input).read_until(b'\n',&mut bytes).map_err(|e|e.to_string())?;
+            // BufReader may have prefetched the next line; retain the native cursor.
+            file.seek(SeekFrom::Start(start+bytes.len() as u64)).map_err(|e|e.to_string())?;
+            if bytes.len()>16*1024*1024{return Err("file line size limit".into());}
+            if bytes.is_empty(){return Ok(Value::Null);}
+            if bytes.last()==Some(&b'\n'){bytes.pop();}
+            if bytes.last()==Some(&b'\r'){bytes.pop();}
+        } else {
+            let count=if method=="readByte" {
+                if !args.is_empty(){return Err("readByte expects no arguments".into());}1
+            } else {
+                let [count]=args else {return Err("read requires a byte count".into());};
+                let n=count.number()?;
+                if !n.is_finite()||n<0.0||n.fract()!=0.0||n>16.0*1024.0*1024.0{return Err("invalid file read size".into());}
+                n as u64
+            };
+            Read::take(&mut *file,count).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+            if method=="readByte" {return Ok(Value::integer(bytes.first().map(|b|*b as i64).unwrap_or(-1)));}
+        }
+        let text=if utf8 {String::from_utf8(bytes).map_err(|_|"invalid UTF-8 file")?} else {crate::db::decode(&bytes)};
+        Ok(Value::String(text.into()))
     }
-    fn log(name: &str, path: PathBuf, file: std::fs::File) -> Rc<Self> {
-        Rc::new(Self { name: name.into(), charset: RefCell::new("windows-1251".into()), file: Rc::new(RefCell::new(Some(file))), log_path: Some(path), generation: std::cell::Cell::new(crate::runtime_logs::generation()) })
+    fn new(name: &str, file: std::fs::File) -> Arc<Self> {
+        Arc::new(Self { name: name.into(), charset: crate::ks::shared_cell::Cell::new("windows-1251".into()), file: crate::ks::shared_cell::Cell::new(Some(file)), log_path: None, generation: std::sync::atomic::AtomicU64::new(0) })
+    }
+    fn log(name: &str, path: PathBuf, file: std::fs::File) -> Arc<Self> {
+        Arc::new(Self { name: name.into(), charset: crate::ks::shared_cell::Cell::new("windows-1251".into()), file: crate::ks::shared_cell::Cell::new(Some(file)), log_path: Some(path), generation: std::sync::atomic::AtomicU64::new(crate::runtime_logs::generation()) })
     }
     pub fn lock_log(&self) -> Result<Option<std::sync::MutexGuard<'static, ()>>, String> {
         let Some(path) = &self.log_path else { return Ok(None) };
         let guard = crate::runtime_logs::write_guard();
-        if self.generation.get() != crate::runtime_logs::generation() && self.file.borrow().is_some() {
+        if self.generation.load(std::sync::atomic::Ordering::Relaxed) != crate::runtime_logs::generation() && self.file.borrow().is_some() {
             *self.file.borrow_mut() = Some(std::fs::OpenOptions::new().read(true).append(true).create(true).open(path).map_err(|e|e.to_string())?);
-            self.generation.set(crate::runtime_logs::generation());
+            self.generation.store(crate::runtime_logs::generation(), std::sync::atomic::Ordering::Relaxed);
         }
         Ok(Some(guard))
     }
@@ -77,12 +121,27 @@ impl WriteFile {
 #[derive(Debug)]
 pub(super) struct ReadFile {
     pub path: PathBuf,
-    pub charset: RefCell<String>,
-    pub stream: RefCell<Option<Rc<RefCell<InputStream>>>>,
+    pub properties: super::Object,
 }
 impl ReadFile {
     pub fn new(path: PathBuf) -> Rc<Self> {
-        Rc::new(Self { path, charset: RefCell::new("windows-1251".into()), stream: RefCell::new(None) })
+        Rc::new(Self {path,properties:Rc::new(RefCell::new(std::collections::HashMap::from([
+            ("CharSet".into(),Value::String("windows-1251".into())),
+            ("\0stream".into(),Value::Null),
+        ])))})
+    }
+    pub fn charset(&self)->Result<String,Fault> {
+        super::shared_graph::refresh(&self.properties)?;
+        Ok(self.properties.borrow().get("CharSet").map(Value::text).unwrap_or_else(||"windows-1251".into()))
+    }
+    pub fn stream(&self)->Result<Option<Rc<InputStream>>,Fault> {
+        super::shared_graph::refresh(&self.properties)?;
+        Ok(match self.properties.borrow().get("\0stream") {Some(Value::ReadStream(s))=>Some(s.clone()),_=>None})
+    }
+    pub fn set(&self,key:&str,value:Value)->Result<(),Fault> {
+        let change=super::shared_graph::Mutation::begin(Some(&self.properties),Some(key.into()))?;
+        self.properties.borrow_mut().insert(key.into(),value);
+        change.finish(Ok(()))
     }
 }
 
@@ -90,7 +149,7 @@ fn script_io(operation: &str, path: &Path, error: std::io::Error) -> Fault {
     Fault::Script(Value::String(format!(
         "{operation} {}: {error}",
         path.display()
-    )))
+    ).into()))
 }
 
 // Match paths before touching the source filesystem: data/log and its parents
@@ -360,12 +419,6 @@ impl Runtime<'_> {
                         return Ok(Value::File(ReadFile::new(destination)));
                     }
                 }
-                if !relative
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("log"))
-                {
-                    return Err(format!("log File supports only .log files: {name}").into());
-                }
                 let file = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -395,7 +448,7 @@ impl Runtime<'_> {
                 "File outside data root: resolved={}, root={}",
                 path.display(),
                 root.display()
-            ))));
+            ).into())));
         }
         Ok(Value::File(ReadFile::new(path)))
     }
@@ -454,12 +507,6 @@ impl Runtime<'_> {
             "MkDir" => std::fs::create_dir(&destination),
             "RmDir" => std::fs::remove_dir(&destination),
             "Unlink" => {
-                if !relative
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("log"))
-                {
-                    return Err(format!("Unlink is only supported for .log files: {name}").into());
-                }
                 std::fs::remove_file(&destination)
             }
             _ => unreachable!(),

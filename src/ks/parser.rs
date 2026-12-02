@@ -1,4 +1,4 @@
-use std::{fmt, rc::Rc};
+use std::{fmt, sync::Arc};
 #[derive(Debug, Clone)]
 pub struct Error {
     pub offset: usize,
@@ -38,7 +38,7 @@ pub enum Expr {
     Member(Box<Expr>, Box<Expr>),
     Array(Vec<Expr>),
     Object(Vec<(String, Expr)>),
-    Function(Option<String>, Vec<String>, Rc<Vec<Stmt>>, bool),
+    Function(Option<String>, Vec<String>, Arc<Vec<Stmt>>, bool),
 }
 #[derive(Debug, Clone)]
 pub enum Part {
@@ -53,7 +53,7 @@ pub struct Source {
 }
 #[derive(Debug, Clone)]
 pub struct SourceSpan {
-    pub source: Rc<Source>,
+    pub source: Arc<Source>,
     pub start: usize,
     pub focus_end: usize,
     pub end: usize,
@@ -61,13 +61,13 @@ pub struct SourceSpan {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Located(SourceSpan, Box<Stmt>),
-    Compiled(Rc<super::compiled::Program>, usize),
+    Compiled(Arc<super::compiled::Program>, usize),
     With(Expr, Box<Stmt>),
     Empty,
     Expression(Expr),
     Block(Vec<Stmt>),
     Var(Vec<(String, Option<Expr>)>),
-    Function(String, Vec<String>, Rc<Vec<Stmt>>),
+    Function(String, Vec<String>, Arc<Vec<Stmt>>),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     While(Expr, Box<Stmt>),
     Do(Box<Stmt>, Expr),
@@ -370,7 +370,7 @@ fn lex(s: &str) -> Result<Vec<Token>, Error> {
 }
 pub struct Parser {
     source: String,
-    diagnostic_source: Option<Rc<Source>>,
+    diagnostic_source: Option<Arc<Source>>,
     tokens: Vec<Token>,
     at: usize,
     depth: usize,
@@ -617,7 +617,7 @@ impl Parser {
         if self.eat("function") {
             let n = self.name()?;
             let (a, b) = self.params_body()?;
-            return Ok(Stmt::Function(n, a, Rc::new(b)));
+            return Ok(Stmt::Function(n, a, Arc::new(b)));
         }
         if self.is("var") || self.is("const") {
             let v = self.vars()?;
@@ -805,7 +805,7 @@ impl Parser {
                     Some(self.name()?)
                 };
                 let (a, b) = self.params_body()?;
-                Expr::Function(name, a, Rc::new(b), self.variable_initializer)
+                Expr::Function(name, a, Arc::new(b), self.variable_initializer)
             }
             Kind::Word(s) if s == "synchronized" => {
                 self.want("function")?;
@@ -818,7 +818,7 @@ impl Parser {
                 Expr::Function(
                     name,
                     a,
-                    Rc::new(vec![Stmt::Synchronized(Box::new(Stmt::Block(b)))]),
+                    Arc::new(vec![Stmt::Synchronized(Box::new(Stmt::Block(b)))]),
                     self.variable_initializer,
                 )
             }
@@ -988,7 +988,7 @@ impl Parser {
 // whitespace also terminates it (users.dbs groups/users end %help with CRLF).
 // ` %expr ` or ` %(expression) `. The delimiter spaces are consumed.
 // Confirmed against original /20a/: un-delimited %(this.border_color); is literal.
-fn template(s: &str, origin: Option<(&Rc<Source>, usize)>) -> Result<Vec<Part>, Error> {
+fn template(s: &str, origin: Option<(&Arc<Source>, usize)>) -> Result<Vec<Part>, Error> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut p = 0;
@@ -1089,7 +1089,7 @@ pub fn parse_named(s: &str, name: &str) -> Result<Vec<Stmt>, Error> {
         return Err(Error { offset: 0, message: "source limit 2 MiB".into() });
     }
     let mut parser = Parser::new(s)?;
-    parser.diagnostic_source = Some(Rc::new(Source { name: name.into(), text: s.into() }));
+    parser.diagnostic_source = Some(Arc::new(Source { name: name.into(), text: s.into() }));
     parser.list("").map(lift_declarations)
 }
 
@@ -1112,14 +1112,14 @@ fn lift_declarations(mut body: Vec<Stmt>) -> Vec<Stmt> {
             }
             Expr::Array(items) => for item in items { expression(item, declarations); },
             Expr::Object(items) => for (_, item) in items { expression(item, declarations); },
-            Expr::Function(_, _, body, _) => statements(Rc::<Vec<Stmt>>::make_mut(body), declarations),
+            Expr::Function(_, _, body, _) => statements(Arc::<Vec<Stmt>>::make_mut(body), declarations),
             Expr::Name(_) | Expr::String(_) | Expr::Regex(..) | Expr::Number(_) => {}
         }
     }
     fn declaration_body(s: &mut Stmt, declarations: &mut Vec<Stmt>) {
         match s {
             Stmt::Located(_, s) | Stmt::Synchronized(s) => declaration_body(s, declarations),
-            Stmt::Function(_, _, body) => statements(Rc::<Vec<Stmt>>::make_mut(body), declarations),
+            Stmt::Function(_, _, body) => statements(Arc::<Vec<Stmt>>::make_mut(body), declarations),
             _ => unreachable!(),
         }
     }

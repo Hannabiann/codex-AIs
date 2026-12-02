@@ -25,7 +25,7 @@ impl Runtime<'_> {
             let (scope, area, ids) = rows.list_snapshot()?;
             // SQL already imposed the requested order. An empty order vector
             // here would make the HTML writer sort the result again by name.
-            Ok(Value::List(Rc::new(RefCell::new(RecordList {
+            Ok(Value::List(Rc::new(super::super::shared_cell::LocalCell::new(RecordList {
                 scope,
                 area,
                 order: Some(vec![u16::MAX]),
@@ -81,7 +81,7 @@ impl Runtime<'_> {
                 }
             }
         }
-        Ok(Value::List(Rc::new(RefCell::new(RecordList {
+        Ok(Value::List(Rc::new(super::super::shared_cell::LocalCell::new(RecordList {
             scope,
             area: definition.reference,
             order: None,
@@ -100,7 +100,7 @@ impl Runtime<'_> {
         };
         let value = field
             .borrow()
-            .parts
+            .parts()?
             .iter()
             .filter_map(|part| part.borrow().get("List").cloned())
             .nth(index)
@@ -119,7 +119,7 @@ impl Runtime<'_> {
             query_all: false,
             ids: ListIds::new(Some(self.list_ids(&list)?)),
         };
-        Ok(Value::List(Rc::new(RefCell::new(copy))))
+        Ok(Value::List(Rc::new(super::super::shared_cell::LocalCell::new(copy))))
     }
     pub(super) fn capture_form_list(
         &mut self,
@@ -211,7 +211,7 @@ impl Runtime<'_> {
         }
         // The writer may sort, but must not mutate a list shared with a form
         // function, another tab or an export in the same request.
-        let copy = Rc::new(RefCell::new(RecordList {
+        let copy = Rc::new(super::super::shared_cell::LocalCell::new(RecordList {
             scope: list.scope,
             area: list.area,
             order: list.order.clone(),
@@ -295,7 +295,7 @@ impl Runtime<'_> {
             let query = self.member(request, "QueryArgs".into())?.text();
             let input = self.get("INPUT")?.text();
             let args = format!("{query}&{input}");
-            let Value::Object(raw) = super::packing_vars::construct(&[Value::String(args)])? else {
+            let Value::Object(raw) = super::packing_vars::construct(&[Value::String(args.into())])? else {
                 unreachable!()
             };
             if !self.request_parameters.is_empty() {
@@ -357,10 +357,10 @@ impl Runtime<'_> {
                 };
                 {
                     let mut p = params.borrow_mut();
-                    p.insert("listid".into(), Value::String(list_id.clone()));
+                    p.insert("listid".into(), Value::String(list_id.clone().into()));
                     p.insert(
                         "listpos".into(),
-                        Value::String(format!("{}{nav_index}", if reverse { "-" } else { "" })),
+                        Value::String(format!("{}{nav_index}", if reverse { "-" } else { "" }).into()),
                     );
                     p.insert("lsz".into(), Value::numeric(count as f64));
                 }
@@ -369,7 +369,7 @@ impl Runtime<'_> {
                 let packed = self
                     .call_host(
                         escape,
-                        vec![Value::String(packed_params)],
+                        vec![Value::String(packed_params.into())],
                         None,
                         "escape".into(),
                     )?

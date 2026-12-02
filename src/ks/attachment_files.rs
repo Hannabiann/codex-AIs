@@ -124,10 +124,10 @@ impl Runtime<'_> {
             }
         }
         let path = resolved(&path).map_err(|e| {
-            Fault::Script(Value::String(format!("Attachment path {}: {e}", path.display())))
+            Fault::Script(Value::String(format!("Attachment path {}: {e}", path.display()).into()))
         })?;
         let data = data.canonicalize().map_err(|e| {
-            Fault::Script(Value::String(format!("Attachment data root {}: {e}", data.display())))
+            Fault::Script(Value::String(format!("Attachment data root {}: {e}", data.display()).into()))
         })?;
         for root in self.attachment_roots()? {
             // A stale optional repository must not break unrelated File probes.
@@ -205,7 +205,7 @@ impl Runtime<'_> {
                         #[cfg(unix)] std::fs::File::open(&target).and_then(|f|f.sync_all()).map_err(|e|e.to_string())?;
                         Ok(())
                     })();
-                    if let Err(e)=result { let _=std::fs::remove_file(&temporary); return Err(Fault::Script(Value::String(e))); }
+                    if let Err(e)=result { let _=std::fs::remove_file(&temporary); return Err(Fault::Script(Value::String(e.into()))); }
                 }
             }
             ("rmdir", [_, name]) => { std::fs::remove_dir(get(name)?).map_err(|e|e.to_string())?; }

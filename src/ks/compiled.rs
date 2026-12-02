@@ -1,6 +1,6 @@
 //! Decoder for compiled KS records. Templates stay in the mounted database.
 use super::parser::Stmt;
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub struct Instruction {
@@ -156,7 +156,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
         positions.insert(at, instructions.len());
         instructions.push(i);
     }
-    let program = Rc::new(Program {
+    let program = Arc::new(Program {
         instructions,
         positions,
     });
@@ -178,7 +178,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
         let function = Stmt::Function(
             i.text.clone(),
             params,
-            Rc::new(vec![Stmt::Compiled(program.clone(), body)]),
+            Arc::new(vec![Stmt::Compiled(program.clone(), body)]),
         );
         ast.push(if i.op == 0x37 { Stmt::Synchronized(Box::new(function)) } else { function });
     }
