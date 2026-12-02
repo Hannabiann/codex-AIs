@@ -28,8 +28,35 @@ pub(super) struct Tab {
 }
 #[derive(Debug, Default)]
 pub(super) struct RichText {
-    pub parts: Vec<Object>,
+    pub(super) parts: Vec<Object>,
     pub report: bool,
+    pub shared: Option<Object>,
+}
+impl RichText {
+    pub fn share(&mut self)->Object {
+        self.shared.get_or_insert_with(|| {
+            let length=self.parts.len();let mut map:HashMap<String,Value>=std::mem::take(&mut self.parts).into_iter().enumerate().map(|(i,p)|(i.to_string(),Value::Object(p))).collect();
+            map.insert("length".into(),Value::integer(length as i64));Rc::new(RefCell::new(map))
+        }).clone()
+    }
+    pub fn local_parts(&self)->Vec<Object> { self.shared.clone().into_iter().chain(self.parts.iter().cloned()).collect() }
+    pub fn len(&self)->Result<usize,Fault> {
+        if let Some(o)=&self.shared {super::shared_graph::refresh(o)?;Ok(o.borrow().get("length").map(Value::number).transpose()?.unwrap_or(0.0) as usize)}else{Ok(self.parts.len())}
+    }
+    pub fn at(&self,index:usize)->Result<Option<Object>,Fault> {
+        if let Some(o)=&self.shared {super::shared_graph::refresh(o)?;Ok(match o.borrow().get(&index.to_string()){Some(Value::Object(p))=>Some(p.clone()),_=>None})}else{Ok(self.parts.get(index).cloned())}
+    }
+    pub fn parts(&self)->Result<Vec<Object>,Fault> {
+        if let Some(o)=&self.shared {super::shared_graph::refresh(o)?;let p=o.borrow();let n=p.get("length").map(Value::number).transpose()?.unwrap_or(0.0) as usize;Ok((0..n).filter_map(|i|match p.get(&i.to_string()){Some(Value::Object(p))=>Some(p.clone()),_=>None}).collect())}else{Ok(self.parts.clone())}
+    }
+    pub fn push(field: &Rc<RefCell<Self>>,part:Object)->Result<(),Fault> {
+        let shared = field.borrow().shared.clone();
+        if let Some(o)=&shared {
+            let change=super::shared_graph::Mutation::begin(Some(o),None)?;
+            {let mut p=o.borrow_mut();let n=p.get("length").map(Value::number).transpose()?.unwrap_or(0.0) as usize;p.insert(n.to_string(),Value::Object(part));p.insert("length".into(),Value::integer(n as i64+1));}
+            change.finish(Ok(()))
+        }else{field.borrow_mut().parts.push(part);Ok(())}
+    }
 }
 #[derive(Debug)]
 enum Part {
@@ -235,7 +262,7 @@ impl Runtime<'_> {
             }
             fields.insert(
                 "documentArea".into(),
-                object([("propertiesWords".into(), Value::String(String::new()))]),
+                object([("propertiesWords".into(), Value::String(String::new().into()))]),
             );
             let styles = super::report_rtf::styles();
             *self.rtf_styles.borrow_mut() = Some(styles.clone());
@@ -359,7 +386,7 @@ impl Runtime<'_> {
                         };
                         let field = match &values[0] {
                             Value::StoredField(f) => f.clone(),
-                            Value::WritableField(f) => f.snapshot()?,
+                            Value::WritableField(f) => std::sync::Arc::new(f.snapshot()?),
                             _ => return Err("RTF export requires a stored text field".into()),
                         };
                         let bytes = crate::rich_text::rtf(field.data(), &page)?;
@@ -373,7 +400,7 @@ impl Runtime<'_> {
                         let print = self.member(stream.clone(), "Print".into())?;
                         self.call_host(
                             print,
-                            vec![Value::String(html)],
+                            vec![Value::String(html.into())],
                             Some(stream),
                             "Print".into(),
                         )?;
@@ -445,13 +472,14 @@ impl Runtime<'_> {
             .ok_or_else(|| "FormDoc: default form missing".into())
     }
     fn try_make_form(&mut self, args: Vec<Value>) -> Result<Option<Value>, Fault> {
-        let Some(Value::Document(oid, scope)) = args.first().cloned() else {
+        let Some(Value::Document(oid, scope, props)) = args.first().cloned() else {
             return Err("FormDoc expects a document".into());
         };
+        self.document_vars.borrow_mut().insert((scope, oid), props.clone());
         let form_started = std::time::Instant::now();
         let record = self.read_document(oid, scope)?;
         let mut selected = None;
-        if let Some(Value::Document(id, _)) = args.get(2) {
+        if let Some(Value::Document(id, _, _)) = args.get(2) {
             selected = Some(*id);
         } else {
             // Native FormDoc resolves the stored form link with link checking,
@@ -523,7 +551,7 @@ impl Runtime<'_> {
         {
             self.execute_code(
                 &crate::db::decode(crate::document::bytes(script)?),
-                Some(Value::Document(oid, scope)),
+                Some(Value::Document(oid, scope, props.clone())),
             )?;
         }
         let form_executed = std::time::Instant::now();
@@ -625,10 +653,10 @@ impl Runtime<'_> {
             entry.2 += elapsed;
         }
         Ok(Some(object([
-            ("doc".into(), Value::Document(oid, scope)),
+            ("doc".into(), Value::Document(oid, scope, props.clone())),
             (
                 "abstract".into(),
-                Value::DocumentMethod(oid, scope, "\0abstract".into()),
+                Value::DocumentMethod(oid, scope, "\0abstract".into(), props.clone()),
             ),
             ("\0definition".into(), Value::numeric(form_oid as f64)),
             ("holder".into(), array(tabs)),
@@ -665,7 +693,7 @@ impl Runtime<'_> {
                     .insert("_is_html".into(), Value::Bool(false));
             }
         }
-        let result = self.invoke(f, args, Some(Value::Document(oid, scope)), name.into());
+        let result = self.invoke(f, args, Some(Value::Document(oid, scope, object)), name.into());
         if std::env::var_os("KODEKS_TRACE").is_some_and(|v| v == "1") {
             if let Err(e) = &result {
                 eprintln!("Form function {name} document {oid}: {e:?}");
@@ -708,17 +736,17 @@ impl Runtime<'_> {
             for (index, list) in lists.unwrap().into_iter().enumerate() {
                 let marker = format!("<!--codex-form-list:{index}-->");
                 let (before, after) = rest.split_once(&marker).ok_or("Form list marker missing")?;
-                field.borrow_mut().parts.push(Rc::new(RefCell::new(HashMap::from([
+                RichText::push(&field, Rc::new(RefCell::new(HashMap::from([
                     ("\0html".into(), Value::String(before.into())),
-                ]))));
-                field.borrow_mut().parts.push(Rc::new(RefCell::new(HashMap::from([
+                ]))))?;
+                RichText::push(&field, Rc::new(RefCell::new(HashMap::from([
                     ("List".into(), list),
-                ]))));
+                ]))))?;
                 rest = after;
             }
-            field.borrow_mut().parts.push(Rc::new(RefCell::new(HashMap::from([
+            RichText::push(&field, Rc::new(RefCell::new(HashMap::from([
                 ("\0html".into(), Value::String(rest.into())),
-            ]))));
+            ]))))?;
         }
         let value = Value::RichField(field);
         self.form_fields.borrow_mut().insert(key, value.clone());
@@ -729,7 +757,7 @@ impl Runtime<'_> {
     }
     pub(super) fn form_field_is_empty(&mut self, field: &Value) -> Result<bool, Fault> {
         if let Value::RichField(text) = field {
-            for part in &text.borrow().parts {
+            for part in &text.borrow().parts()? {
                 if let Some(Value::List(list)) = part.borrow().get("List") {
                     if self.list_len(&list.borrow())? != 0 {
                         // Tab visibility needs existence, not annotations for
@@ -744,7 +772,7 @@ impl Runtime<'_> {
     fn rich_html_with_writer(&mut self, field: &Value, writer: Option<&Object>) -> Result<String, Fault> {
         match field {
             Value::RichField(text) => {
-                let parts = text.borrow().parts.clone();
+                let parts = text.borrow().parts()?;
                 let mut out = String::new();
                 let mut list_index = 0;
                 for part in parts {
@@ -843,7 +871,7 @@ impl Runtime<'_> {
             })
             .collect::<Vec<_>>();
         let result = (|| {
-            let Some(form) = self.try_make_form(vec![Value::Document(oid, scope)])? else {
+            let Some(form) = self.try_make_form(vec![self.document(oid, scope)])? else {
                 let r = self.read_document(oid, scope)?;
                 return Ok(r
                     .string(1)
@@ -1079,7 +1107,7 @@ impl Runtime<'_> {
                         query_all: false,
                         ids: super::record_list::ListIds::new(Some(ids)),
                     };
-                    (self.capture_form_list(Value::List(Rc::new(RefCell::new(list))), lists)?, has)
+                    (self.capture_form_list(Value::List(Rc::new(super::super::shared_cell::LocalCell::new(list))), lists)?, has)
                 }
                 Part::AutoList(area_id, attr, sort) => {
                     let ids = {
@@ -1112,7 +1140,7 @@ impl Runtime<'_> {
                         query_all: false,
                         ids: super::record_list::ListIds::new(Some(ids)),
                     };
-                    (self.capture_form_list(Value::List(Rc::new(RefCell::new(list))), lists)?, has)
+                    (self.capture_form_list(Value::List(Rc::new(super::super::shared_cell::LocalCell::new(list))), lists)?, has)
                 }
                 Part::ScriptList(name, sort) => {
                     let value = self.form_function(oid, scope, name, vec![])?;

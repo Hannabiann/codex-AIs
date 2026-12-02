@@ -7,6 +7,7 @@ pub mod runtime;
 pub(crate) mod source_compat;
 
 pub mod host;
+pub(crate) mod shared_cell;
 pub mod scheduler;
 
 pub mod date;

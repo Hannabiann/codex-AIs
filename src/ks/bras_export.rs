@@ -29,7 +29,7 @@ impl Runtime<'_> {
         };
         if *kind != 1.0 { return Ok(false); }
         if !matches!(
-            name.as_str(),
+            name.as_ref(),
             "Дата последнего успешного экспорта" | "Время последнего запуска"
         ) {
             return Ok(false);

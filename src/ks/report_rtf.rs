@@ -23,7 +23,7 @@ pub(super) fn styles() -> Value {
                                 .into(),
                         ),
                     ),
-                    ("additionalWords".into(), Value::String(String::new())),
+                    ("additionalWords".into(), Value::String(String::new().into())),
                     (
                         "font".into(),
                         doc::object(HashMap::from([

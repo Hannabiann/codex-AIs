@@ -1,7 +1,21 @@
 //! KS local-calendar dates. Local setters return this; UTC setters return zero.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Date {
     pub millis: f64,
+}
+/// Date has no thread-affine resources. A shared cell preserves mutations and
+/// aliases; read access takes a copy so comparing a date to itself cannot lock
+/// the same mutex twice.
+#[derive(Debug)]
+pub struct Cell { pub(crate) shared: std::sync::Arc<std::sync::Mutex<Date>> }
+pub type Handle = std::rc::Rc<Cell>;
+impl Cell {
+    pub fn borrow(&self) -> Date { *self.shared.lock().unwrap_or_else(|e|e.into_inner()) }
+    pub fn try_borrow(&self) -> Result<Date,()> { self.shared.try_lock().map(|v|*v).map_err(|_|()) }
+    pub fn borrow_mut(&self) -> std::sync::MutexGuard<'_,Date> {self.shared.lock().unwrap_or_else(|e|e.into_inner())}
+}
+impl Date {
+    pub fn handle(self) -> Handle { std::rc::Rc::new(Cell { shared: std::sync::Arc::new(std::sync::Mutex::new(self)) }) }
 }
 const DAY: i64 = 86_400_000;
 fn days(y: i64, m: i64, d: i64) -> i64 {

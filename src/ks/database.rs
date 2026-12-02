@@ -6,7 +6,40 @@ pub struct Volume {
     pub name: String,
     pub title: String,
     pub update: u16,
+    pub lease: Option<std::sync::Arc<VolumeLease>>,
 }
+#[derive(Debug)]
+pub struct VolumeLease {
+    pub id: u32,
+    pub scope: std::sync::Weak<std::sync::Mutex<SharedScope>>,
+}
+impl Drop for VolumeLease {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope.upgrade() {
+            if let Ok(mut scope) = scope.lock() {
+                scope.mounts.retain(|m| m.volume.id != self.id);
+                scope.revision = scope.revision.saturating_add(1);
+            }
+        }
+    }
+}
+/// A transferable mount table, not a borrowed engine or worker-local cursor.
+#[derive(Clone, Debug)]
+pub struct SharedMount {
+    pub volume: Volume,
+    pub key: String,
+    pub writable: bool,
+    pub schema: std::sync::Arc<Schema>,
+    pub lease: Option<std::sync::Weak<VolumeLease>>,
+}
+#[derive(Debug)]
+pub struct SharedScope {
+    pub id: u32,
+    pub root: std::path::PathBuf,
+    pub revision: u64,
+    pub mounts: Vec<SharedMount>,
+}
+pub type ScopeHandle = std::sync::Arc<std::sync::Mutex<SharedScope>>;
 pub struct ObjectPage {
     pub area: u16,
     pub ids: Vec<u32>,
@@ -24,6 +57,10 @@ impl From<String> for DeleteError {
     }
 }
 pub trait DatabaseHost {
+    fn export_scope(&self, _scope: u32) -> Option<ScopeHandle> { None }
+    fn import_scope(&mut self, _scope: &ScopeHandle) -> Result<(), String> {
+        Err("Shared DataBase context is not configured".into())
+    }
     /// Ordered reverse-reference closure for a read-only deletion preview.
     /// None preserves the stored KS implementation on unsupported hosts.
     fn deletion_preview(&self, _scope: u32, _oid: u32, _cascade: bool, _all: bool) -> Result<Option<Vec<u32>>, String> {
@@ -124,6 +161,11 @@ pub trait DatabaseHost {
         path: &str,
         flags: &[bool],
     ) -> Result<Volume, super::runtime::OpenError>;
+    /// Script-owned mounts follow the lifetime of the returned Volume.
+    /// Engine-owned mounts (authentication and catalog initialization) use open.
+    fn open_script(&mut self, scope:u32, path:&str, flags:&[bool]) -> Result<Volume, super::runtime::OpenError> {
+        self.open(scope, path, flags)
+    }
     fn remove(&mut self, scope: u32, volume: u32) -> Result<(), String>;
     fn volumes(&self, scope: u32) -> Result<Vec<Volume>, String>;
     fn schema(&self, scope: u32) -> Result<Schema, String>;

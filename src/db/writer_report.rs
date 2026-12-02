@@ -178,7 +178,7 @@ fn pinned<T>(
     };
     let key = path_key(path);
     if !view.contains(&key) {
-        return Err("Report volume outside the database root".into());
+        return Err(format!("Report volume outside the database root: path={key}; root={}", view.root));
     }
     ensure_recovered(path)?;
     let _publication = open_guard()?;

@@ -25,7 +25,7 @@ mod tests {
         runtime.xml_parse(Some(parser), &[]).unwrap();
         let Value::ReadStream(stream) = stream else { unreachable!() };
         assert_eq!(stream.borrow().charset, "utf-8");
-        assert_eq!(stream.borrow().position, stream.borrow().data.len());
+        {let s=stream.borrow();assert_eq!(s.position,s.data.len());}
         let stream = InputStream::value(b"<root/>");
         assert!(runtime.xml_sax_parser(&[stream.clone(),Value::Null]).is_ok());
         assert!(runtime.xml_sax_parser(&[stream.clone()]).is_ok());
@@ -220,14 +220,14 @@ impl Runtime<'_> {
         match value {
             Value::ReadStream(_)=>Ok(value.clone()),
             Value::File(file)=>{
-                if file.stream.borrow().is_none(){
+                if file.stream()?.is_none(){
                     let meta=std::fs::metadata(&file.path).map_err(|e|e.to_string())?;
                     if !meta.is_file()||meta.len()>64*1024*1024{return Err("XML input file size/type limit".into());}
                     let Value::ReadStream(stream)=InputStream::value(&std::fs::read(&file.path).map_err(|e|e.to_string())?) else{unreachable!()};
-                    stream.borrow_mut().charset=file.charset.borrow().clone();
-                    *file.stream.borrow_mut()=Some(stream);
+                    stream.borrow_mut().charset=file.charset()?;
+                    file.set("\0stream",Value::ReadStream(stream))?;
                 }
-                Ok(Value::ReadStream(file.stream.borrow().as_ref().unwrap().clone()))
+                Ok(Value::ReadStream(file.stream()?.unwrap()))
             },
             Value::LogFile(file)=>{
                 let mut handle=file.file.borrow_mut();let handle=handle.as_mut().ok_or("XML input file closed")?;
@@ -267,24 +267,24 @@ impl Runtime<'_> {
                 crate::db::decode(&s.data[s.position..])
             }
         };
-        let events = events_bounded(&source, self.exchange_xml_limit()).map_err(|e| Fault::Script(Value::String(e)))?;
+        let events = events_bounded(&source, self.exchange_xml_limit()).map_err(|e| Fault::Script(Value::String(e.into())))?;
         for event in events {
             self.tick()?;
             let (method, args) = match event {
                 Event::Start(n, attrs) => (
                     "StartElement",
                     vec![
-                        Value::String(n),
+                        Value::String(n.into()),
                         Value::Object(Rc::new(RefCell::new(
                             attrs
                                 .into_iter()
-                                .map(|(k, v)| (k, Value::String(v)))
+                                .map(|(k, v)| (k, Value::String(v.into())))
                                 .collect(),
                         ))),
                     ],
                 ),
-                Event::End(n) => ("EndElement", vec![Value::String(n)]),
-                Event::Text(s) => ("Characters", vec![Value::String(s)]),
+                Event::End(n) => ("EndElement", vec![Value::String(n.into())]),
+                Event::Text(s) => ("Characters", vec![Value::String(s.into())]),
             };
             let callback = parser.borrow().get(method).cloned();
             if let Some(Value::Function(f)) = callback {

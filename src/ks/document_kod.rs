@@ -57,8 +57,7 @@ impl Runtime<'_> {
                 if matches!(f.id, 1024 | 1100) && f.wire_type == 5 {
                     continue;
                 }
-                if crate::db::writer::kod::executable(record.area) && f.wire_type==8
-                    && matches!(f.value,crate::db::fields::Value::Binary{kind:Some(k),..} if k==f.id)
+                if crate::db::writer::kod::executable(record.area) && f.compiled_code(f.id).is_some()
                     && area.fields.get(&f.id).is_some_and(|d|d.kind==4) {continue;}
                 if !area
                     .fields
@@ -91,7 +90,7 @@ impl Runtime<'_> {
         draft.imported = true;
         stream.position = stream.data.len();
         self.kod_snapshot_loaded = true;
-        Ok(Value::EditDocument(Rc::new(RefCell::new(draft))))
+        Ok(Value::EditDocument(draft.handle()))
     }
 
     pub(super) fn import_kod_document(&self, args: &[Value]) -> Result<Value, Fault> {

@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "codex-ais"
-version = "0.35.0"
+version = "0.36.0"
 dependencies = [
  "crc32fast",
  "encoding_rs",
@@ -430,8 +430,6 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "oxml"
 version = "0.0.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "396a52ae51fc990e11a3333ec3ed6e218cfc9135595ff687e048d4643a48d1f1"
 
 [[package]]
 name = "pin-project-lite"

@@ -1,16 +1,44 @@
 //! KS SQL handles, independent result cursors and native getter conversions.
-use std::{cell::RefCell, rc::Rc};
+use std::sync::Arc;
+use super::shared_cell::SnapshotCell;
 #[derive(Clone, Debug)]
 pub enum Handle {
     Manager,
-    Connection(Rc<RefCell<Connection>>),
-    Statement(Rc<RefCell<Statement>>),
-    Rows(Rc<RefCell<Rows>>),
+    Connection(Arc<SnapshotCell<Connection>>),
+    Statement(Arc<SnapshotCell<Statement>>),
+    Rows(Arc<SnapshotCell<Rows>>),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Missing;
+    impl super::super::database::DatabaseHost for Missing {
+        fn create(&mut self)->Result<u32,String>{unreachable!()}
+        fn open(&mut self,_:u32,_:&str,_:&[bool])->Result<super::super::database::Volume,super::super::runtime::OpenError>{unreachable!()}
+        fn remove(&mut self,_:u32,_:u32)->Result<(),String>{unreachable!()}
+        fn volumes(&self,_:u32)->Result<Vec<super::super::database::Volume>,String>{Ok(vec![])}
+        fn schema(&self,_:u32)->Result<crate::db::schema::Schema,String>{Ok(Default::default())}
+        fn read(&self,_:u32,_:u32)->Result<Option<crate::db::fields::Record>,String>{Ok(None)}
+        fn attribute(&self,_:u32,_:u32,_:&str)->Result<u16,String>{unreachable!()}
+        fn query(&self,_:u32,_:&str)->Result<Vec<u32>,String>{unreachable!()}
+    }
+    #[test]
+    fn materialized_cursor_cannot_read_a_released_volume() {
+        let scope=Arc::new(std::sync::Mutex::new(super::super::database::SharedScope {
+            id:9,root:Default::default(),revision:1,mounts:vec![],
+        }));
+        let lease=Arc::new(super::super::database::VolumeLease {id:1,scope:Arc::downgrade(&scope)});
+        let c=Handle::Connection(Arc::new(SnapshotCell::new(Connection {closed:false,scope:9,shared_scope:Some(scope.clone())})));
+        let s=handle(c.call("prepareStatement", &[Arg::String("SELECT OID FROM fixture".into())], &query).unwrap());
+        s.call("execute", &[], &query).unwrap();
+        let r=handle(s.call("getResultSet", &[], &query).unwrap());
+        assert!(matches!(r.call_with_database("next", &[], &query, Some(&Missing)).unwrap(), ResultValue::Bool(true)));
+        drop(lease);
+        let Err(error)=r.call_with_database("getInt", &[Arg::Number(1.0)], &query, Some(&Missing)) else { panic!("released volume must fail"); };
+        assert_eq!(error_parts(&error),Some((603,"")));
+        assert_eq!(scope.lock().unwrap().revision,2);
+    }
     fn handle(value: ResultValue) -> Handle {
         match value { ResultValue::Handle(h) => h, _ => panic!("expected handle") }
     }
@@ -37,10 +65,10 @@ mod tests {
         let (c,s,r) = setup();
         let r2 = handle(s.call("getResultSet", &[], &query).unwrap());
         if let (Handle::Rows(a), Handle::Rows(b)) = (&r, &r2) {
-            assert!(!Rc::ptr_eq(a,b));
-            assert!(Rc::ptr_eq(&a.borrow().oids,&b.borrow().oids));
-            assert!(Rc::ptr_eq(&a.borrow().cells,&b.borrow().cells));
-            assert!(Rc::ptr_eq(&a.borrow().fulltext,&b.borrow().fulltext));
+            assert!(!Arc::ptr_eq(a,b));
+            assert!(Arc::ptr_eq(&a.borrow().oids,&b.borrow().oids));
+            assert!(Arc::ptr_eq(&a.borrow().cells,&b.borrow().cells));
+            assert!(Arc::ptr_eq(&a.borrow().fulltext,&b.borrow().fulltext));
         } else { panic!("expected rows"); }
         assert!(matches!(r.call("next", &[], &query).unwrap(), ResultValue::Bool(true)));
         assert!(matches!(r2.call("getObject", &[Arg::Number(3.0)], &query).unwrap(), ResultValue::Null));
@@ -76,6 +104,37 @@ mod tests {
     }
 }
 impl Handle {
+    fn connection(&self) -> Option<Arc<SnapshotCell<Connection>>> {
+        match self {
+            Self::Manager => None,
+            Self::Connection(c) => Some(c.clone()),
+            Self::Statement(s) => Some(s.borrow().connection),
+            Self::Rows(r) => Some(r.borrow().connection),
+        }
+    }
+    pub(crate) fn scope_handle(&self) -> Option<super::database::ScopeHandle> {
+        self.connection().and_then(|c| c.borrow().shared_scope)
+    }
+    pub(crate) fn bind_scope(&self, host: &dyn super::database::DatabaseHost) {
+        if let Some(c) = self.connection() {
+            let scope = c.borrow().scope;
+            if scope != 0 && c.borrow().shared_scope.is_none() {
+                c.borrow_mut().shared_scope = host.export_scope(scope);
+            }
+        }
+    }
+    pub(crate) fn transferable(&self) -> bool {
+        self.database_scope().is_none_or(|s| s == 0) || self.scope_handle().is_some()
+    }
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Manager, Self::Manager) => true,
+            (Self::Connection(a), Self::Connection(b)) => Arc::ptr_eq(a, b),
+            (Self::Statement(a), Self::Statement(b)) => Arc::ptr_eq(a, b),
+            (Self::Rows(a), Self::Rows(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
     pub(crate) fn bound_list(&self) -> Option<BoundList> {
         match self {Self::Statement(s)=>s.borrow().bound_list.clone(),_=>None}
     }
@@ -94,17 +153,18 @@ impl Handle {
         }
     }
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Connection {
     closed: bool,
     scope: u32,
+    shared_scope: Option<super::database::ScopeHandle>,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Statement {
-    connection: Rc<RefCell<Connection>>,
+    connection: Arc<SnapshotCell<Connection>>,
     sql: String,
     closed: bool,
-    result: Option<Rc<RefCell<Rows>>>,
+    result: Option<Arc<SnapshotCell<Rows>>>,
     bound_list: Option<BoundList>,
 }
 #[derive(Clone,Debug)]
@@ -112,17 +172,23 @@ pub struct BoundList { pub scope:u32, pub area:u16, pub ids:std::sync::Arc<Vec<u
 #[derive(Clone, Debug)]
 pub struct Rows {
     pub area: Option<u16>,
-    connection: Rc<RefCell<Connection>>,
-    oids: Rc<Vec<u32>>,
+    connection: Arc<SnapshotCell<Connection>>,
+    oids: Arc<Vec<u32>>,
     projection: Projection,
-    cells: Rc<Vec<Vec<ColumnValues>>>,
+    cells: Arc<Vec<Vec<ColumnValues>>>,
     row_cache: Option<(usize, Vec<ColumnValues>)>,
     cursor_fields: Option<Vec<Option<(u16, u16)>>>,
     cursor_window: Option<(usize, usize)>,
-    pub fulltext: Rc<crate::db::free_text::ResultData>,
+    pub fulltext: Arc<crate::db::free_text::ResultData>,
     position: i64,
     page: Option<(usize, usize)>, // global start and native estimated row count
     closed: bool,
+    mount_revision: Option<u64>,
+}
+impl Connection {
+    fn mount_revision(&self) -> Option<u64> {
+        self.shared_scope.as_ref().and_then(|s| s.lock().ok().map(|s| s.revision))
+    }
 }
 impl Rows {
     fn cell(&self, col: usize) -> Option<&ColumnValues> {
@@ -265,15 +331,16 @@ impl Handle {
         oids: Vec<u32>,
         sql: &str,
     ) -> Result<Self, String> {
-        Ok(Self::Rows(Rc::new(RefCell::new(Rows {
+        Ok(Self::Rows(Arc::new(SnapshotCell::new(Rows {
             area: Some(area),
-            connection: Rc::new(RefCell::new(Connection {
+            connection: Arc::new(SnapshotCell::new(Connection {
                 closed: false,
                 scope,
+                shared_scope: None,
             })),
-            oids: Rc::new(oids),
+            oids: Arc::new(oids),
             projection: script_query(sql)?.projection,
-            cells: Rc::new(Vec::new()),
+            cells: Arc::new(Vec::new()),
             row_cache: None,
             cursor_fields: None,
             cursor_window: None,
@@ -281,10 +348,11 @@ impl Handle {
             position: -1,
             page: None,
             closed: false,
+            mount_revision: None,
         }))))
     }
-    pub(super) fn prepare_row(
-        &self,
+    fn prepare_row(
+        r: &mut Rows,
         method: &str,
         host: &dyn super::database::DatabaseHost,
     ) -> Result<(), String> {
@@ -306,10 +374,6 @@ impl Handle {
         ) {
             return Ok(());
         }
-        let Self::Rows(rows) = self else {
-            return Ok(());
-        };
-        let mut r = rows.borrow_mut();
         if r.closed
             || r.connection.borrow().closed
             || !r.cells.is_empty()
@@ -368,15 +432,25 @@ impl Handle {
         args: &[Arg],
         query: &dyn Fn(u32, &str) -> Result<QueryData, String>,
     ) -> Result<ResultValue, String> {
+        self.call_with_database(method, args, query, None)
+    }
+    pub(crate) fn call_with_database(
+        &self,
+        method: &str,
+        args: &[Arg],
+        query: &dyn Fn(u32, &str) -> Result<QueryData, String>,
+        database: Option<&dyn super::database::DatabaseHost>,
+    ) -> Result<ResultValue, String> {
         use ResultValue as V;
         match self {
             Self::Manager
                 if method == "getConnection"
                     && (args.is_empty() || matches!(args, [Arg::Null] | [Arg::Database(_)])) =>
             {
-                Ok(V::Handle(Self::Connection(Rc::new(RefCell::new(
+                Ok(V::Handle(Self::Connection(Arc::new(SnapshotCell::new(
                     Connection {
                         closed: false,
+                        shared_scope: None,
                         scope: if let [Arg::Database(id)] = args {
                             *id
                         } else {
@@ -401,7 +475,7 @@ impl Handle {
                             _=>return Err("SQL list belongs to a different database or has invalid arguments".into()),
                         };
                         script_query(sql)?;
-                        return Ok(V::Handle(Self::Statement(Rc::new(RefCell::new(
+                        return Ok(V::Handle(Self::Statement(Arc::new(SnapshotCell::new(
                             Statement {
                                 connection: c.clone(),
                                 sql: sql.clone(),
@@ -438,15 +512,16 @@ impl Handle {
                         if !cells.is_empty() && oids.len() > super::sql::MAX_SQL_ROWS {
                             return Err("SQL row limit".into());
                         }
-                        let r = Rc::new(RefCell::new(Rows {
+                        let r = Arc::new(SnapshotCell::new(Rows {
+                            mount_revision: s.connection.borrow().mount_revision(),
                             area,
                             connection: s.connection.clone(),
-                            oids: Rc::new(oids),
-                            cells: Rc::new(cells),
+                            oids: Arc::new(oids),
+                            cells: Arc::new(cells),
                             row_cache: None,
                             cursor_fields: None,
                             cursor_window: None,
-                            fulltext: Rc::new(fulltext),
+                            fulltext: Arc::new(fulltext),
                             projection: script_query(&s.sql)?.projection,
                             position: -1,
                             page: None,
@@ -456,19 +531,46 @@ impl Handle {
                         Ok(if method == "execute" {
                             V::Bool(!r.borrow().oids.is_empty())
                         } else {
-                            V::Handle(Self::Rows(Rc::new(RefCell::new(r.borrow().clone()))))
+                            V::Handle(Self::Rows(Arc::new(SnapshotCell::new(r.borrow().clone()))))
                         })
                     }
                     "getResultSet" => Ok(s
                         .result
                         .clone()
-                        .map(|r| V::Handle(Self::Rows(Rc::new(RefCell::new(r.borrow().clone())))))
+                        .map(|r| V::Handle(Self::Rows(Arc::new(SnapshotCell::new(r.borrow().clone())))))
                         .unwrap_or(V::Null)),
                     _ => Err(format!("unsupported statement method: {method}")),
                 }
             }
             Self::Rows(r) => {
                 let mut r = r.borrow_mut();
+                // Native JDBC cursors retain their position, but do not keep
+                // a detached Volume alive. Materialized cells must not bypass
+                // that lifetime check after the mount table has changed.
+                if let Some(database) = database {
+                    let c = r.connection.borrow();
+                    if c.mount_revision() != r.mount_revision {
+                        let position = match method {
+                            "next" if args.is_empty() => r.position + 1,
+                            "prev" if args.is_empty() => r.position - 1,
+                            "absolute" => match args {
+                                [Arg::Number(n)] if n.is_finite() && n.fract()==0.0 && n.abs()<=i32::MAX as f64 =>
+                                    *n as i64 - r.page.map_or(0, |(start,_)| start as i64),
+                                _ => -1,
+                            },
+                            "getString"|"_getString"|"getDate"|"_getDate"|"getTimestamp"|
+                            "getLongDouble"|"_getLongDouble"|"getInt"|"_getInt"|"getObject"|
+                            "getAsciiStream"|"getStream"|"_getStream" => r.position,
+                            _ => -1,
+                        };
+                        if position >= 0 {
+                            if let Some(oid) = r.oids.get(position as usize) {
+                                if database.read(c.scope, *oid)?.is_none() { return Err(api_error(603, "")); }
+                            }
+                        }
+                    }
+                }
+                if let Some(database) = database { Self::prepare_row(&mut r, method, database)?; }
                 if method == "close" && args.is_empty() {
                     // Native JDBCResult.close returns False and keeps this
                     // cursor usable. Rust releases its data with the last Rc.

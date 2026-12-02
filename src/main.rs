@@ -322,7 +322,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         for entry in entries.into_iter().filter(|e| e.block != u32::MAX) {
             let Some(record) = db::read_file_oid(path, entry.oid).map_err(std::io::Error::other)? else { continue; };
             for (index, field) in record.fields.iter().enumerate() {
-                let db::fields::Value::Binary { data, kind: Some(3), .. } = &field.value else { continue; };
+                let Some(data) = field.compiled_code(field.id) else { continue; };
+                if matches!(field.value, db::fields::Value::Binary { kind: Some(0), .. })
+                    && !db::writer::kod::executable(record.area) { continue; }
                 if let Some(dir) = export {
                     use std::io::Write;
                     let name = format!("{}-{}-{}-{index}.ksbc", record.area, entry.oid, field.id);

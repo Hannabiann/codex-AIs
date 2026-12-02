@@ -73,10 +73,13 @@ fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'stati
         Value::Bool(v) => ("boolean", v.to_string()),
         Value::Number(_) => ("number", v.text()),
         Value::Decimal(v) => ("LongDouble", v.text()),
-        Value::String(s) | Value::ScriptException(s) | Value::ApiException(_, s) => ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
+        Value::String(s) => ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
             "[hidden]".into()
         } else { atom(s) }),
-        Value::Document(oid, scope) => ("Document", format!("OID={oid}, context={scope}")),
+        Value::ScriptException(s) | Value::ApiException(_, s) => ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
+            "[hidden]".into()
+        } else { atom(s) }),
+        Value::Document(oid, scope, _) => ("Document", format!("OID={oid}, context={scope}")),
         Value::RegistryKey(id) => ("RegistryKey", id.to_string()),
         Value::Function(f) => ("Function", function_name(f)),
         Value::Native(n) => ("Native function", atom(n)),
@@ -275,7 +278,7 @@ impl Runtime<'_> {
         }
     }
     pub(super) fn diagnostic_syntax(&mut self, text: &str, name: &str, offset: usize) {
-        self.diagnostics.location = Some(parser::SourceSpan { source: Rc::new(parser::Source {
+        self.diagnostics.location = Some(parser::SourceSpan { source: Arc::new(parser::Source {
             name: name.into(), text: text.into() }), start: offset,
             focus_end: offset + text.get(offset..).and_then(|s| s.chars().next()).map_or(0, char::len_utf8), end: offset });
         self.diagnostic_capture();

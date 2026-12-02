@@ -43,7 +43,7 @@ fn config(
             (
                 key.clone(),
                 match value {
-                    crate::db::ConfigValue::Text(s) => Value::String(s.clone()),
+                    crate::db::ConfigValue::Text(s) => Value::String(s.clone().into()),
                     crate::db::ConfigValue::Integer(n) => Value::numeric(*n as f64),
                     crate::db::ConfigValue::Invalid(s) => Value::Unavailable(s.clone()),
                 },
@@ -96,7 +96,7 @@ impl Runtime<'_> {
                 .filter(|f| f.id == 20 && f.wire_type == 5)
             {
                 if let crate::db::fields::Value::Integer(script) = field.value {
-                    self.execute_document(script, 0, 3, Some(Value::Document(id, 0)))?;
+                    self.execute_document(script, 0, 3, Some(self.document(id, 0)))?;
                 }
             }
         }
@@ -258,7 +258,7 @@ impl Runtime<'_> {
                     object(HashMap::from([(
                         "vol".into(),
                         object(HashMap::from([
-                            ("FileName".into(), Value::String(path)),
+                            ("FileName".into(), Value::String(path.into())),
                             (
                                 "readOnly".into(),
                                 Value::Bool(!match dir.properties.get(&format!("Redact{index}")) {
@@ -325,9 +325,9 @@ impl Runtime<'_> {
             }
             let descriptors = array(files.iter().map(|(name, to, desc)| {
                 object(HashMap::from([
-                    ("Name".into(), Value::String(name.clone())),
-                    ("To".into(), Value::String(to.clone())),
-                    ("Desc".into(), Value::String(desc.clone())),
+                    ("Name".into(), Value::String(name.clone().into())),
+                    ("To".into(), Value::String(to.clone().into())),
+                    ("Desc".into(), Value::String(desc.clone().into())),
                 ]))
             }));
             dir.borrow_mut()
@@ -528,7 +528,7 @@ impl Runtime<'_> {
             "Server".into(),
             object(HashMap::from([(
                 "prefix".into(),
-                Value::String(String::new()),
+                Value::String(String::new().into()),
             )])),
         );
         let Value::Object(dir) = self.get("this").map_err(|e| e.to_string())? else {
@@ -561,7 +561,7 @@ impl Runtime<'_> {
                 }
                 dir.borrow_mut().insert(
                     key.clone(),
-                    Value::String(value),
+                    Value::String(value.into()),
                 );
                 self.scopes[0]
                     .borrow_mut()
@@ -578,10 +578,10 @@ impl Runtime<'_> {
                 return Err("reserved form parameter".into());
             }
             dir.borrow_mut()
-                .insert(key.clone(), Value::String(value.clone()));
+                .insert(key.clone(), Value::String(value.clone().into()));
             self.scopes[0]
                 .borrow_mut()
-                .insert(key.clone(), Value::String(value.clone()));
+                .insert(key.clone(), Value::String(value.clone().into()));
             self.request_parameters.push(key.clone());
         }
         for upload in &request.uploads {
@@ -662,9 +662,9 @@ impl Runtime<'_> {
                 );
             }
             object(HashMap::from([
-                ("\0text".into(), Value::String(user.login.clone())),
-                ("Name".into(), Value::String(user.login.clone())),
-                ("FullName".into(), Value::String(user.full_name.clone())),
+                ("\0text".into(), Value::String(user.login.clone().into())),
+                ("Name".into(), Value::String(user.login.clone().into())),
+                ("FullName".into(), Value::String(user.full_name.clone().into())),
                 ("LogID".into(), Value::numeric(user.oid as f64)),
                 (
                     "Groups".into(),
@@ -680,7 +680,7 @@ impl Runtime<'_> {
                 request
                     .authorization
                     .as_ref()
-                    .map(|s| Value::String(s.clone()))
+                    .map(|s| Value::String(s.clone().into()))
                     .unwrap_or(Value::Null),
             ),
             (
@@ -691,7 +691,7 @@ impl Runtime<'_> {
                     Value::String(if request.protocol.is_empty() {
                         "HTTP/1.1".into()
                     } else {
-                        request.protocol.clone()
+                        request.protocol.clone().into()
                     })
                 },
             ),
@@ -703,13 +703,13 @@ impl Runtime<'_> {
                     Value::String(if request.method.is_empty() {
                         "GET".into()
                     } else {
-                        request.method.clone()
+                        request.method.clone().into()
                     })
                 },
             ),
             (
                 "USER_AGENT".into(),
-                Value::String(request.user_agent.clone()),
+                Value::String(request.user_agent.clone().into()),
             ),
             (
                 "nPath".into(),
@@ -731,11 +731,11 @@ impl Runtime<'_> {
                 request
                     .user
                     .as_ref()
-                    .map(|u| Value::String(u.login.clone()))
+                    .map(|u| Value::String(u.login.clone().into()))
                     .unwrap_or(Value::Null),
             ),
             ("PathObject".into(), Value::Object(path_object)),
-            ("URI".into(), Value::String(request.target.clone())),
+            ("URI".into(), Value::String(request.target.clone().into())),
             (
                 "URL".into(),
                 Value::String(if scheduled {
@@ -749,11 +749,11 @@ impl Runtime<'_> {
                 Value::String(self.path.trim_end_matches('/').into()),
             ),
             ("QueryArgs".into(), Value::String(query.into())),
-            ("HOST".into(), Value::String(request.host.clone())),
-            ("COOKIE".into(), Value::String(request.cookie.clone())),
+            ("HOST".into(), Value::String(request.host.clone().into())),
+            ("COOKIE".into(), Value::String(request.cookie.clone().into())),
             (
                 "IF_MODIFIED_SINCE".into(),
-                Value::String(request.if_modified_since.clone()),
+                Value::String(request.if_modified_since.clone().into()),
             ),
         ]);
         // mp_jobs changes URI and User while dispatching a queued job. HTTP
@@ -778,7 +778,7 @@ impl Runtime<'_> {
         self.mutex_handles.retain(|handle| {
             if let Some(handle) = handle.upgrade() {
                 if crate::execution::cancelled() {
-                    let _ = handle.borrow_mut().release();
+                    let _ = handle.release();
                 }
                 true
             } else {
@@ -807,9 +807,6 @@ impl Runtime<'_> {
         if let Some(host) = &self.dbhost {
             host.borrow().finish_profile();
         }
-        for scope in self.request_document_scopes.drain(..) {
-            scope.borrow_mut().clear();
-        }
         for object in self.document_vars.borrow().values() {
             object.borrow_mut().clear();
         }
@@ -822,11 +819,13 @@ impl Runtime<'_> {
         self.context_marks.clear();
         self.rich_context_marks.clear();
         self.rtf_styles.borrow_mut().take();
+        if let Some(graph) = &self.shared_graph { graph.end_request(); }
         if let Some((globals, directory, properties)) = self.request_baseline.take() {
             *self.scopes[0].borrow_mut() = globals;
             *directory.borrow_mut() = properties;
         }
         self.request_parameters.clear();
+        self.shared_globals.shadows.clear();
         self.profile = None;
         self.output_stream = None;
         self.http_stream = None;
@@ -879,7 +878,7 @@ impl Runtime<'_> {
             let Value::Object(job) = value else { return None };
             let data = job.borrow();
             (matches!(data.get("idJob"), Some(Value::Number(n)) if *n == id)
-                && matches!(data.get("sJobUrlName"), Some(Value::String(n)) if n == "newJudAndHoliday")
+                && matches!(data.get("sJobUrlName"), Some(Value::String(n)) if **n == *"newJudAndHoliday")
                 && data.get("nJobPagemode").is_some_and(|mode| mode.text() == "3"))
                 .then(|| job.clone())
         });
@@ -971,7 +970,7 @@ impl Runtime<'_> {
         let crashed = self
             .get("MP_AT_JOB_STATE_CRASHED")
             .map_err(|e| e.to_string())?;
-        let ended = Value::Date(Rc::new(RefCell::new(super::super::date::Date::now()?)));
+        let ended = Value::Date(super::super::date::Date::now()?.handle());
         for value in jobs.borrow().values() {
             let Value::Object(job) = value else { continue };
             let mut job = job.borrow_mut();
@@ -982,7 +981,7 @@ impl Runtime<'_> {
             job.insert("sJobException".into(), Value::String(message.into()));
             job.insert(
                 "sJobStatus".into(),
-                Value::String(format!("ошибка исполнения ({message})")),
+                Value::String(format!("ошибка исполнения ({message})").into()),
             );
             job.insert("dtJobEnded".into(), ended.clone());
             if let Some(Value::Signal(signal)) = job.get("sigJobEnded") {

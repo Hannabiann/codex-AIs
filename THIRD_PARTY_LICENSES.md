@@ -50,7 +50,7 @@
 | object | 0.39.1 | Apache-2.0 OR MIT | [Тексты](docs/licenses/object-0.39.1/) |
 | object | 0.40.0 | Apache-2.0 OR MIT | [Тексты](docs/licenses/object-0.40.0/) |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | [Тексты](docs/licenses/once_cell-1.21.4/) |
-| oxml | 0.0.13 | MIT OR Apache-2.0 | [Тексты](docs/licenses/oxml-0.0.13/) |
+| oxml (локальное расширение DOM) | 0.0.13 | MIT OR Apache-2.0 | [Тексты](docs/licenses/oxml-0.0.13/) |
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | [Тексты](docs/licenses/pin-project-lite-0.2.17/) |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | [Тексты](docs/licenses/proc-macro2-1.0.107/) |
 | psm | 0.1.32 | MIT OR Apache-2.0 | [Тексты](docs/licenses/psm-0.1.32/) |

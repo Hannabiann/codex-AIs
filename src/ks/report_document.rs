@@ -7,7 +7,7 @@ pub(super) fn object(fields: HashMap<String, Value>) -> Value {
 }
 pub(super) fn map(value: &Value) -> Result<Object, Fault> {
     match value {
-        Value::Object(m) | Value::ReadOnlyObject(m) | Value::Array(m) => Ok(m.clone()),
+        Value::Object(m) | Value::ReadOnlyObject(m) | Value::Array(m) => { shared_graph::refresh(m)?; Ok(m.clone()) },
         _ => Err("Report object expected".into()),
     }
 }
@@ -35,7 +35,7 @@ pub(super) fn elements(value: &Value) -> Result<Vec<Value>, Fault> {
     if let Value::RichField(f) = value {
         return Ok(f
             .borrow()
-            .parts
+            .parts()?
             .iter()
             .cloned()
             .map(Value::Object)
@@ -61,7 +61,7 @@ pub(super) fn elements(value: &Value) -> Result<Vec<Value>, Fault> {
 }
 fn append(target: &Value, value: Value) -> Result<(), Fault> {
     if let Value::RichField(f) = target {
-        f.borrow_mut().parts.push(map(&value)?);
+        form_doc::RichText::push(f, map(&value)?)?;
     } else {
         let m = map(target)?;
         let n = number(&m, "length", 0.0)? as usize;
@@ -80,7 +80,7 @@ fn text_object(ordered: bool) -> Value {
             if ordered {
                 InputStream::value(&[])
             } else {
-                Value::RichStream(Rc::new(RefCell::new(String::new())))
+                Value::RichStream(Arc::new(super::super::shared_cell::Cell::new(String::new())))
             },
         ),
         (
@@ -125,7 +125,7 @@ fn clone_part(value: &Value, depth: usize) -> Result<Value, Fault> {
                     }
                     value
                 }
-                _ => Value::RichStream(Rc::new(RefCell::new(text_value(stream)?))),
+                _ => Value::RichStream(Arc::new(super::super::shared_cell::Cell::new(text_value(stream)?))),
             };
             m.insert("Text".into(), text);
             if let Some(fonts) = source.get("\0fonts") {
@@ -203,31 +203,83 @@ fn clone_part(value: &Value, depth: usize) -> Result<Value, Fault> {
 }
 impl Runtime<'_> {
     pub(super) fn new_report_document(&self) -> Result<Value, Fault> {
-        Ok(Value::TempDocument(Rc::new(RefCell::new(TempDocument {
-            properties: Rc::new(RefCell::new(HashMap::from([
+        let properties = Rc::new(RefCell::new(HashMap::from([
                 ("\0report".into(), Value::Bool(true)),
                 ("\0fields".into(), object(HashMap::new())),
                 ("Base".into(), self.database_for(0)?),
-                ("Area".into(), Value::numeric(0.0)),
+                ("Area".into(), Value::numeric(65535.0)),
                 ("NumDoc".into(), Value::numeric(0.0)),
-            ]))),
-            fields: HashMap::new(),
-        }))))
+                ("Ver".into(), Value::integer(0)),
+                ("Locked".into(), Value::Bool(false)),
+            ])));
+        self.track_document_properties(&properties);
+        Ok(Value::TempDocument(TempDocument::new(properties)))
     }
     pub(super) fn report_document_call(
-        &self,
-        doc: Rc<RefCell<TempDocument>>,
+        &mut self,
+        doc: Rc<TempDocument>,
         method: &str,
         args: &[Value],
     ) -> Result<Value, Fault> {
         let props = doc.borrow().properties.clone();
+        let read = props.borrow().get("\0read_draft").cloned();
+        if let Some(Value::EditDocument(draft)) = read { return self.edit_call(draft, method, args); }
+        if matches!(method, "Next" | "DeleteField") {
+            let scalar = props.borrow().get("\0scalar_draft").cloned();
+            if let Some(Value::EditDocument(draft)) = scalar { return self.edit_call(draft, method, args); }
+            if method == "Next" { return Ok(Value::Null); }
+        }
+        if method == "TestRead" {
+            let mut draft = document_write::Draft::new(0, None);
+            draft.properties = props.clone();
+            let draft = draft.handle();
+            let result = self.edit_call(draft.clone(), method, args)?;
+            doc.borrow_mut().compiled.clear();
+            props.borrow_mut().remove("\0scalar_draft");
+            props.borrow_mut().insert("\0fields".into(), object(HashMap::new()));
+            props.borrow_mut().insert("\0read_draft".into(), Value::EditDocument(draft));
+            return Ok(result);
+        }
+        if matches!(method, "Attr" | "NewField") {
+            let read = props.borrow().get("\0read_draft").cloned();
+            if let Some(Value::EditDocument(draft)) = read { return self.edit_call(draft, method, args); }
+        }
+        if matches!(method, "Compile" | "Execute") {
+            if args.is_empty() || args.len() > 2 {
+                return Err("temporary document method arguments".into());
+            }
+            let key = {
+                let p = props.borrow();
+                let structure = self.member(p["Base"].clone(), "Struct".into())?;
+                let area = self.member(structure, p["Area"].text())?;
+                self.member(self.member(area, args[0].text())?, "Attr".into())?.text()
+            };
+            if method == "Execute" {
+                let code = doc.borrow().compiled.get(&key).cloned();
+                return self.execute_memory_program(code, args.get(1).cloned().unwrap_or(Value::TempDocument(doc)));
+            }
+            doc.borrow_mut().compiled.remove(&key);
+            let field = self.report_document_call(doc.clone(), "Attr", &args[..1])?;
+            let mut source = String::new();
+            for part in elements(&field)? {
+                let part = map(&part)?;
+                let part = part.borrow();
+                if part.get("Type").map(Value::number).transpose()?.unwrap_or(0.0) != 1.0 {
+                    return Err("temporary script requires plain text parts".into());
+                }
+                source.push_str(&text_value(part.get("Text").ok_or("temporary script text missing")?)?);
+            }
+            let code = crate::ks::compiler::compile(&source).map_err(|e| Fault::api(7005, e))?;
+            doc.borrow_mut().compiled.insert(key, code);
+            return Ok(Value::Bool(true));
+        }
         if matches!(method, "Lock" | "Unlock") && args.is_empty() {
             props
                 .borrow_mut()
                 .insert("Locked".into(), Value::Bool(method == "Lock"));
             return Ok(Value::Bool(true));
         }
-        if !matches!(method, "NewField" | "Attr") || args.is_empty() || args.len() > if method == "Attr" {3} else {2} {
+        if !matches!(method, "NewField" | "Attr") || args.is_empty() || args.len() > 3 {
             return Err(
                 "Detached report documents cannot be saved; expected Attr or NewField".into(),
             );
@@ -237,11 +289,36 @@ impl Runtime<'_> {
         let area = self.member(structure, p["Area"].text())?;
         let definition = self.member(area, args[0].text())?;
         let key = self.member(definition.clone(), "Attr".into())?.text();
-        let kind = self.member(definition, "Type".into())?.number()? as u16;
+        let mut kind = self.member(definition, "Type".into())?.number()? as u16;
+        if method == "NewField" {
+            if let Some(explicit) = args.get(2).filter(|v| !matches!(v, Value::Null)) {
+                let n = explicit.number()?;
+                if !n.is_finite() || n.fract() != 0.0 || !(0.0..=65535.0).contains(&n) {
+                    return Err("Invalid explicit NewField type".into());
+                }
+                kind = n as u16;
+                if !matches!(kind, 1|2|3|4|5|8|12|13|14) { return Err("Unsupported explicit NewField type".into()); }
+            }
+        }
         if method == "Attr" && args.get(2).is_some_and(|v| v.number().ok()!=Some(kind as f64)) {
             return Ok(Value::Null);
         }
         let fields = map(&p["\0fields"])?;
+        if kind != 4 {
+            let area = p["Area"].clone();
+            let draft = p.get("\0scalar_draft").cloned();
+            drop(p);
+            let draft = match draft {
+                Some(Value::EditDocument(draft)) => draft,
+                _ => {
+                    let Value::EditDocument(draft) = self.new_edit_document_in(0)? else { unreachable!() };
+                    props.borrow_mut().insert("\0scalar_draft".into(), Value::EditDocument(draft.clone()));
+                    draft
+                }
+            };
+            self.edit_set(draft.clone(), "Area", area)?;
+            return self.edit_call(draft, method, args);
+        }
         if method == "Attr" {
             return Ok(fields.borrow().get(&key).cloned().unwrap_or(Value::Null));
         }
@@ -262,7 +339,13 @@ impl Runtime<'_> {
         fields.borrow_mut().insert(key, value.clone());
         Ok(value)
     }
-    pub(super) fn report_collection_call(
+    pub(super) fn report_collection_call(&self,method:&str,target:Value,args:&[Value])->Result<Value,Fault> {
+        let object=match &target {Value::Object(o)|Value::Array(o)|Value::ReadOnlyObject(o)=>Some(o.clone()),_=>None};
+        let change=shared_graph::Mutation::begin(object.as_ref(),None)?;
+        let result=self.report_collection_call_inner(method,target,args);
+        change.finish(result)
+    }
+    fn report_collection_call_inner(
         &self,
         method: &str,
         target: Value,

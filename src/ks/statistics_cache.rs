@@ -95,7 +95,7 @@ impl Runtime<'_> {
             if reg.open(path)?.is_some() {
                 return Ok(false);
             }
-            path.clone()
+            path.to_string()
         } else {
             key_path(reg, id)?
         };
@@ -107,7 +107,7 @@ impl Runtime<'_> {
                 return Err("SetValue expects name, type, value".into());
             };
             if !matches!(
-                name.as_str(),
+                name.as_ref(),
                 "Значение" | "Дата последнего обновления" | "С" | "По"
             ) {
                 return Ok(false);
@@ -154,7 +154,7 @@ impl Runtime<'_> {
             values: BTreeMap::new(),
         });
         if let Some((name, kind, value)) = update {
-            item.values.insert(name, (kind, value));
+            item.values.insert(name.to_string(), (kind, value));
         }
         self.registry = Some(cache.transaction.registry.clone());
         Ok(true)

@@ -20,12 +20,7 @@ impl Cell {
     fn set(&self, runtime: &mut Runtime<'_>, value: Value, declare: bool) -> Result<(), Fault> {
         match self {
             Self::Name(n) if declare => {
-                runtime
-                    .scopes
-                    .last()
-                    .unwrap()
-                    .borrow_mut()
-                    .insert(n.clone(), value);
+                runtime.declare(n.clone(), value);
                 Ok(())
             }
             Self::Name(n) => runtime.set(n, value),
@@ -94,7 +89,7 @@ impl Runtime<'_> {
         self.scopes.pop();
         result
     }
-    pub(super) fn compiled(&mut self, program: &Rc<Program>, entry: usize) -> Result<Flow, Fault> {
+    pub(super) fn compiled(&mut self, program: &Arc<Program>, entry: usize) -> Result<Flow, Fault> {
         let caught_depth = self.caught.len();
         let with_depth = self.with_objects.len();
         let result = self.compiled_inner(program, entry);
@@ -102,7 +97,7 @@ impl Runtime<'_> {
         self.with_objects.truncate(with_depth);
         result
     }
-    fn compiled_inner(&mut self, program: &Rc<Program>, entry: usize) -> Result<Flow, Fault> {
+    fn compiled_inner(&mut self, program: &Arc<Program>, entry: usize) -> Result<Flow, Fault> {
         let mut stack: Vec<Cell> = Vec::new();
         let mut pc = entry;
         let mut compound = false;
@@ -173,8 +168,11 @@ impl Runtime<'_> {
                         let value = pop(&mut stack)?.value(self)?;
                         let target = pop(&mut stack)?;
                         target.set(self, value.clone(), i.op == 0x2c)?;
-                        // The declaration separator can consume this reference too.
-                        stack.push(target);
+                        // Assignment evaluates to its right-hand value, even
+                        // when a host property ignores or coerces the write.
+                        // Re-reading the reference loses that value (notably
+                        // `return f.property = x` inside f's activation).
+                        push = Some(value);
                     }
                     0xa => compound = true,
                     0xb => {
@@ -208,6 +206,7 @@ impl Runtime<'_> {
                     0x1f..=0x22 => {
                         let target = pop(&mut stack)?;
                         let old = target.value(self)?;
+                        if matches!(old,Value::Null){return Err(Fault::api(7002,"Increment requires a numeric value"));}
                         let new = self.binary_values("+", old.clone(), Value::integer(if matches!(i.op, 0x1f | 0x21) { 1 } else { -1 }))?;
                         target.set(
                             self,
@@ -250,7 +249,7 @@ impl Runtime<'_> {
                                 ),
                             )?
                         } else {
-                            let receiver = match &target {
+                            let mut receiver = match &target {
                                 Cell::Member(v, _) => Some(v.clone()),
                                 _ => None,
                             };
@@ -258,6 +257,10 @@ impl Runtime<'_> {
                                 Cell::Member(base, key) => self.member_for_call(base.clone(), key.clone())?,
                                 _ => target.value(self)?,
                             };
+                            if matches!(&callable, Value::Function(_)) && matches!(&receiver,
+                                Some(Value::Array(_) | Value::Document(..) | Value::EditDocument(_) | Value::TempDocument(_))) {
+                                receiver = None;
+                            }
                             match callable {
                                 Value::Function(f) => self.invoke(f, args, receiver, label)?,
                                 f => self.call_host(f, args, receiver, label)?,
@@ -286,7 +289,7 @@ impl Runtime<'_> {
                     0x2f | 0x31 => {
                         let key = pop(&mut stack)?;
                         let key = if i.op == 0x2f {
-                            Value::String(key.label())
+                            Value::String(key.label().into())
                         } else {
                             key.value(self)?
                         };
@@ -321,7 +324,7 @@ impl Runtime<'_> {
                             _ => return Err("compiled delete requires a reference".into()),
                         });
                     }
-                    0x34 => push = Some(Value::String(i.text.clone())),
+                    0x34 => push = Some(Value::String(i.text.clone().into())),
                     0x42 => {
                         pop(&mut stack)?.value(self)?;
                         push = Some(Value::Null);
@@ -342,7 +345,7 @@ impl Runtime<'_> {
                         push = Some(self.function(
                             None,
                             params,
-                            Rc::new(vec![body]),
+                            Arc::new(vec![body]),
                             true,
                             false, // 0x09 / 0x2c already distinguish assignment and declaration.
                         ));
@@ -429,7 +432,7 @@ impl Runtime<'_> {
                     if let Completion::Throw(value, origin) = &completion {
                         if handler.region == Region::Try {
                             let value = match value {
-                                Value::String(text) => Value::ScriptException(text.clone()),
+                                Value::String(text) => Value::ScriptException(text.to_string()),
                                 value => value.clone(),
                             };
                             self.caught.push(value.clone());

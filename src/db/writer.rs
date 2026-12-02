@@ -272,11 +272,29 @@ fn path_key(path: &Path) -> String {
     let key = path.to_string_lossy().replace('\\', "/");
     #[cfg(windows)]
     {
-        key.to_lowercase()
+        let key = key.to_lowercase();
+        // canonicalize() adds the Win32 extended-path prefix. Native KS may
+        // open the same volume through an ordinary absolute path. Both must
+        // share the publication lock, generation and report snapshot key.
+        if let Some(unc) = key.strip_prefix("//?/unc/") {
+            format!("//{unc}")
+        } else {
+            key.strip_prefix("//?/").unwrap_or(&key).to_owned()
+        }
     }
     #[cfg(not(windows))]
     {
         key
+    }
+}
+#[cfg(all(test, windows))]
+mod path_identity_tests {
+    use super::*;
+    #[test]
+    fn extended_paths_share_volume_identity_with_normal_windows_paths() {
+        assert_eq!(path_key(Path::new(r"C:\Data\Work.DB4")), path_key(Path::new(r"\\?\c:\data\work.db4")));
+        assert_eq!(path_key(Path::new(r"\\HOST\Share\Work.DB4")), path_key(Path::new(r"\\?\UNC\host\share\work.db4")));
+        assert_ne!(path_key(Path::new(r"C:\Data\Work.DB4")), path_key(Path::new(r"C:\Data2\Work.DB4")));
     }
 }
 pub(crate) fn epoch() -> u64 {

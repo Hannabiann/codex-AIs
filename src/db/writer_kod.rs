@@ -35,9 +35,7 @@ pub(crate) fn prepare(record: &Record) -> Result<Record, String> {
         if let Some(source) = sources.first() {
             let code = crate::ks::compiler::compile(&crate::db::decode(source))
                 .map_err(|e| format!("KOD, атрибут {id}: {e}"))?;
-            fields.retain(|f| {
-                !(f.id == id && matches!(f.value, Value::Binary { kind: Some(k), .. } if k==id))
-            });
+            fields.retain(|f| f.compiled_code(id).is_none());
             fields.push(Field {
                 id,
                 wire_type: 8,
@@ -50,14 +48,7 @@ pub(crate) fn prepare(record: &Record) -> Result<Record, String> {
         } else {
             let codes: Vec<_> = fields
                 .iter()
-                .filter_map(|f| match &f.value {
-                    Value::Binary {
-                        data,
-                        kind: Some(k),
-                        ..
-                    } if f.id == id && *k==id => Some(data),
-                    _ => None,
-                })
+                .filter_map(|f| f.compiled_code(id))
                 .collect();
             if codes.len() > 1 {
                 return Err(format!("KOD: несколько программ KS в атрибуте {id}"));
@@ -521,5 +512,26 @@ mod tests {
     fn ordinary_kod_text_is_not_executable() {
         let record = source_record(7341, 7, "This is document text, not valid KS.");
         assert_eq!(prepare(&record).unwrap(), record);
+    }
+    #[test]
+    fn legacy_bytecode_is_validated_and_replaced_when_source_is_compiled() {
+        let mut record = source_record(901, 3, "Output().PrintS('new');");
+        let mut fields = record.fields.to_vec();
+        fields.push(Field { id: 3, wire_type: 8, value: Value::Binary {
+            data: crate::ks::compiler::compile("Output().PrintS('old');").unwrap(),
+            kind: Some(0), file: Some(crate::db::fields::FileMetadata {
+                timestamp: 0, source: vec![], name: vec![] }) } });
+        record.fields = fields.into();
+        let prepared = prepare(&record).unwrap();
+        assert_eq!(prepared.fields.iter().filter(|f| f.compiled_code(3).is_some()).count(), 1);
+        assert_eq!(crate::ks::runtime::Runtime::new("/test").run(
+            &crate::ks::compiled::parse(prepared.code().unwrap()).unwrap()).unwrap(), "new");
+        let mut fields = record.fields.to_vec();
+        fields.retain(|f| f.wire_type != 4);
+        record.fields = fields.clone().into();
+        assert_eq!(prepare(&record).unwrap().fields, record.fields);
+        if let Value::Binary { data, .. } = &mut fields.last_mut().unwrap().value { data.truncate(7); }
+        record.fields = fields.into();
+        assert!(prepare(&record).is_err());
     }
 }

@@ -51,7 +51,8 @@ impl Runtime<'_> {
                     crate::db::decode(bytes)
                 }
             }
-            Some(Value::String(s)) if s.trim_start().starts_with('<') => s.clone(),
+            Some(Value::String(s)) if s.trim_start().starts_with('<') => s.to_string(),
+            Some(Value::String(path)) => self.xml_file_text(path)?,
             _ => return Err("XML report source must be XML text or an in-memory stream".into()),
         };
         let validate_on_parse = match values.get(1) {
@@ -71,13 +72,13 @@ impl Runtime<'_> {
                 return Err("XML writer requires output stream".into());
             }
             o.insert("\0target".into(), values[0].clone());
-            o.insert("\0stack".into(), Value::String(String::new()));
+            o.insert("\0stack".into(), Value::String(String::new().into()));
             let encoding = values.get(1).filter(|v| !matches!(v, Value::Null))
                 .map(Value::text).unwrap_or_else(|| "windows-1251".into()).to_ascii_lowercase();
             if !matches!(encoding.as_str(), "utf-8" | "windows-1251") {
                 return Err("unsupported XML output encoding".into());
             }
-            o.insert("\0encoding".into(), Value::String(encoding));
+            o.insert("\0encoding".into(), Value::String(encoding.into()));
         } else if !values.is_empty() {
             return Err("SAXTagFilter expects no arguments".into());
         }
@@ -184,7 +185,7 @@ impl Runtime<'_> {
             _ => return Err(format!("XML writer method {method} is not implemented").into()),
         };
         o.borrow_mut()
-            .insert("\0stack".into(), Value::String(stack));
+            .insert("\0stack".into(), Value::String(stack.into()));
         let utf8 = o.borrow().get("\0encoding").is_some_and(|v| v.text() == "utf-8");
         let bytes = if utf8 { std::borrow::Cow::Borrowed(text.as_bytes()) } else {
             let (bytes, _, bad) = encoding_rs::WINDOWS_1251.encode(&text);

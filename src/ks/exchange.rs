@@ -292,7 +292,7 @@ impl Runtime<'_> {
             self.assign_member(
                 exchange.clone(),
                 "sendId".into(),
-                Value::String(self.exchange_access.transfer_id.clone()),
+                Value::String(self.exchange_access.transfer_id.clone().into()),
             )?;
         }
         for (key, value) in [
@@ -306,7 +306,7 @@ impl Runtime<'_> {
             ("zipExt", ".7z".into()),
             ("packerExt", ".pkg".into()),
         ] {
-            self.assign_member(exchange.clone(), key.into(), Value::String(value))?;
+            self.assign_member(exchange.clone(), key.into(), Value::String(value.into()))?;
         }
         Ok(Value::Null)
     }
@@ -466,7 +466,7 @@ impl Runtime<'_> {
                     if depth == 3 {
                         if let (Some(id), Some(value)) = (&court, attrs.get("value")) {
                             if let Some(Value::Object(o)) = result.get(id) {
-                                o.borrow_mut().insert(name, Value::String(value.clone()));
+                                o.borrow_mut().insert(name, Value::String(value.clone().into()));
                             }
                         }
                     }

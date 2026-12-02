@@ -26,5 +26,6 @@ pub fn metadata(path: &Path, id: u32) -> Result<crate::ks::database::Volume, Str
         name,
         title: super::decode(&title[..end]),
         update: u16::from_le_bytes(header[0x21..0x23].try_into().unwrap()),
+        lease: None,
     })
 }

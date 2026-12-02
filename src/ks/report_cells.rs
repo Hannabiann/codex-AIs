@@ -4,7 +4,7 @@ use super::*;
 
 impl Runtime<'_> {
     pub(super) fn registry_is_filter_only(&self, owner: &Value) -> Result<bool, Fault> {
-        let Value::Document(oid, scope) = self.member(owner.clone(), "dRegistry".into())? else {
+        let Value::Document(oid, scope, _) = self.member(owner.clone(), "dRegistry".into())? else {
             return Ok(false);
         };
         // These vendor leaf records exist only to expose date controls in the
@@ -55,7 +55,13 @@ impl Runtime<'_> {
         Ok(Some(field))
     }
 
-    pub(super) fn report_set_font_attributes(
+    pub(super) fn report_set_font_attributes(&self,receiver:Option<Value>,values:&[Value])->Result<Value,Fault> {
+        let object=match &receiver {Some(Value::Object(o))=>Some(o.clone()),_=>None};
+        let change=shared_graph::Mutation::begin(object.as_ref(),None)?;
+        let result=self.report_set_font_attributes_inner(receiver,values);
+        change.finish(result)
+    }
+    fn report_set_font_attributes_inner(
         &self,
         receiver: Option<Value>,
         values: &[Value],
@@ -112,6 +118,9 @@ impl Runtime<'_> {
         let Value::Array(runs) = runs else {
             return Err("invalid font ranges".into());
         };
+        let runs=runs.clone();
+        drop(object);
+        let change=shared_graph::Mutation::begin(Some(&runs),None)?;
         let mut runs = runs.borrow_mut();
         let n = runs["length"].number()? as usize;
         if n >= 1000 {
@@ -119,7 +128,8 @@ impl Runtime<'_> {
         }
         runs.insert(n.to_string(), Value::Object(Rc::new(RefCell::new(run))));
         runs.insert("length".into(), Value::numeric(n as f64 + 1.0));
-        Ok(Value::Null)
+        drop(runs);
+        change.finish(Ok(Value::Null))
     }
 }
 

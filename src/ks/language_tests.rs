@@ -6,6 +6,61 @@ include!("compatibility_cases.rs");
 include!("finally_cases.rs");
 include!("host_api_cases.rs");
 include!("function_argument_cases.rs");
+include!("scalar_order_cases.rs");
+
+#[test]
+fn scalar_comparison_matrix_matches_native() {
+    for compiled in [false, true] {
+        for (i, a) in SCALAR_VALUES.iter().enumerate() {
+            for (j, b) in SCALAR_VALUES.iter().enumerate() {
+                let mut source = format!("var x={a};var y={b};");
+                let mut expected = String::new();
+                for (k, op) in ["<", ">", "<=", ">=", "==", "!=", "===", "!=="].iter().enumerate() {
+                    source.push_str(&format!("Output().PrintS(x{op}y,'|');"));
+                    expected.push_str(if SCALAR_COMPARISONS[i*SCALAR_VALUES.len()+j] & (1<<k) != 0 { "True|" } else { "False|" });
+                }
+                let ast = if compiled {
+                    crate::ks::compiled::parse(&crate::ks::compiler::compile(&source).unwrap()).unwrap()
+                } else { parser::parse(&source).unwrap() };
+                assert_eq!(Runtime::new("/test").run(&ast).as_deref(), Ok(expected.as_str()), "{a}, {b}, compiled={compiled}");
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_order_source_and_bytecode_match_native() {
+    for &(name, source, expected) in SCALAR_ORDER_CASES {
+        for compiled in [false, true] {
+            let ast = if compiled {
+                crate::ks::compiled::parse(&crate::ks::compiler::compile(source).unwrap()).unwrap()
+            } else { parser::parse(source).unwrap() };
+            let actual = Runtime::new("/test").run(&ast).unwrap();
+            let actual_rows: Vec<_> = actual.split("\\n").collect();
+            let expected_rows: Vec<_> = expected.split("\\n").collect();
+            assert_eq!(actual_rows.len(), expected_rows.len(), "{name}");
+            let differences: Vec<_> = actual_rows.iter().zip(expected_rows).enumerate()
+                .filter(|(_, (a, b))| **a != *b).map(|(i, (a,b))| format!("{i}: {a} != {b}")).collect();
+            assert!(differences.is_empty(), "{name}, compiled={compiled}: {}", differences.join("\n"));
+        }
+    }
+}
+
+#[test]
+fn document_execute_scope_matches_native() {
+    for &(name, source, expected) in EXECUTE_SCOPE_CASES {
+        for compiled in [false, true] {
+            let ast = if compiled {
+                crate::ks::compiled::parse(&crate::ks::compiler::compile(source).unwrap()).unwrap()
+            } else { parser::parse(source).unwrap() };
+            let mut runtime = Runtime::new("/test").with_loader(|oid, attr| {
+                assert_eq!(attr, 3);
+                Ok(EXECUTE_SCOPE_LIBRARIES.iter().find(|(id, _)| *id == oid).unwrap().1.into())
+            });
+            assert_eq!(runtime.run(&ast).as_deref(), Ok(expected), "{name}, compiled={compiled}");
+        }
+    }
+}
 
 #[test]
 fn function_arguments_source_and_bytecode_match_native() {
@@ -76,15 +131,20 @@ fn source_and_bytecode_execute_share_context_and_unwind() {
             let mut runtime = Runtime::new("/test");
             let object = Rc::new(RefCell::new(HashMap::new()));
             let context = explicit.then(|| Value::Object(object.clone()));
-            let source = "var answer=41;function result(){return answer+1;}return result();";
+            let source = "var privateValue=41;answer=41;this.member=17;function result(){return answer+1;}return result();";
             let ast = if compiled {
                 crate::ks::compiled::parse(&crate::ks::compiler::compile(source).unwrap()).unwrap()
             } else { parser::parse(source).unwrap() };
             let result = runtime.execute_in_context(context.clone(), |r| r.list(&ast)).unwrap();
             assert!(equal(&result, &Value::integer(42)), "compiled={compiled}, explicit={explicit}");
-            let answer = if explicit { object.borrow().get("answer").cloned().unwrap() }
-                else { runtime.get("answer").unwrap() };
+            let answer = runtime.get("answer").unwrap();
             assert!(equal(&answer, &Value::integer(41)));
+            assert!(matches!(runtime.get("privateValue").unwrap(), Value::Null));
+            assert!(matches!(runtime.get("result").unwrap(), Value::Function(_)));
+            if explicit {
+                assert!(object.borrow().get("answer").is_none());
+                assert!(equal(object.borrow().get("member").unwrap(), &Value::integer(17)));
+            }
             let error_source = "throw 'expected';";
             let ast = if compiled {
                 crate::ks::compiled::parse(&crate::ks::compiler::compile(error_source).unwrap()).unwrap()
@@ -235,8 +295,13 @@ fn sparse_array_enumeration_does_not_allocate_all_positions() {
 
 #[test]
 fn native_boolean_text_keeps_json_boolean_tokens() {
-    let source = "Output().PrintS(true,'|',KJSON.stringify(true),'|',KJSON.stringify(false));";
-    assert_eq!(Runtime::new("/test").run(&parser::parse(source).unwrap()).unwrap(), "True|true|false");
+    let source = "function arbitrarySerializer(value){return ''+value;} Output().PrintS(arbitrarySerializer(true),'|',arbitrarySerializer(false),'|',KJSON.stringify(true),'|',KJSON.stringify(false));";
+    for compiled in [false, true] {
+        let ast = if compiled {
+            crate::ks::compiled::parse(&crate::ks::compiler::compile(source).unwrap()).unwrap()
+        } else { parser::parse(source).unwrap() };
+        assert_eq!(Runtime::new("/test").run(&ast).unwrap(), "True|False|true|false");
+    }
 }
 
 #[test]

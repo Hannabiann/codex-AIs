@@ -981,6 +981,7 @@ fn start_dispatcher(
         .to_owned();
     let (warm_tx, warm_rx) = tokio::sync::mpsc::channel(32);
     let mut warm_rx = Some(warm_rx);
+    let shared_catalogs = vm::SharedCatalogs::default();
     let layout = crate::pool_layout::Layout::new(worker_count, settings.interface_workers)
         .map_err(std::io::Error::other)?;
     let (workers, inboxes) = worker_channels(layout, settings.queue + 1);
@@ -1004,11 +1005,12 @@ fn start_dispatcher(
             Some(warm_tx.clone())
         };
         let mut warming = if index == 0 { warm_rx.take() } else { None };
+        let shared_catalogs = shared_catalogs.clone();
         std::thread::Builder::new()
             .name(format!("ks-runtime-{}", index + 1))
             .spawn(move || {
-                // Caches and Rc-based KS values belong to this OS thread. Only native
-                // file publication, named locks and cancellation controls are shared.
+                // Rc-based KS values stay on this thread. Transferable startup
+                // scalars and named signals are shared without moving closures.
                 let engine = match Db4Engine::init_from_config_root(root) {
                     Ok(e) => Arc::new(e),
                     Err(e) => {
@@ -1016,7 +1018,10 @@ fn start_dispatcher(
                         return;
                     }
                 };
-                let mut sessions = owner.map(vm::Sessions::replica).unwrap_or_default();
+                let mut sessions = match owner {
+                    Some(owner) => vm::Sessions::replica(owner, shared_catalogs),
+                    None => vm::Sessions::with_catalogs(shared_catalogs),
+                };
                 // A saved daily exchange must run after restart even when no
                 // browser has opened /20a yet. Only the owner starts At jobs.
                 if index == 0 {
@@ -1030,10 +1035,12 @@ fn start_dispatcher(
                 let mut exchanges = scheduled_exchange::Pending::default();
                 loop {
                     if let Some(warming) = warming.as_mut() {
-                        while let Ok(dir) = warming.try_recv() {
-                            if let Err(e) = sessions.warm(engine.clone(), &dir) {
-                                crate::runtime_logs::error("KS owner startup", &e.0);
+                        while let Ok(request) = warming.try_recv() {
+                            let result = sessions.warm_shared(engine.clone(), &request.dir);
+                            if let Err(e) = &result {
+                                crate::runtime_logs::error("KS owner startup", e);
                             }
+                            let _ = request.reply.send(result);
                         }
                     }
                     // Drop the inbox lock before any KS/DB execution, waiting,

@@ -245,7 +245,7 @@ impl Runtime<'_> {
         else {
             return Err("replaceBkmarkCharsInRTF expects two streams and a bookmark array".into());
         };
-        if std::rc::Rc::ptr_eq(source, target) {
+        if std::sync::Arc::ptr_eq(&source.core, &target.core) {
             return Err("RTF source and destination must differ".into());
         }
         let mut values = HashMap::new();
@@ -275,6 +275,7 @@ impl Runtime<'_> {
             return Err("RTF destination stream closed".into());
         }
         output.insert_text(&result)?;
+        drop(output);
         let mut input = source.borrow_mut();
         input.position = input.data.len();
         Ok(Value::Null)
