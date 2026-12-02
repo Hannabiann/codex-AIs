@@ -29,12 +29,3 @@ pub(super) fn adapt(source: &str) -> Cow<'_, str> {
         .replace("onKeyUp=\"if( window.event.keyCode==13 ) checkField();\"",
             "onkeydown=\"if(event.key === 'Enter'){event.preventDefault();document.getElementById('ok').click();}\""))
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn unknown_revision_is_unchanged() {
-        let source = "document.getElementById( \"ok\" ).click();";
-        assert_eq!(super::adapt(source), source);
-    }
-}

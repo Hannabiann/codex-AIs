@@ -38,3 +38,15 @@ Thumbs.db
 /DelObject/
 /DIAGNOSTICS/
 /Log-codex-AIS/
+
+# Local verification tools and fixtures are kept outside the publication.
+/tools/benchmark*.py
+/tools/test_benchmark.py
+/tools/benchmark-heavy.*
+/tools/BENCHMARK-START.md
+/docs/PORTABLE_BENCHMARK.md
+/src/**/*_tests.rs
+/src/**/*_cases.rs
+/src/ks/testdata/
+/vendor/oxml/tests/
+/vendor/oxml/benches/

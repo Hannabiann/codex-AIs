@@ -17,9 +17,7 @@ mod pkg;
 #[path = "exchange_wire.rs"]
 mod wire;
 static SERIAL: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-#[path = "exchange_tests.rs"]
-mod tests;
+
 
 #[derive(Default)]
 pub(super) struct Access {

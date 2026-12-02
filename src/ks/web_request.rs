@@ -1,35 +1,7 @@
 //! Host objects for one authenticated HTTP request. Passwords never enter KS.
 use super::*;
 
-#[cfg(test)]
-mod electronic_document_access_tests {
-    use super::*;
-    #[test]
-    fn only_authenticated_save_post_can_write_and_permission_ends_with_request() {
-        for (method, mode, authenticated, expected) in [
-            ("POST", "2", true, true), ("GET", "2", true, false),
-            ("POST", "2", false, false), ("POST", "1", true, false),
-            ("GET", "1", true, false), ("POST", "8", true, false),
-        ] {
-            let mut runtime = Runtime::new("/20a");
-            // The request permission check needs an authenticated identity,
-            // but does not read user records. Supply an empty cached UserBase.
-            runtime.user_scope = Some(0);
-            runtime.dbobjects.borrow_mut().insert(0, Rc::new(RefCell::new(HashMap::new())));
-            runtime.begin_request(&crate::server::RequestContext {
-                target: "/20a?regElectroExecDoc".into(), method: method.into(),
-                form: vec![("mode".into(), mode.into())],
-                user: authenticated.then(|| crate::auth::User {
-                    login: "test".into(), oid: 1, full_name: "Test".into(), groups: vec![],
-                }),
-                ..Default::default()
-            }).unwrap();
-            assert_eq!(runtime.document_write_allowed, expected, "{method} {mode} {authenticated}");
-            runtime.end_request();
-            assert!(!runtime.document_write_allowed);
-        }
-    }
-}
+
 
 fn object(fields: HashMap<String, Value>) -> Value {
     Value::ReadOnlyObject(Rc::new(RefCell::new(fields)))

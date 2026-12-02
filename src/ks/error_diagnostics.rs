@@ -14,8 +14,7 @@ pub(super) struct State {
     // can be rethrown. A plain fallback needs no formatted failure snapshot.
     pub discard_script_fault: Vec<bool>,
     profile: HashMap<String, (u64, u128, u64)>,
-    #[cfg(test)]
-    captures: usize,
+
 }
 pub(super) struct Frame {
     label: String,
@@ -179,8 +178,7 @@ impl Runtime<'_> {
     pub(super) fn diagnostic_capture(&mut self) {
         if self.diagnostics.fault.is_some() { return; }
         let started = self.profile_functions.then(std::time::Instant::now);
-        #[cfg(test)]
-        { self.diagnostics.captures += 1; }
+
         let mut out = String::new();
         if let Some(span) = &self.diagnostics.location { source(&mut out, span); }
         else { out.push_str("\nSource: no source position available (native/compiled operation)\n"); }
@@ -309,7 +307,3 @@ impl Runtime<'_> {
         self.diagnostics.caught.clear();
     }
 }
-
-#[cfg(test)]
-#[path = "error_diagnostics_tests.rs"]
-mod tests;

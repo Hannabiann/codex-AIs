@@ -318,59 +318,9 @@ pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
     Cow::Borrowed(source)
 }
 
-#[cfg(test)]
-mod fragment_tests {
-    use super::*;
 
-    #[test]
-    fn operation_guard_ignores_surrounding_layout_but_rejects_changes_and_ambiguity() {
-        let block = "operation();\ncommit();";
-        let identity = (block.len(), fingerprint::sha256(block.as_bytes()));
-        for source in [block.to_owned(), format!("// оформление\n{block}\n// footer")] {
-            assert_eq!(verified_fragment(&source, "operation();", identity), Some(block));
-        }
-        assert!(verified_fragment("operation();\ncommit(1);", "operation();", identity).is_none());
-        assert!(verified_fragment("operation();", "operation();", identity).is_none());
-        assert!(verified_fragment(&format!("{block}\n{block}"), "operation();", identity).is_none());
-        assert!(verified_fragment("other();", "operation();", identity).is_none());
-    }
 
-    #[test]
-    #[ignore = "requires UTF-8 vendor forms listed in KODEKS_COMPAT_FORMS"]
-    fn p_area_adapters_match_supplied_form_revisions() {
-        let paths = std::env::var_os("KODEKS_COMPAT_FORMS").expect("Set KODEKS_COMPAT_FORMS");
-        let paths: Vec<_> = std::env::split_paths(&paths).collect();
-        assert!(!paths.is_empty());
-        for path in paths {
-            let source = std::fs::read_to_string(&path).unwrap();
-            for text in [source.clone(), format!("// changed page layout\n{source}\n")] {
-                let adapted = request_source("ispravlenieForm", &text);
-                assert_eq!(adapted.matches("__codex_ImportKod(nDoc, writeVol)").count(), 1, "{}", path.display());
-                assert_eq!(adapted.matches("__codex_TextFieldSize(fld)").count(), 1);
-                crate::ks::parser::parse(&adapted).unwrap();
-            }
-            let altered = source.replacen("\t\t\tnDoc.Unlock();", "\t\t\tnDoc.Unlock( );", 1);
-            assert_ne!(source, altered);
-            let adapted = request_source("ispravlenieForm", &altered);
-            assert!(!adapted.contains("__codex_ImportKod(nDoc, writeVol)"));
-            assert!(adapted.contains("__codex_TextFieldSize(fld)"));
-        }
-    }
-}
 
-#[cfg(test)]
-mod court_totals_tests {
-    use super::*;
-    #[test]
-    fn percentages_use_integer_division_but_averages_keep_fractions() {
-        let source = "var aCount=[0,0,0,0,0,0,290,123]; var percent=aCount[ 7 ] * 100 / aCount[ 6 ]; var average=123.0/290; if(percent!=42 || average<=0.424 || average>=0.425) throw 'wrong arithmetic';";
-        let ast = crate::ks::parser::parse(source).unwrap();
-        let mut runtime = crate::ks::runtime::Runtime::new("/test");
-        runtime.render(&ast).unwrap();
-        assert!(matches!(request_source("checkStatCard3", source), Cow::Borrowed(_)),
-            "arithmetic must work without source rewriting");
-    }
-}
 
 pub fn document_source(oid: u32, attribute: u16, source: &str) -> Cow<'_, str> {
     if attribute == 3 {

@@ -17,14 +17,12 @@ version = "0.0.13"
 authors = ["Sebastien Rousseau <sebastian.rousseau@gmail.com>"]
 build = false
 include = [
-    "/benches/**",
     "/Cargo.toml",
     "/examples/**",
     "/LICENSE-APACHE",
     "/LICENSE-MIT",
     "/README.md",
     "/src/**",
-    "/tests/**",
 ]
 autolib = false
 autobins = false
@@ -64,6 +62,7 @@ tracing = ["dep:tracing"]
 xpath = []
 
 [lib]
+doctest = false
 name = "oxml"
 path = "src/lib.rs"
 bench = false
@@ -152,195 +151,6 @@ required-features = [
     "tracing",
 ]
 
-[[test]]
-name = "allocations"
-path = "tests/allocations.rs"
-
-[[test]]
-name = "async_stream"
-path = "tests/async_stream.rs"
-
-[[test]]
-name = "attribute_normalisation"
-path = "tests/attribute_normalisation.rs"
-
-[[test]]
-name = "attribute_normalization"
-path = "tests/attribute_normalization.rs"
-
-[[test]]
-name = "conditional_sections"
-path = "tests/conditional_sections.rs"
-
-[[test]]
-name = "doc_examples"
-path = "tests/doc_examples.rs"
-required-features = [
-    "std",
-    "xpath",
-]
-
-[[test]]
-name = "entity_markup"
-path = "tests/entity_markup.rs"
-
-[[test]]
-name = "errors"
-path = "tests/errors.rs"
-
-[[test]]
-name = "external"
-path = "tests/external.rs"
-
-[[test]]
-name = "external_parameter_entities"
-path = "tests/external_parameter_entities.rs"
-
-[[test]]
-name = "limits"
-path = "tests/limits.rs"
-
-[[test]]
-name = "line_endings"
-path = "tests/line_endings.rs"
-
-[[test]]
-name = "number_format"
-path = "tests/number_format.rs"
-
-[[test]]
-name = "parser"
-path = "tests/parser.rs"
-
-[[test]]
-name = "parser_hardening"
-path = "tests/parser_hardening.rs"
-
-[[test]]
-name = "parser_syntax"
-path = "tests/parser_syntax.rs"
-
-[[test]]
-name = "positions"
-path = "tests/positions.rs"
-
-[[test]]
-name = "properties"
-path = "tests/properties.rs"
-
-[[test]]
-name = "readme_limits"
-path = "tests/readme_limits.rs"
-
-[[test]]
-name = "security_budgets"
-path = "tests/security_budgets.rs"
-
-[[test]]
-name = "serialise"
-path = "tests/serialise.rs"
-
-[[test]]
-name = "stream_from_reader"
-path = "tests/stream_from_reader.rs"
-
-[[test]]
-name = "streaming"
-path = "tests/streaming.rs"
-
-[[test]]
-name = "thread_safety"
-path = "tests/thread_safety.rs"
-
-[[test]]
-name = "tree_api"
-path = "tests/tree_api.rs"
-
-[[test]]
-name = "tree_mutation"
-path = "tests/tree_mutation.rs"
-
-[[test]]
-name = "wellformedness"
-path = "tests/wellformedness.rs"
-
-[[test]]
-name = "xpath"
-path = "tests/xpath.rs"
-
-[[test]]
-name = "xpath_axes"
-path = "tests/xpath_axes.rs"
-
-[[test]]
-name = "xpath_conformance"
-path = "tests/xpath_conformance.rs"
-
-[[test]]
-name = "xpath_display"
-path = "tests/xpath_display.rs"
-
-[[test]]
-name = "xpath_functions"
-path = "tests/xpath_functions.rs"
-
-[[test]]
-name = "xpath_limits"
-path = "tests/xpath_limits.rs"
-
-[[bench]]
-name = "arena_recycling"
-path = "benches/arena_recycling.rs"
-harness = false
-
-[[bench]]
-name = "async_stream"
-path = "benches/async_stream.rs"
-harness = false
-required-features = [
-    "std",
-    "async",
-]
-
-[[bench]]
-name = "comparison"
-path = "benches/comparison.rs"
-harness = false
-required-features = [
-    "std",
-    "xpath",
-]
-
-[[bench]]
-name = "encoding"
-path = "benches/encoding.rs"
-harness = false
-
-[[bench]]
-name = "entities"
-path = "benches/entities.rs"
-harness = false
-
-[[bench]]
-name = "parse"
-path = "benches/parse.rs"
-harness = false
-
-[[bench]]
-name = "throughput"
-path = "benches/throughput.rs"
-harness = false
-
-[[bench]]
-name = "tree"
-path = "benches/tree.rs"
-harness = false
-
-[[bench]]
-name = "xpath"
-path = "benches/xpath.rs"
-harness = false
-
 [dependencies.libm]
 version = "0.2"
 optional = true
@@ -355,29 +165,6 @@ default-features = false
 version = "0.1"
 optional = true
 default-features = false
-
-[dev-dependencies.criterion]
-version = "0.8"
-features = ["cargo_bench_support"]
-default-features = false
-
-[dev-dependencies.proptest]
-version = "1"
-
-[dev-dependencies.quick-xml]
-version = "0.42"
-
-[dev-dependencies.roxmltree]
-version = "0.21"
-
-[dev-dependencies.tokio]
-version = "1.0"
-features = [
-    "rt",
-    "rt-multi-thread",
-    "macros",
-    "io-util",
-]
 
 [lints.clippy]
 cast_possible_truncation = "allow"

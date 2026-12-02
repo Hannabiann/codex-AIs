@@ -295,12 +295,3 @@ pub fn admin_html(html: String, object: &str) -> String {
         }
     }).into_owned()
 }
-
-#[cfg(test)]
-#[path = "runtime_logs_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-pub(crate) fn rotate_for_test(root: &Path, from: &str, to: &str) {
-    rotation::rotate_test(root, from, to);
-}

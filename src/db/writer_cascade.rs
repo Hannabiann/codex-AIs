@@ -824,10 +824,6 @@ pub(crate) fn recover_root(root: &Path) -> Result<usize, String> {
     Ok(count)
 }
 fn fault_point(phase: &str) -> Result<(), String> {
-    #[cfg(test)]
-    if TEST_FAULT.with(|f| f.borrow().as_deref() == Some(phase)) {
-        return Err("Simulated publication failure".into());
-    }
     #[cfg(feature = "fault-injection")]
     {
         if std::env::var("CODEX_CASCADE_FAULT").ok().as_deref() == Some(phase) {
@@ -846,11 +842,8 @@ fn fault_point(phase: &str) -> Result<(), String> {
     let _ = phase;
     Ok(())
 }
-#[cfg(test)]
-thread_local! {static TEST_FAULT: RefCell<Option<String>> = const { RefCell::new(None) };}
-#[cfg(test)]
-#[path = "writer_cascade_tests.rs"]
-mod tests;
+
+
 fn has_marker(path: &Path, manifest: &[u8]) -> Result<bool, String> {
     match fs::read(path) {
         Ok(bytes) => {

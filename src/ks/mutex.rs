@@ -112,22 +112,3 @@ impl Drop for NamedMutex {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn shared_handle_does_not_treat_another_threads_hold_as_reentry() {
-        let m=Arc::new(NamedMutex::unnamed());
-        m.acquire(None).unwrap();m.acquire(None).unwrap();
-        let other=m.clone();
-        std::thread::spawn(move || {
-            assert!(!other.acquire(Some(Duration::ZERO)).unwrap());
-            assert!(other.release().is_err());
-        }).join().unwrap();
-        m.release().unwrap();
-        std::thread::spawn(move || {
-            assert!(m.acquire(Some(Duration::ZERO)).unwrap());m.release().unwrap();
-        }).join().unwrap();
-    }
-}

@@ -44,7 +44,3 @@ pub(super) fn test(op: &str, a: &str, b: &str) -> bool {
         _ => unreachable!("comparison operator"),
     }
 }
-
-#[cfg(test)]
-#[path = "field_comparison_tests.rs"]
-mod tests;

@@ -441,7 +441,3 @@ impl Runtime<'_> {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "system_settings_tests.rs"]
-mod tests;

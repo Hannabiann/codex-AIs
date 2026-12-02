@@ -92,4 +92,4 @@
 
 Это проверка конкретных групп методов, а не подтверждение полноты всех API KS. Методы, которые отсутствуют и в проверенном kodweb, не добавляются по аналогии с JavaScript или JDBC. Другие форматы дат, типы SQL-полей и версии оригинального сервера требуют отдельных эталонов.
 
-Основные файлы: [host.rs](../src/ks/host.rs), [database.rs](../src/ks/database.rs), [date.rs](../src/ks/date.rs), [runtime.rs](../src/ks/runtime.rs), [эталоны API](../src/ks/host_api_cases.rs), [эталоны функций](../src/ks/function_argument_cases.rs), [тесты исполнителя](../src/ks/language_tests.rs).
+Основные файлы: [host.rs](../src/ks/host.rs), [database.rs](../src/ks/database.rs), [date.rs](../src/ks/date.rs), [runtime.rs](../src/ks/runtime.rs), эталоны API (локальный набор), эталоны функций (локальный набор), тесты исполнителя (локальный набор).

@@ -465,14 +465,3 @@ impl BinaryOp {
         SYMBOLS[self as usize]
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Every parser frame holds a few of these; see [`Expr::Variable`].
-    #[test]
-    fn expr_stays_small() {
-        assert!(core::mem::size_of::<Expr>() <= 40);
-    }
-}

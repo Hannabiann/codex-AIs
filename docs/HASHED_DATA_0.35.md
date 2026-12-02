@@ -60,4 +60,4 @@ HTTP-обработчик принимает шесть штатных бина�
 
 Хэширование вложений не заменяет создание и проверку электронной подписи. `CAdESCOM.SignedData`, работа с сертификатами и произвольные COM-объекты не реализуются этим изменением. Совместимость проверялась с указанной версией kodweb и установленным компонентом; другие версии компонентов могут иметь отличия.
 
-Код: [HashedData](../src/ks/hashed_data.rs), [эталоны](../src/ks/hashed_data_cases.rs), [бинарные загрузки](../src/http_form.rs), [XML](../src/ks/xml_report.rs), [выделение OID](../src/db/mainkey.rs). Связанные изменения: [хостовые API KS](KS_HOST_API_0.35.md).
+Код: [HashedData](../src/ks/hashed_data.rs), [бинарные загрузки](../src/http_form.rs), [XML](../src/ks/xml_report.rs), [выделение OID](../src/db/mainkey.rs). Связанные изменения: [хостовые API KS](KS_HOST_API_0.35.md).

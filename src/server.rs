@@ -477,9 +477,7 @@ struct RequestJob {
 }
 #[path = "server_exchange_queue.rs"]
 mod scheduled_exchange;
-#[cfg(test)]
-#[path = "server_scheduling_tests.rs"]
-mod scheduling_tests;
+
 struct Worker {
     sender: tokio::sync::mpsc::Sender<RequestJob>,
 }

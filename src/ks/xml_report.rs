@@ -1,23 +1,6 @@
 //! Portable XML stream adapters used by the original report libraries.
 use super::*;
-#[cfg(test)]
-mod writer_tests {
-    use super::*;
-    #[test]
-    fn writer_encoding_matches_native_and_is_independent_of_stream_charset() {
-        for (encoding, expected) in [
-            ("windows-1251", "PHJvb3Q+0fPkICZhbXA7IPLl6vHyPC9yb290Pg=="),
-            ("utf-8", "PHJvb3Q+0KHRg9C0ICZhbXA7INGC0LXQutGB0YI8L3Jvb3Q+"),
-        ] {
-            let source = format!("var s=new VirtualText();var w=new XMLBaseTagWriter(s,'{encoding}');var f=new SAXTagFilter();f.setHandler(w);f.StartElement('root');f.Characters('Суд & текст');f.EndElement();s.reset();var b=ToBase64(s);Output().PrintS(b.read(b.length));");
-            for compiled in [false, true] {
-                let ast = if compiled { crate::ks::compiled::parse(&crate::ks::compiler::compile(&source).unwrap()).unwrap() }
-                    else { parser::parse(&source).unwrap() };
-                assert_eq!(Runtime::new("/test").run(&ast).unwrap(), expected);
-            }
-        }
-    }
-}
+
 fn escaped(s: &str, attribute: bool) -> String {
     let s = s
         .replace('&', "&amp;")
