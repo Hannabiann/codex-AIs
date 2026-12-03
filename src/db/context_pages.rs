@@ -97,6 +97,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         let mut cache = self.object_pages.borrow_mut();
         if !cache.contains_key(&key) {
             let predicate: BoundPredicate = q.predicate.bind(area)?;
+            let (predicate, _) = self.resolve_sql_links(scope, area, &predicate)?;
             let mut candidates = Vec::new();
             let mut by_mount = Vec::new();
             for mount in self.mounts(scope)? {

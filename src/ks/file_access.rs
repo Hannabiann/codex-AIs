@@ -81,7 +81,7 @@ impl ReadFile {
         Ok(match self.properties.borrow().get("\0stream") {Some(Value::ReadStream(s))=>Some(s.clone()),_=>None})
     }
     pub fn set(&self,key:&str,value:Value)->Result<(),Fault> {
-        let change=super::shared_graph::Mutation::begin(Some(&self.properties),Some(key.into()))?;
+        let change=super::shared_graph::Mutation::begin(Some(&self.properties),Some(key))?;
         self.properties.borrow_mut().insert(key.into(),value);
         change.finish(Ok(()))
     }

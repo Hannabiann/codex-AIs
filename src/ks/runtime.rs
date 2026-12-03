@@ -2,6 +2,9 @@
 
 use super::parser::{self, Expr, Part, Stmt};
 use super::number::Number;
+#[path = "call_arguments.rs"]
+mod call_arguments;
+use call_arguments::CallArguments;
 #[path = "array_search.rs"]
 mod array_search;
 #[path = "base64.rs"]
@@ -128,7 +131,7 @@ struct Function {
     local_assignments: bool,
     // A native function's own name refers to this invocation, not to the
     // mutable global declaration. Returned invocation handles retain arguments.
-    activation_args: Option<Object>,
+    activation_args: Option<Rc<CallArguments>>,
 }
 #[derive(Clone)]
 enum Enumeration {
@@ -557,7 +560,7 @@ pub struct Runtime<'a> {
     document_cells: RefCell<Vec<std::rc::Weak<RefCell<HashMap<String, Value>>>>>,
     attribute: Option<Box<dyn Fn(u32, &str) -> Result<u16, String> + 'a>>,
     with_objects: Vec<Object>,
-    call_arguments: Vec<(Rc<Function>, Object)>,
+    call_arguments: Vec<(Rc<Function>, Rc<CallArguments>)>,
     query: Option<Query<'a>>,
     pub scheduler: super::scheduler::Scheduler,
     http_replica: bool,
@@ -1022,7 +1025,7 @@ impl<'a> Runtime<'a> {
         if let Value::WritableField(f)=&obj { self.synchronize_shared_database(f.doc.borrow().scope)?; }
         let document_properties = obj.document_properties().or_else(|| match &obj {Value::ReadStream(s)=>Some(s.properties.clone()),_=>None});
         let tracked = match &obj { Value::Object(o) | Value::Array(o) | Value::Document(_, _, o) => Some(o), Value::Function(f)=>Some(&f.properties), _ => document_properties.as_ref() };
-        let mutation = shared_graph::Mutation::begin(tracked, Some(key.clone()))?;
+        let mutation = shared_graph::Mutation::begin(tracked, Some(&key))?;
         let result = self.assign_member_inner(obj, key, v);
         mutation.finish(result)
     }
@@ -1036,7 +1039,7 @@ impl<'a> Runtime<'a> {
             return hashed_data::set_property(object, &key, &v);
         }
         if let Value::Xml(object) = &obj {
-            return xml_ole::set_property(object, &key, v);
+            return self.xml_set_property(object, &key, v);
         }
         // K5 accepts property assignment on boxed scalar values without
         // changing the scalar. The participant form submits case as a number,
@@ -1500,17 +1503,6 @@ impl<'a> Runtime<'a> {
                 return Ok(value.clone());
             }
         }
-        // Native request arguments are case-insensitive (toolbar prevDoc is
-        // read as prevdoc by ispravlenieForm). Ordinary KS locals remain exact.
-        if let Some(key) = self
-            .request_parameters
-            .iter()
-            .find(|k| k.eq_ignore_ascii_case(n))
-        {
-            if let Some(v) = self.scopes[0].borrow().get(key) {
-                return Ok(v.clone());
-            }
-        }
         match n {
             "Shell" => Ok(Value::Object(Rc::new(RefCell::new(HashMap::from([(
                 "Execute".into(),
@@ -1584,7 +1576,7 @@ impl<'a> Runtime<'a> {
     fn set(&mut self, n: &str, v: Value) -> Result<(), Fault> {
         for o in self.with_objects.iter().rev() {
             if Self::property(o, n)?.is_some() {
-                let mutation = shared_graph::Mutation::begin(Some(o), Some(n.into()))?;
+                let mutation = shared_graph::Mutation::begin(Some(o), Some(n))?;
                 o.borrow_mut().insert(n.into(), v);
                 return mutation.finish(Ok(()));
             }
@@ -1602,12 +1594,15 @@ impl<'a> Runtime<'a> {
                 if Rc::ptr_eq(scope, &self.scopes[0]) && self.global_is_shared(n) {
                     self.shared_globals.set(n, &v)?;
                 }
-                let mutation=shared_graph::Mutation::begin(Some(scope),Some(n.into()))?;
+                let mutation=shared_graph::Mutation::begin(Some(scope),Some(n))?;
                 scope.borrow_mut().insert(n.into(), v);
                 return mutation.finish(Ok(()));
             }
         }
-        if self.scopes.len() > 1 {
+        {
+            // Existing Connection properties are request bindings at both the
+            // top level and inside a function. A deleted property is absent:
+            // a later assignment creates an ordinary global, as in kodweb.
             let receiver = self.scopes.first().and_then(|scope| scope.borrow().get("this").cloned());
             if let Some(Value::Object(receiver)) = receiver {
                 if Self::property(&receiver, n)?.is_some() {
@@ -2196,24 +2191,6 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
-        // HTTP argument names are case-insensitive on Connection objects,
-        // including bracket access used by compiled KS (mp_g_this["name"]).
-        if let Value::Object(object) = &base {
-            let map = object.borrow();
-            if !map.contains_key(&key)
-                && matches!(map.get("\0typename"),Some(Value::String(n)) if **n==*"Connection")
-            {
-                if let Some(name) = self
-                    .request_parameters
-                    .iter()
-                    .find(|n| n.eq_ignore_ascii_case(&key))
-                {
-                    if let Some(value) = map.get(name) {
-                        return Ok(value.clone());
-                    }
-                }
-            }
-        }
         match (base, key.as_str()) {
             (Value::Native(n), _) if n == "String" && key.parse::<i64>().is_ok() => Ok(Value::Null),
             (Value::Native(n), "styles") if n=="KodeksFormatRTFWriter" => {
@@ -2414,7 +2391,7 @@ impl<'a> Runtime<'a> {
             .into()),
             (Value::FilePath(p), _) => Ok(Value::PathMethod(p, key)),
             (Value::Function(f), _) if f.activation_args.is_some() => Ok(if key == "arguments" {
-                Value::Arguments(f.activation_args.as_ref().unwrap().clone())
+                Value::Arguments(f.activation_args.as_ref().unwrap().object())
             } else { Value::Null }),
             (Value::Function(f), "prototype") => Ok(Value::Function(f)),
             (Value::Function(f), _) => {
@@ -2843,7 +2820,7 @@ impl<'a> Runtime<'a> {
         if matches!(op, "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>")
             && !(op == "+" && (matches!(x, Value::String(_) | Value::Bool(_)) || matches!(y, Value::String(_) | Value::Bool(_)))) {
             return x.arithmetic_number()?.arithmetic(op, y.arithmetic_number()?)
-                .map(Value::Number).map_err(|e| Fault::Script(Value::ScriptException(e.into())));
+                .map(Value::Number).map_err(|e| if e=="Division by zero" { Fault::api(7013, "") } else { Fault::Script(Value::ScriptException(e.into())) });
         }
         if let (Value::Number(a), Value::Number(b)) = (&x, &y) {
             let comparison = a.compare(*b);
@@ -3399,14 +3376,30 @@ impl<'a> Runtime<'a> {
                 if op == "delete" {
                     if let Expr::Name(name) = e.as_ref() {
                         for scope in self.scopes.iter().rev() {
+                            if self.scopes.len() > 1 && Rc::ptr_eq(scope, &self.scopes[0]) { continue; }
                             if scope.borrow().contains_key(name) {
-                                if Rc::ptr_eq(scope,&self.scopes[0]) && self.global_is_shared(name) {
+                                if Rc::ptr_eq(scope, &self.scopes[0]) && self.global_is_shared(name) {
                                     self.shared_globals.delete(name)?;
                                 }
-                                let mutation=shared_graph::Mutation::begin(Some(scope),Some(name.clone()))?;
+                                let mutation = shared_graph::Mutation::begin(Some(scope), Some(name))?;
                                 scope.borrow_mut().remove(name);
                                 return mutation.finish(Ok(Value::Null));
                             }
+                        }
+                        let receiver = self.scopes.first().and_then(|s| s.borrow().get("this").cloned());
+                        if let Some(Value::Object(receiver)) = receiver {
+                            if Self::property(&receiver, name)?.is_some() {
+                                let mutation = shared_graph::Mutation::begin(Some(&receiver), Some(name))?;
+                                receiver.borrow_mut().remove(name);
+                                return mutation.finish(Ok(Value::Null));
+                            }
+                        }
+                        if self.scopes.len() > 1 && self.scopes[0].borrow().contains_key(name) {
+                            if self.global_is_shared(name) { self.shared_globals.delete(name)?; }
+                            let scope = &self.scopes[0];
+                            let mutation = shared_graph::Mutation::begin(Some(scope), Some(name))?;
+                            scope.borrow_mut().remove(name);
+                            return mutation.finish(Ok(Value::Null));
                         }
                         return Ok(Value::Null);
                     }
@@ -3417,7 +3410,7 @@ impl<'a> Runtime<'a> {
                     let key = self.eval(key)?.text();
                     let properties = base.document_properties();
                     let tracked = match &base { Value::Object(o) | Value::Array(o) | Value::Document(_, _, o) => Some(o), Value::Function(f)=>Some(&f.properties), _ => properties.as_ref() };
-                    let mutation = shared_graph::Mutation::begin(tracked, Some(key.clone()))?;
+                    let mutation = shared_graph::Mutation::begin(tracked, Some(&key))?;
                     match base {
                         Value::Arguments(_) => return Ok(Value::Null),
                         Value::Array(o) => {
@@ -3446,7 +3439,7 @@ impl<'a> Runtime<'a> {
                                 if let Some(Value::Object(prototype)) =
                                     f.properties.borrow().get("prototype")
                                 {
-                                    let change=shared_graph::Mutation::begin(Some(prototype),Some(key.clone()))?;
+                                    let change=shared_graph::Mutation::begin(Some(prototype),Some(&key))?;
                                     prototype.borrow_mut().remove(&key);
                                     change.finish(Ok(()))?;
                                 }
@@ -5194,7 +5187,7 @@ impl<'a> Runtime<'a> {
                             }
                             Ok(super::host::Arg::Database(scope))
                         }
-                        Value::String(s) => Ok(super::host::Arg::String(s.to_string())),
+                        Value::String(s) => Ok(super::host::Arg::String(s)),
                         Value::Number(n) => Ok(super::host::Arg::Number(n.as_f64())),
                         Value::List(list) => {
                             let list=list.borrow();Ok(super::host::Arg::List(super::host::BoundList{
@@ -6158,7 +6151,7 @@ impl<'a> Runtime<'a> {
             {
                 Ok(Value::ReadOnlyObject(o))
             }
-            Value::Function(f) => self.invoke(f, values.clone(), receiver, label.clone()),
+            Value::Function(f) => self.invoke_values(f, &values, receiver, label.clone()),
             Value::Null if matches!(&receiver, Some(Value::Object(o)|Value::Array(o)|Value::ReadOnlyObject(o)|Value::Application(o)) if o.borrow().contains_key(&label)) => Err(Fault::api(7010,"")),
             Value::Null if receiver.is_none()
                 && self.scopes.iter().any(|scope| scope.borrow().contains_key(&label)) => {
@@ -6188,10 +6181,23 @@ impl<'a> Runtime<'a> {
     fn invoke(
         &mut self,
         f: Rc<Function>,
-        mut values: Vec<Value>,
+        values: Vec<Value>,
         receiver: Option<Value>,
         _label: String,
     ) -> Result<Value, Fault> {
+        self.invoke_values(f, &values, receiver, _label)
+    }
+    fn invoke_values(
+        &mut self,
+        f: Rc<Function>,
+        values: &[Value],
+        receiver: Option<Value>,
+        _label: String,
+    ) -> Result<Value, Fault> {
+        // Keep the caller's arguments available for error diagnostics without
+        // cloning the vector on every call. Only registry argument rewriting
+        // needs an owned vector before binding the function parameters.
+        let mut values = std::borrow::Cow::Borrowed(values);
         shared_graph::refresh(&f.properties)?;
         if _label == "waitForJobEnd"
             && matches!(f.properties.borrow().get("\0name"), Some(Value::String(name)) if **name == *"mp_at_CJobsQueue_waitForJobEnd")
@@ -6207,7 +6213,7 @@ impl<'a> Runtime<'a> {
             }
         }
         let registry_cell = if _label == "fullCell" {
-            self.registry_cell_target(&mut values)?
+            self.registry_cell_target(values.to_mut())?
         } else {
             None
         };
@@ -6234,12 +6240,7 @@ impl<'a> Runtime<'a> {
         let mut scope = HashMap::new();
         if f.local_assignments { scope.insert("\0local_assignments".into(), Value::Bool(true)); }
         scope.insert("this".into(), receiver.unwrap_or(self.get("this")?));
-        let mut args = HashMap::new();
-        for (i, v) in values.iter().enumerate() {
-            args.insert(i.to_string(), v.clone());
-        }
-        args.insert("length".into(), Value::numeric(values.len() as f64));
-        let args = Rc::new(RefCell::new(args));
+        let args = CallArguments::new(values.to_vec());
         self.call_arguments.push((f.clone(), args.clone()));
         // Dynamic with bindings belong to the calling statement, not the callee.
         let outer_with = std::mem::take(&mut self.with_objects);

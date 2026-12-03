@@ -68,5 +68,10 @@ pub struct SnapshotCell<T>(Cell<T>);
 impl<T: Clone> SnapshotCell<T> {
     pub fn new(value: T) -> Self { Self(Cell::new(value)) }
     pub fn borrow(&self) -> T { self.0.borrow().clone() }
+    /// Copy only the requested metadata, then release the lock. The callback
+    /// must not enter the database or lock another host handle.
+    pub fn inspect<R>(&self, read: impl FnOnce(&T) -> R) -> R {
+        read(&self.0.borrow())
+    }
     pub fn borrow_mut(&self) -> MutexGuard<'_, T> { self.0.borrow_mut() }
 }

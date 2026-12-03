@@ -1,8 +1,8 @@
 # Лицензии зависимостей
 
-Инвентаризация пакетов зафиксированного `Cargo.lock`, включая зависимости сборки и пакеты других платформ/неактивных возможностей. Наличие в списке не означает включения кода пакета в каждый бинарник. Исходники зависимостей получает Cargo; тексты уведомлений приложены без изменения. Лицензия проекта не заменяет лицензии зависимостей.
+Инвентаризация пакетов зафиксированного `Cargo.lock`, включая зависимости сборки и пакеты других платформ/неактивных возможностей, а также встроенных libxml2/libxslt. Наличие в списке не означает включения кода пакета в каждый бинарник. Исходники Rust-зависимостей получает Cargo; исходники XML/XSLT-библиотек находятся в `vendor/`. Тексты уведомлений приложены без изменения. Лицензия проекта не заменяет лицензии зависимостей.
 
-| Пакет | Версия | SPDX из метаданных Cargo | Уведомления |
+| Пакет | Версия | Лицензия | Уведомления |
 |---|---|---|---|
 | addr2line | 0.27.1 | Apache-2.0 OR MIT | [Тексты](docs/licenses/addr2line-0.27.1/) |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | [Тексты](docs/licenses/adler2-2.0.1/) |
@@ -17,6 +17,7 @@
 | cc | 1.11.2 | MIT OR Apache-2.0 | [Тексты](docs/licenses/cc-1.11.2/) |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | [Тексты](docs/licenses/cfg-if-1.0.5/) |
 | cfg_aliases | 0.2.2 | MIT | [Тексты](docs/licenses/cfg_aliases-0.2.2/) |
+| cmake | 0.1.58 | MIT OR Apache-2.0 | [Тексты](docs/licenses/cmake-0.1.58/) |
 | charset | 0.1.5 | Apache-2.0 OR MIT | [Тексты](docs/licenses/charset-0.1.5/) |
 | constant_time_eq | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | [Тексты](docs/licenses/constant_time_eq-0.6.2/) |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | [Тексты](docs/licenses/cpufeatures-0.2.17/) |
@@ -38,6 +39,8 @@
 | indexmap | 2.14.2 | Apache-2.0 OR MIT | [Тексты](docs/licenses/indexmap-2.14.2/) |
 | js-sys | 0.3.107 | MIT OR Apache-2.0 | [Тексты](docs/licenses/js-sys-0.3.107/) |
 | libc | 0.2.191 | MIT OR Apache-2.0 | [Тексты](docs/licenses/libc-0.2.191/) |
+| libxml2 | 2.15.4 | MIT и уведомления в исходниках | [Уведомления](docs/licenses/libxml2-2.15.4/) · [состав копии](vendor/libxml2/CODEX-CHANGES.md) |
+| libxslt / libexslt | 1.1.45 | MIT | [Уведомления](docs/licenses/libxslt-1.1.45/) · [изменения](vendor/libxslt/CODEX-CHANGES.md) |
 | mailparse | 0.18.0 | 0BSD | [Тексты](docs/licenses/mailparse-0.18.0/) |
 | md-5 | 0.10.6 | MIT OR Apache-2.0 | [Тексты](docs/licenses/md-5-0.10.6/) |
 | memchr | 2.8.3 | Unlicense OR MIT | [Тексты](docs/licenses/memchr-2.8.3/) |

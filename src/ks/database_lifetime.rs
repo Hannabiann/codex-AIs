@@ -11,9 +11,15 @@ use std::{
 struct Reachable {
     scopes: BTreeSet<u32>,
     objects: HashSet<usize>,
+    arguments: HashSet<usize>,
     pending: Vec<Value>,
 }
 impl Reachable {
+    fn arguments(&mut self, arguments: &Rc<super::CallArguments>) {
+        if self.arguments.insert(Rc::as_ptr(arguments) as usize) {
+            self.pending.extend(arguments.roots());
+        }
+    }
     fn object(&mut self, object: &Object) {
         if self.objects.insert(Rc::as_ptr(object) as usize) {
             self.pending.extend(object.borrow().values().cloned());
@@ -46,7 +52,7 @@ impl Reachable {
                     for o in f.env.iter() {
                         self.object(o);
                     }
-                    if let Some(arguments) = &f.activation_args { self.object(arguments); }
+                    if let Some(arguments) = &f.activation_args { self.arguments(arguments); }
                 }
                 Value::Document(_, s, o) | Value::DocumentMethod(_, s, _, o) => {
                     self.scope(s, runtime);
@@ -143,7 +149,7 @@ impl Runtime<'_> {
         live.object(&self.http_output);
         for (function, arguments) in &self.call_arguments {
             live.pending.push(Value::Function(function.clone()));
-            live.object(arguments);
+            live.arguments(arguments);
         }
         live.pending.extend(self.caught.iter().cloned());
         live.drain(self);

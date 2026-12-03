@@ -5,6 +5,8 @@ mod context_cache;
 mod context_pages;
 #[path = "context_preview.rs"]
 mod context_preview;
+#[path = "context_links.rs"]
+mod context_links;
 use super::{fields::Record, schema::Schema, Db4Engine, RecordLookup, VirtualDir};
 use crate::ks::{
     database::{DatabaseHost, Volume},
@@ -87,6 +89,7 @@ pub struct Contexts<E> {
     timings: Timings,
     schemas: RefCell<BTreeMap<u32, std::sync::Arc<Schema>>>,
     queries: RefCell<BTreeMap<(u32, String), Vec<u32>>>,
+    sql_links: RefCell<context_links::LinkCache>,
     object_pages: RefCell<BTreeMap<(u32, String), context_pages::ObjectPages>>,
     records: RefCell<RecordCache>,
     fulltext: RefCell<BTreeMap<(u32, String), super::free_text::ResultData>>,
@@ -189,6 +192,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             timings: Timings::default(),
             schemas: RefCell::new(BTreeMap::new()),
             queries: RefCell::new(BTreeMap::new()),
+            sql_links: RefCell::new(context_links::LinkCache::default()),
             object_pages: RefCell::new(BTreeMap::new()),
             fulltext: RefCell::new(BTreeMap::new()),
             word_statistics: RefCell::new(BTreeMap::new()),
@@ -237,6 +241,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             .borrow_mut()
             .insert(scope, std::sync::Arc::new(schema));
         self.queries.borrow_mut().retain(|(s, _), _| *s != scope);
+        self.sql_links.borrow_mut().remove_scope(scope);
         self.object_pages
             .borrow_mut()
             .retain(|(s, _), _| *s != scope);
@@ -271,6 +276,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
     }
     fn clear_scope_cache(&mut self, scope: u32) {
         self.schemas.borrow_mut().remove(&scope);
+        self.sql_links.borrow_mut().remove_scope(scope);
         self.record_mounts.borrow_mut().retain(|(s, _), _| *s != scope);
         self.queries.borrow_mut().retain(|(s, _), _| *s != scope);
         self.object_pages.borrow_mut().retain(|(s, _), _| *s != scope);
@@ -470,6 +476,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             self.record_mounts.borrow_mut().clear();
             *self.records.borrow_mut() = RecordCache::default();
             self.queries.borrow_mut().clear();
+            *self.sql_links.borrow_mut() = context_links::LinkCache::default();
             self.object_pages.borrow_mut().clear();
             self.fulltext.borrow_mut().clear();
             self.word_statistics.borrow_mut().clear();
@@ -1201,58 +1208,10 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         {
             return Err("Distribution query must select judge identities".into());
         }
-        let predicate = q.predicate.bind(area)?;
-        fn current_judge(p: &crate::ks::sql::BoundPredicate) -> crate::ks::sql::BoundPredicate {
-            use crate::ks::sql::BoundPredicate as P;
-            match p {
-                P::Link { attribute: 2, .. } => P::All,
-                P::And(a, b) => P::And(Box::new(current_judge(a)), Box::new(current_judge(b))),
-                _ => p.clone(),
-            }
-        }
-        fn work_section(
-            p: &crate::ks::sql::BoundPredicate,
-        ) -> Option<crate::ks::sql::BoundPredicate> {
-            use crate::ks::sql::BoundPredicate as P;
-            match p {
-                P::Link { attribute: 2, .. } => Some(p.clone()),
-                P::And(a, b) => work_section(a).or_else(|| work_section(b)),
-                _ => None,
-            }
-        }
-        let section = work_section(&predicate).ok_or("Distribution work section missing")?;
-        let current = current_judge(&predicate);
-        let mut candidates = std::collections::BTreeSet::new();
-        for mount in self.mounts(scope)? {
-            let ids = match self.engine.indexed_volume(&mount.key, area.id, &section)? {
-                Some(ids) => ids,
-                None => self
-                    .extra
-                    .indexed_volume(&mount.key, area.id, &section)?
-                    .unwrap_or_default(),
-            };
-            candidates.extend(ids);
-        }
-        // Native distribution catalogs retain judges whose work-section link
-        // survives in an older classifier volume. Use this view for the verified
-        // category and KP selectors; ordinary SQL resolves the latest copy.
-        // Read through the normal overlay so tombstones and current fields win.
-        let mut live = Vec::new();
-        for oid in candidates {
-            if let Some(record) = self.read(scope, oid)? {
-                if record.area == area.id && current.matches_record(oid, &record) {
-                    let name = record
-                        .string(1)
-                        .map(super::decode)
-                        .unwrap_or_default()
-                        .to_lowercase();
-                    let key = encoding_rs::WINDOWS_1251.encode(&name).0.into_owned();
-                    live.push((key, oid));
-                }
-            }
-        }
-        live.sort();
-        Ok(live.into_iter().map(|(_, oid)| oid).collect())
+        // The general SQL path now implements native section membership.
+        // Keep the host entry point for existing KS adapters without a second,
+        // judge-specific interpretation of the same predicate.
+        self.query_select(scope, &q)
     }
 }
 impl<E: Deref<Target = Db4Engine>> Contexts<E> {
@@ -1531,6 +1490,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             predicate
         }
         .bind(area)?;
+        let (predicate, resolved_links) = self.resolve_sql_links(scope, area, &predicate)?;
         // Area P requests SELECT OBJECT ORDER BY the name. Keep only identities
         // and index keys; materialize the records that the KS cursor visits.
         let name_order = q
@@ -1555,7 +1515,8 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                     })
             })
             .map(|(_, desc)| *desc);
-        let (ids, indexed) = if let Some(ids) = predicate.oid_candidates() {
+        let (ids, indexed) = if let Some(ids) = predicate.oid_candidates()
+            .filter(|ids| !resolved_links || ids.len() <= 64) {
             (ids, false)
         } else {
             (

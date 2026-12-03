@@ -1,6 +1,6 @@
 [package]
 name = "codex-ais"
-version = "0.36.0"
+version = "0.37.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Portable Rust compatibility server for Kodeks-based court information systems"
@@ -38,6 +38,9 @@ md-5 = "=0.10.6"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
+
+[build-dependencies]
+cmake = "=0.1.58"
 
 # MSXML permits multiple root elements when inserting a DocumentFragment.
 # The parser and ordinary single-node insertion remain strict XML.
