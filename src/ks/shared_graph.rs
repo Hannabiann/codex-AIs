@@ -886,12 +886,12 @@ pub(super) struct Mutation {
     key: Option<String>,
 }
 impl Mutation {
-    pub(super) fn begin(object: Option<&Object>, key: Option<String>) -> Result<Self, Fault> {
+    pub(super) fn begin(object: Option<&Object>, key: Option<&str>) -> Result<Self, Fault> {
         let Some(object) = object else {
-            return Ok(Self { link: None, key });
+            return Ok(Self { link: None, key: None });
         };
         let Some((local, id)) = link(object) else {
-            return Ok(Self { link: None, key });
+            return Ok(Self { link: None, key: None });
         };
         let mut lock = super::super::mutex::NamedMutex::new(&format!(
             "codex-KS-object:{}:{id}",
@@ -901,7 +901,9 @@ impl Mutation {
         local.refresh(id, object)?;
         Ok(Self {
             link: Some((local, id, object.clone(), object.borrow().clone(), lock)),
-            key,
+            // Ordinary locals need no owned key. Shared non-directory objects
+            // publish their complete map; only the directory needs this key.
+            key: if id == 0 { key.map(str::to_owned) } else { None },
         })
     }
     pub(super) fn finish<T>(self, result: Result<T, Fault>) -> Result<T, Fault> {

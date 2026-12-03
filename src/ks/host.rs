@@ -15,18 +15,20 @@ impl Handle {
         match self {
             Self::Manager => None,
             Self::Connection(c) => Some(c.clone()),
-            Self::Statement(s) => Some(s.borrow().connection),
-            Self::Rows(r) => Some(r.borrow().connection),
+            Self::Statement(s) => Some(s.inspect(|s| s.connection.clone())),
+            Self::Rows(r) => Some(r.inspect(|r| r.connection.clone())),
         }
     }
     pub(crate) fn scope_handle(&self) -> Option<super::database::ScopeHandle> {
-        self.connection().and_then(|c| c.borrow().shared_scope)
+        self.connection().and_then(|c| c.inspect(|c| c.shared_scope.clone()))
     }
     pub(crate) fn bind_scope(&self, host: &dyn super::database::DatabaseHost) {
         if let Some(c) = self.connection() {
-            let scope = c.borrow().scope;
-            if scope != 0 && c.borrow().shared_scope.is_none() {
-                c.borrow_mut().shared_scope = host.export_scope(scope);
+            let (scope, unbound) = c.inspect(|c| (c.scope, c.shared_scope.is_none()));
+            if scope != 0 && unbound {
+                let shared_scope = host.export_scope(scope);
+                let mut connection = c.borrow_mut();
+                if connection.shared_scope.is_none() { connection.shared_scope = shared_scope; }
             }
         }
     }
@@ -43,21 +45,18 @@ impl Handle {
         }
     }
     pub(crate) fn bound_list(&self) -> Option<BoundList> {
-        match self {Self::Statement(s)=>s.borrow().bound_list.clone(),_=>None}
+        match self {Self::Statement(s)=>s.inspect(|s| s.bound_list.clone()),_=>None}
     }
     pub(crate) fn list_snapshot(&self) -> Result<(u32,u16,Vec<u32>),String> {
         let Self::Rows(r)=self else{return Err("Expected SQL result list".into());};
-        let r=r.borrow();if r.closed||r.connection.borrow().closed{return Err("SQL result closed".into());}
-        let scope = r.connection.borrow().scope;
-        Ok((scope,r.area.unwrap_or(0),r.oids.as_ref().clone()))
+        let (closed, connection, area, oids) = r.inspect(|r|
+            (r.closed, r.connection.clone(), r.area, r.oids.clone()));
+        let (connection_closed, scope) = connection.inspect(|c| (c.closed, c.scope));
+        if closed || connection_closed { return Err("SQL result closed".into()); }
+        Ok((scope, area.unwrap_or(0), oids.as_ref().clone()))
     }
     pub(crate) fn database_scope(&self) -> Option<u32> {
-        match self {
-            Self::Manager => None,
-            Self::Connection(c) => Some(c.borrow().scope),
-            Self::Statement(s) => Some(s.borrow().connection.borrow().scope),
-            Self::Rows(r) => Some(r.borrow().connection.borrow().scope),
-        }
+        self.connection().map(|c| c.inspect(|c| c.scope))
     }
 }
 #[derive(Clone, Debug)]
@@ -110,11 +109,11 @@ impl Rows {
             })
     }
 }
-pub enum Arg {
+pub enum Arg<'a> {
     List(BoundList),
     Null,
     Database(u32),
-    String(String),
+    String(&'a str),
     Number(f64),
 }
 pub enum ResultValue {
@@ -142,24 +141,29 @@ pub enum Column {
     Oid,
     Field(String),
 }
+impl Column {
+    fn name(&self) -> &str {
+        match self {
+            Self::Object => "OBJECT",
+            Self::FreeTextRank => "FREETEXT_RANK",
+            Self::Annotation => "ANNOTATION(OBJECT)",
+            Self::Oid => "OID",
+            Self::Field(name) => name,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Projection(pub Vec<Column>);
 impl Projection {
     pub fn has_fields(&self) -> bool {
         self.0.iter().any(|c| matches!(c, Column::Field(_)))
     }
-    fn index(&self, args: &[Arg]) -> Result<Option<usize>, String> {
+    fn index(&self, args: &[Arg<'_>]) -> Result<Option<usize>, String> {
         match args {
             [Arg::String(name)] => self
                 .0
                 .iter()
-                .position(|c| match c {
-                    Column::Object => name == "OBJECT",
-                    Column::FreeTextRank => name == "FREETEXT_RANK",
-                    Column::Annotation => name == "ANNOTATION(OBJECT)",
-                    Column::Oid => name == "OID",
-                    Column::Field(n) => name == n,
-                })
+                .position(|c| c.name() == *name)
                 .map(Some)
                 .ok_or_else(|| api_error(668, &format!("Ошибка выполнения SQL 42S22 \nНесуществующее поле: {name}"))),
             [Arg::Number(n)]
@@ -262,6 +266,7 @@ impl Handle {
         r: &mut Rows,
         method: &str,
         host: &dyn super::database::DatabaseHost,
+        connection: &Connection,
     ) -> Result<(), String> {
         if !matches!(
             method,
@@ -282,7 +287,7 @@ impl Handle {
             return Ok(());
         }
         if r.closed
-            || r.connection.borrow().closed
+            || connection.closed
             || !r.cells.is_empty()
             || !r.projection.has_fields()
             || r.position < 0
@@ -294,7 +299,7 @@ impl Handle {
         if r.row_cache.as_ref().is_some_and(|(p, _)| *p == position) {
             return Ok(());
         }
-        let scope = r.connection.borrow().scope;
+        let scope = connection.scope;
         if !r
             .cursor_window
             .is_some_and(|(start, end)| (start..end).contains(&position))
@@ -336,7 +341,7 @@ impl Handle {
     pub fn call(
         &self,
         method: &str,
-        args: &[Arg],
+        args: &[Arg<'_>],
         query: &dyn Fn(u32, &str) -> Result<QueryData, String>,
     ) -> Result<ResultValue, String> {
         self.call_with_database(method, args, query, None)
@@ -344,7 +349,7 @@ impl Handle {
     pub(crate) fn call_with_database(
         &self,
         method: &str,
-        args: &[Arg],
+        args: &[Arg<'_>],
         query: &dyn Fn(u32, &str) -> Result<QueryData, String>,
         database: Option<&dyn super::database::DatabaseHost>,
     ) -> Result<ResultValue, String> {
@@ -385,7 +390,7 @@ impl Handle {
                         return Ok(V::Handle(Self::Statement(Arc::new(SnapshotCell::new(
                             Statement {
                                 connection: c.clone(),
-                                sql: sql.clone(),
+                                sql: (*sql).to_owned(),
                                 closed: false,
                                 result: None,
                                 bound_list,
@@ -436,7 +441,7 @@ impl Handle {
                         }));
                         s.result = Some(r.clone());
                         Ok(if method == "execute" {
-                            V::Bool(!r.borrow().oids.is_empty())
+                            V::Bool(r.inspect(|r| !r.oids.is_empty()))
                         } else {
                             V::Handle(Self::Rows(Arc::new(SnapshotCell::new(r.borrow().clone()))))
                         })
@@ -451,39 +456,37 @@ impl Handle {
             }
             Self::Rows(r) => {
                 let mut r = r.borrow_mut();
-                // Native JDBC cursors retain their position, but do not keep
-                // a detached Volume alive. Materialized cells must not bypass
-                // that lifetime check after the mount table has changed.
-                if let Some(database) = database {
-                    let c = r.connection.borrow();
-                    if c.mount_revision() != r.mount_revision {
-                        let position = match method {
-                            "next" if args.is_empty() => r.position + 1,
-                            "prev" if args.is_empty() => r.position - 1,
-                            "absolute" => match args {
-                                [Arg::Number(n)] if n.is_finite() && n.fract()==0.0 && n.abs()<=i32::MAX as f64 =>
-                                    *n as i64 - r.page.map_or(0, |(start,_)| start as i64),
-                                _ => -1,
-                            },
-                            "getString"|"_getString"|"getDate"|"_getDate"|"getTimestamp"|
-                            "getLongDouble"|"_getLongDouble"|"getInt"|"_getInt"|"getObject"|
-                            "getAsciiStream"|"getStream"|"_getStream" => r.position,
-                            _ => -1,
-                        };
-                        if position >= 0 {
-                            if let Some(oid) = r.oids.get(position as usize) {
-                                if database.read(c.scope, *oid)?.is_none() { return Err(api_error(603, "")); }
-                            }
+                let connection = r.connection.borrow();
+                // Native retains the result's positions and OIDs after a
+                // Volume is detached. Reading a field/object still requires
+                // its volume, even when that field was materialized earlier.
+                let mount_changed = database.is_some() && connection.mount_revision() != r.mount_revision;
+                let identity_getter = (mount_changed || (r.cells.is_empty() && r.projection.has_fields()))
+                    && matches!(method, "getInt" | "_getInt")
+                    && r.projection.index(args).ok().flatten()
+                        .is_some_and(|col| r.projection.0[col] == Column::Oid);
+                if let Some(database) = database.filter(|_| mount_changed && !identity_getter) {
+                    let position = match method {
+                        "getString"|"_getString"|"getDate"|"_getDate"|"getTimestamp"|
+                        "getLongDouble"|"_getLongDouble"|"getInt"|"_getInt"|"getObject"|
+                        "getAsciiStream"|"getStream"|"_getStream" => r.position,
+                        _ => -1,
+                    };
+                    if position >= 0 {
+                        if let Some(oid) = r.oids.get(position as usize) {
+                            if database.read(connection.scope, *oid)?.is_none() { return Err(api_error(603, "")); }
                         }
                     }
                 }
-                if let Some(database) = database { Self::prepare_row(&mut r, method, database)?; }
+                if let Some(database) = database.filter(|_| !identity_getter) {
+                    Self::prepare_row(&mut r, method, database, &connection)?;
+                }
                 if method == "close" && args.is_empty() {
                     // Native JDBCResult.close returns False and keeps this
                     // cursor usable. Rust releases its data with the last Rc.
                     return Ok(V::Bool(false));
                 }
-                if r.closed || r.connection.borrow().closed {
+                if r.closed || connection.closed {
                     return Err("SQL result/connection closed".into());
                 }
                 match method {

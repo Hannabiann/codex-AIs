@@ -10,6 +10,7 @@ mod extra;
 pub(super) type TreeHandle = Arc<TreeStorage>;
 pub(super) type NodeHandle = Arc<crate::ks::shared_cell::Cell<Node>>;
 pub(super) struct TreeStorage {
+    frozen: std::sync::atomic::AtomicUsize,
     data: crate::ks::shared_cell::Cell<Tree>,
     // Weak registrations avoid document -> node -> document ownership cycles.
     views: crate::ks::shared_cell::Cell<
@@ -26,6 +27,7 @@ impl TreeStorage {
 }
 pub(super) fn tree_handle(tree: Tree) -> TreeHandle {
     Arc::new(TreeStorage {
+        frozen: std::sync::atomic::AtomicUsize::new(0),
         data: crate::ks::shared_cell::Cell::new(tree),
         views: crate::ks::shared_cell::Cell::new(HashMap::new()),
     })
@@ -34,8 +36,79 @@ pub(super) fn tree_handle(tree: Tree) -> TreeHandle {
 // own trees. A transfer takes it exclusively to rebind every old interface
 // atomically. No KS callback, file I/O or database work runs under a write guard.
 static MOVEMENT: RwLock<()> = RwLock::new(());
+pub(super) struct FrozenTree(TreeHandle);
+impl Drop for FrozenTree {
+    fn drop(&mut self) {
+        self.0
+            .frozen
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+pub(super) fn freeze(object: &Handle) -> Result<FrozenTree, Fault> {
+    let _gate = MOVEMENT.write().unwrap_or_else(|e| e.into_inner());
+    let n = context(object).ok_or_else(|| error("XML stylesheet document expected"))?;
+    if n.id != n.tree.borrow().doc.root() {
+        return Err(error("XSLTemplate stylesheet must be a document"));
+    }
+    n.tree
+        .frozen
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    Ok(FrozenTree(n.tree))
+}
+pub(super) fn check_writable(object: &Handle) -> Result<(), Fault> {
+    let tree = if let Some(n) = context(object) {
+        Some(n.tree)
+    } else {
+        let o = object.borrow();
+        match &*o {
+            XmlObject::Nodes(list) => match &list.selection {
+                Collection::Children(n) | Collection::Attributes(n) => {
+                    Some(n.borrow().tree.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    if tree.is_some_and(|t| t.frozen.load(std::sync::atomic::Ordering::Acquire) > 0) {
+        Err(error(
+            "Stylesheet document is read-only while used by an XSLTemplate",
+        ))
+    } else {
+        Ok(())
+    }
+}
+pub(super) fn is_mutation(method: &str) -> bool {
+    matches!(
+        method,
+        "load"
+            | "loadXML"
+            | "appendChild"
+            | "insertBefore"
+            | "replaceChild"
+            | "removeChild"
+            | "setAttribute"
+            | "removeAttribute"
+            | "setAttributeNode"
+            | "removeAttributeNode"
+            | "setNamedItem"
+            | "removeNamedItem"
+            | "removeQualifiedItem"
+            | "appendData"
+            | "deleteData"
+            | "insertData"
+            | "replaceData"
+            | "splitText"
+            | "normalize"
+    )
+}
 pub(super) fn read_guard() -> RwLockReadGuard<'static, ()> {
     MOVEMENT.read().unwrap_or_else(|e| e.into_inner())
+}
+// XSLT takes one coherent copy of its input and all node parameters. No C
+// transformation, file access, KS call or stylesheet mutex is entered here.
+pub(super) fn snapshot_guard() -> RwLockWriteGuard<'static, ()> {
+    MOVEMENT.write().unwrap_or_else(|e| e.into_inner())
 }
 pub(super) enum OperationGuard {
     Read {
@@ -233,9 +306,9 @@ impl Tree {
         let mut values = Vec::new();
         let mut transformed = String::new();
         let mut rest = source;
-        if source.contains("<![CDATA[") {
+        if source.contains("<![CDATA[") || source.contains("&#") {
             while let Some(i) = rest.find('<') {
-                transformed.push_str(&rest[..i]);
+                preserve_referenced_space(&rest[..i], &marker, &mut values, &mut transformed)?;
                 rest = &rest[i..];
                 let (skip, end) = if rest.starts_with("<!--") {
                     (4, "-->")
@@ -246,16 +319,35 @@ impl Tree {
                 } else {
                     (1, ">")
                 };
-                let j = rest[skip..].find(end).ok_or("Unclosed XML token")? + skip;
+                let j = if skip == 1 {
+                    let mut quote = None;
+                    rest.char_indices()
+                        .skip(1)
+                        .find_map(|(i, c)| {
+                            if let Some(q) = quote {
+                                if c == q {
+                                    quote = None;
+                                }
+                            } else if c == '\'' || c == '"' {
+                                quote = Some(c);
+                            } else if c == '>' {
+                                return Some(i);
+                            }
+                            None
+                        })
+                        .ok_or("Unclosed XML token")?
+                } else {
+                    rest[skip..].find(end).ok_or("Unclosed XML token")? + skip
+                };
                 if skip == 9 {
-                    values.push(rest[9..j].to_owned());
+                    values.push((rest[9..j].to_owned(), true));
                     transformed.push_str(&format!("<?{marker} {}?>", values.len() - 1));
                 } else {
                     transformed.push_str(&rest[..j + end.len()]);
                 }
                 rest = &rest[j + end.len()..];
             }
-            transformed.push_str(rest);
+            preserve_referenced_space(rest, &marker, &mut values, &mut transformed)?;
         }
         if !values.is_empty() {
             doc = super::parse(&transformed)?;
@@ -281,13 +373,15 @@ impl Tree {
                 .unwrap();
             let id = tree
                 .doc
-                .append_text(parent, &values[i])
+                .append_text(parent, &values[i].0)
                 .map_err(|e| e.to_string())?;
             tree.doc
                 .insert_at(parent, pos, id)
                 .map_err(|e| e.to_string())?;
             tree.doc.detach(old).map_err(|e| e.to_string())?;
-            tree.cdata.insert(id);
+            if values[i].1 {
+                tree.cdata.insert(id);
+            }
         }
         let prolog = source.trim_start_matches('\u{feff}');
         if prolog.starts_with("<?xml ") {
@@ -603,6 +697,30 @@ impl Tree {
         s
     }
 }
+// MSXML retains whitespace written with character references even when
+// preserveWhiteSpace is false. Protect the complete text run during stripping,
+// so adjacent references do not become separate DOM text nodes.
+fn preserve_referenced_space(
+    text: &str,
+    marker: &str,
+    values: &mut Vec<(String, bool)>,
+    out: &mut String,
+) -> Result<(), String> {
+    if text.contains("&#") {
+        let doc = super::parse(&format!("<n>{text}</n>"))?;
+        let decoded = doc.text(doc.root());
+        if decoded
+            .chars()
+            .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+        {
+            values.push((decoded, false));
+            out.push_str(&format!("<?{marker} {}?>", values.len() - 1));
+            return Ok(());
+        }
+    }
+    out.push_str(text);
+    Ok(())
+}
 fn namespace(out: &mut String, prefix: &str, uri: &str) {
     out.push_str(" xmlns");
     if !prefix.is_empty() {
@@ -673,6 +791,117 @@ pub(super) fn context(object: &Handle) -> Option<Node> {
         XmlObject::Node(n) => Some(n.borrow().clone()),
         XmlObject::DocumentView(target) => context(target),
         _ => None,
+    }
+}
+
+// IXSLProcessor accepts XPath selections, but not the DOM's live child/attribute
+// collection interfaces. Keep node handles, not XML copies: values remain live.
+pub(super) fn xslt_parameter_nodes(object: &Handle) -> Result<Vec<Handle>, Fault> {
+    if context(object).is_some() {
+        return Ok(vec![object.clone()]);
+    }
+    let o = object.borrow();
+    if let XmlObject::Nodes(Nodes {
+        selection: Collection::Fixed(nodes),
+        ..
+    }) = &*o
+    {
+        return Ok(nodes
+            .iter()
+            .map(|n| {
+                Arc::new(crate::ks::shared_cell::Cell::new(XmlObject::Node(
+                    n.clone(),
+                )))
+            })
+            .collect());
+    }
+    Err(error(
+        "XSLT parameter requires an XML node or XPath selection",
+    ))
+}
+
+pub(super) struct XsltView {
+    pub owner_xml: String,
+    pub detached: Option<(NodeId, String)>,
+    pub path: String,
+}
+impl Tree {
+    // Do not add display indentation: XPath positions must address the same
+    // text, comment and processing-instruction nodes as the original DOM.
+    pub fn xslt_xml(&self) -> String {
+        let mut out = String::new();
+        for &id in self.doc.children(self.doc.root()) {
+            if self.declaration.as_ref().is_some_and(|(n, _, _)| *n == id) {
+                continue;
+            }
+            self.serialize(id, 0, false, &BTreeMap::new(), &mut out);
+        }
+        out
+    }
+    pub fn xslt_view(&self, id: NodeId, include_owner: bool) -> Result<XsltView, Fault> {
+        let root = self.doc.root();
+        let mut at = id;
+        let mut steps = Vec::new();
+        let mut detached = None;
+        while at != root {
+            let Some(parent) = self.doc.parent(at) else {
+                if self.fragments.contains(&at)
+                    || matches!(
+                        self.doc.kind(at),
+                        Some(NodeKind::Attr(_) | NodeKind::Namespace { .. })
+                    )
+                {
+                    return Err(error(
+                        "Detached attribute/fragment XSLT parameters are unavailable",
+                    ));
+                }
+                let mut xml = String::new();
+                self.serialize(at, 0, false, &BTreeMap::new(), &mut xml);
+                detached = Some((at, format!("<codex-xslt-root>{xml}</codex-xslt-root>")));
+                break;
+            };
+            let step = if matches!(self.doc.kind(at), Some(NodeKind::Attr(_))) {
+                let index = self
+                    .doc
+                    .attribute_nodes(parent)
+                    .iter()
+                    .position(|&x| x == at)
+                    .ok_or_else(|| error("XSLT attribute is detached"))?;
+                format!("/@*[{}]", index + 1)
+            } else if let Some(NodeKind::Namespace { prefix, .. }) = self.doc.kind(at) {
+                format!("/namespace::*[name()='{}']", prefix)
+            } else {
+                let index = self
+                    .doc
+                    .children(parent)
+                    .iter()
+                    .filter(|&&x| !self.declaration.as_ref().is_some_and(|(n, _, _)| *n == x))
+                    .position(|&x| x == at)
+                    .ok_or_else(|| error("XSLT node is detached"))?;
+                format!("/node()[{}]", index + 1)
+            };
+            steps.push(step);
+            at = parent;
+        }
+        steps.reverse();
+        let mut path = if detached.is_some() {
+            ".".into()
+        } else {
+            String::new()
+        };
+        path.push_str(&steps.concat());
+        if path.is_empty() {
+            path = "/".into();
+        }
+        Ok(XsltView {
+            owner_xml: if include_owner {
+                self.xslt_xml()
+            } else {
+                String::new()
+            },
+            detached,
+            path,
+        })
     }
 }
 pub(super) fn member(n: &Node, key: &str) -> Result<Value, Fault> {

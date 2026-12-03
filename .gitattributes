@@ -6,6 +6,8 @@ Cargo.lock text eol=lf
 *.svg text eol=lf
 *.sh text eol=lf
 *.ps1 text eol=crlf
+# Keep CRLF in repository blobs too, including GitHub source ZIP/raw downloads.
+*.cmd -text whitespace=cr-at-eol
+*.bat -text whitespace=cr-at-eol
 *.png binary
-docs/licenses/** -text whitespace=-blank-at-eof
-*.ksbc binary
+docs/licenses/** -text -whitespace

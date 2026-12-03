@@ -1023,7 +1023,7 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
         return Err("SQL statement limit".into());
     }
     let mut chars = sql.chars().peekable();
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<Token> = Vec::new();
     while let Some(c) = chars.next() {
         if c.is_whitespace() {
             continue;
@@ -1032,6 +1032,15 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
             let mut s = String::new();
             loop {
                 match chars.next() {
+                    // Stock distribution classifiers omit the closing quote
+                    // on the final ORDER BY identifier. kodweb accepts it;
+                    // string literals and other incomplete tokens stay errors.
+                    None if c == '"' && !s.is_empty()
+                        && tokens.len() >= 2
+                        && tokens[tokens.len() - 2].0 == 'w'
+                        && tokens[tokens.len() - 2].1.eq_ignore_ascii_case("ORDER")
+                        && tokens[tokens.len() - 1].0 == 'w'
+                        && tokens[tokens.len() - 1].1.eq_ignore_ascii_case("BY") => break,
                     None => return Err("unterminated SQL quote".into()),
                     Some(v) if v == c => {
                         if chars.peek() == Some(&c) {

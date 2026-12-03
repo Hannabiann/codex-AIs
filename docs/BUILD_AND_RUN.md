@@ -1,6 +1,6 @@
 # Сборка, запуск и перенос
 
-В 0.35 число исполнителей выбирается через `workers=auto` или вручную; отдельная настройка задаёт число мест интерфейса. [Правила выбора](CONCURRENCY.md#настройки). Для отдельного запуска с тестовыми настройками `KODEKS_SETTINGS_FILE` может указывать существующий абсолютный путь к файлу; без этой переменной используется обычный `codex-AIs.settings` рядом с EXE. Остальные переменные, включая выбор корня данных, адреса и порта, сохраняют свой приоритет.
+Число исполнителей выбирается через `workers=auto` или вручную; отдельная настройка задаёт число мест интерфейса. [Правила выбора](CONCURRENCY.md#настройки). Для отдельного запуска с тестовыми настройками `KODEKS_SETTINGS_FILE` может указывать существующий абсолютный путь к файлу; без этой переменной используется обычный `codex-AIs.settings` рядом с EXE. Остальные переменные, включая выбор корня данных, адреса и порта, сохраняют свой приоритет.
 
 [Сокращения и термины: отчёты, ETW, KS/DB, Excel и другие обозначения](GLOSSARY.md).
 
@@ -12,7 +12,9 @@
 
 ## Windows x64
 
-1. Установите [Rust через rustup](https://rust-lang.org/tools/install/) и [MSVC C++ Build Tools с Windows SDK](https://rust-lang.github.io/rustup/installation/windows-msvc.html).
+С 0.37 `build.rs` собирает libxml2/libxslt из `vendor/` через CMake и статически связывает их с сервером. Устанавливать эти библиотеки или MSXML на машине запуска не нужно. Для сборки нужен CMake 3.18 или новее; проверена версия 4.2.0 с MSVC. Этот новый путь сборки пока проверен только на Windows x64.
+
+1. Установите [Rust через rustup](https://rust-lang.org/tools/install/), [MSVC C++ Build Tools с Windows SDK](https://rust-lang.github.io/rustup/installation/windows-msvc.html) и CMake 3.18 или новее. Добавьте CMake в `PATH` либо задайте переменную `CMAKE` с полным путём к `cmake.exe`.
 2. Откройте новый PowerShell в каталоге исходников.
 
 ```powershell
@@ -30,7 +32,7 @@ cargo build --release --locked
 
 ```sh
 sudo apt-get update
-sudo apt-get install build-essential pkg-config curl ca-certificates
+sudo apt-get install build-essential pkg-config cmake curl ca-certificates
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 . "$HOME/.cargo/env"
 rustup default stable
@@ -44,7 +46,7 @@ cargo build --release --locked
 
 ## FreeBSD
 
-Используйте нативные Rust/Cargo и системный C-toolchain, затем ту же команду `cargo build --release --locked`. Примеры `env ... ./codex-AIs` ниже подходят для sh/zsh. Старые ошибки путей журнала и `MkDir` исправлены; если процесс запускается, а страница выдаёт ошибку, читайте stderr и проверьте именно версию бинарника, корень данных и права записи.
+Используйте нативные Rust/Cargo, системный C-toolchain и CMake 3.18 или новее, затем ту же команду `cargo build --release --locked`. Примеры `env ... ./codex-AIs` ниже подходят для sh/zsh. Старые ошибки путей журнала и `MkDir` исправлены; если процесс запускается, а страница выдаёт ошибку, читайте stderr и проверьте именно версию бинарника, корень данных и права записи.
 
 ## Размещение и запуск
 

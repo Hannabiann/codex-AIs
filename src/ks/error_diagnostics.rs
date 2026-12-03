@@ -190,6 +190,7 @@ impl Runtime<'_> {
             if let Some(callsite) = &frame.callsite { let _ = writeln!(out, "Called at: {}", location(callsite)); }
             if let Some((_, arguments)) = self.call_arguments.get(i) {
                 out.push_str("Arguments (scalar values at call; objects show their current state):\nName\tType\tValue\n");
+                let arguments = arguments.object();
                 if let Ok(args) = arguments.try_borrow() {
                     let len = match args.get("length") { Some(Value::Number(n)) => n.as_f64() as usize, _ => 0 };
                     for n in 0..len.min(4096) {
@@ -200,7 +201,7 @@ impl Runtime<'_> {
                             let _ = writeln!(out, "{n}: {}\t{kind}\t{text}", atom(name));
                         }
                     }
-                }
+                };
             }
             table(&mut out, "Local variables and constants", &frame.locals);
         }

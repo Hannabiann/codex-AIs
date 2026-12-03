@@ -1,6 +1,7 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
+    build_xslt();
     println!("cargo:rerun-if-changed=assets/codex-AIs.ico");
     println!("cargo:rerun-if-env-changed=RC");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -93,4 +94,34 @@ END
         "Windows resource compilation failed"
     );
     println!("cargo:rustc-link-arg-bin=codex-AIs={}", resource.display());
+}
+
+fn build_xslt() {
+    for path in ["src/xslt", "vendor/libxml2", "vendor/libxslt"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("xslt");
+    let libs = out.join("lib");
+    cmake::Config::new("src/xslt")
+        .out_dir(&out)
+        .profile("Release")
+        .define("CMAKE_ARCHIVE_OUTPUT_DIRECTORY", &libs)
+        .define("CMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE", &libs)
+        .build_target("codex_xslt")
+        .build();
+    println!("cargo:rustc-link-search=native={}", libs.display());
+    for lib in [
+        "codex_xslt",
+        "codex_exslt",
+        "codex_libxslt",
+        "codex_libxml2",
+    ] {
+        println!("cargo:rustc-link-lib=static={lib}");
+    }
+    if env::var("CARGO_CFG_UNIX").is_ok() {
+        println!("cargo:rustc-link-lib=m");
+        println!("cargo:rustc-link-lib=pthread");
+    } else if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-lib=bcrypt");
+    }
 }

@@ -2,13 +2,24 @@ use super::*;
 use crate::ks::compiled::Program;
 
 #[derive(Clone)]
-enum Cell {
+enum Cell<'p> {
     Value(Value),
-    Name(String),
+    // Names belong to the immutable decoded program, which outlives this
+    // invocation's operand stack. Reusing them avoids an allocation for every
+    // name instruction, including every iteration of a KS loop.
+    Name(&'p str),
     Member(Value, String),
     Enumerator(Enumeration),
 }
-impl Cell {
+impl Cell<'_> {
+    fn into_value(self, runtime: &Runtime<'_>) -> Result<Value, Fault> {
+        match self {
+            Self::Value(v) => Ok(v),
+            Self::Enumerator(_) => Err("compiled iterator used as a value".into()),
+            Self::Name(n) => runtime.get(n),
+            Self::Member(v, k) => runtime.member(v, k),
+        }
+    }
     fn value(&self, runtime: &Runtime<'_>) -> Result<Value, Fault> {
         match self {
             Self::Value(v) => Ok(v.clone()),
@@ -20,7 +31,7 @@ impl Cell {
     fn set(&self, runtime: &mut Runtime<'_>, value: Value, declare: bool) -> Result<(), Fault> {
         match self {
             Self::Name(n) if declare => {
-                runtime.declare(n.clone(), value);
+                runtime.declare((*n).to_owned(), value);
                 Ok(())
             }
             Self::Name(n) => runtime.set(n, value),
@@ -30,12 +41,13 @@ impl Cell {
     }
     fn label(&self) -> String {
         match self {
-            Self::Name(n) | Self::Member(_, n) => n.clone(),
+            Self::Name(n) => (*n).to_owned(),
+            Self::Member(_, n) => n.clone(),
             _ => "expression".into(),
         }
     }
 }
-fn pop(stack: &mut Vec<Cell>) -> Result<Cell, Fault> {
+fn pop<'p>(stack: &mut Vec<Cell<'p>>) -> Result<Cell<'p>, Fault> {
     stack
         .pop()
         .ok_or_else(|| "KS bytecode stack underflow".into())
@@ -98,7 +110,7 @@ impl Runtime<'_> {
         result
     }
     fn compiled_inner(&mut self, program: &Arc<Program>, entry: usize) -> Result<Flow, Fault> {
-        let mut stack: Vec<Cell> = Vec::new();
+        let mut stack: Vec<Cell<'_>> = Vec::new();
         let mut pc = entry;
         let mut compound = false;
         let mut handlers: Vec<Handler> = Vec::new();
@@ -121,12 +133,12 @@ impl Runtime<'_> {
                 match i.op {
                     0 => return Ok(Some(Completion::Flow(Flow::Next))),
                     1 => self.write(&i.text)?,
-                    2 => stack.push(Cell::Name(i.text.clone())),
+                    2 => stack.push(Cell::Name(&i.text)),
                     3 => push = Some(Value::integer(i.number as i64)),
                     0x3f => push = Some(Value::real(i.real)),
                     0x56 => push = Some(Value::integer(i.integer)),
                     4..=8 | 0xc..=0x14 | 0x16..=0x18 | 0x4c..=0x4f => {
-                        let b = pop(&mut stack)?.value(self)?;
+                        let b = pop(&mut stack)?.into_value(self)?;
                         let target = pop(&mut stack)?;
                         let a = target.value(self)?;
                         let op = match i.op {
@@ -165,7 +177,7 @@ impl Runtime<'_> {
                         push = Some(value);
                     }
                     9 | 0x2c => {
-                        let value = pop(&mut stack)?.value(self)?;
+                        let value = pop(&mut stack)?.into_value(self)?;
                         let target = pop(&mut stack)?;
                         target.set(self, value.clone(), i.op == 0x2c)?;
                         // Assignment evaluates to its right-hand value, even
@@ -179,7 +191,7 @@ impl Runtime<'_> {
                         pop(&mut stack)?;
                     }
                     0x15 => {
-                        let value = pop(&mut stack)?.value(self)?;
+                        let value = pop(&mut stack)?.into_value(self)?;
                         self.write_filtered(&value.text())?;
                     }
                     0x19 | 0x36 => {
@@ -190,14 +202,14 @@ impl Runtime<'_> {
                         stack.push(value);
                     }
                     0x1a | 0x1b => {
-                        let value = pop(&mut stack)?.value(self)?.truth();
+                        let value = pop(&mut stack)?.into_value(self)?.truth();
                         if value == (i.op == 0x1b) {
                             return Ok(Some(Completion::Jump(program.jump((i.end as i64 + i.number as i64) as usize)?)));
                         }
                     }
-                    0x1d => push = Some(Value::Bool(!pop(&mut stack)?.value(self)?.truth())),
+                    0x1d => push = Some(Value::Bool(!pop(&mut stack)?.into_value(self)?.truth())),
                     0x1c | 0x1e | 0x40 => {
-                        let value = pop(&mut stack)?.value(self)?;
+                        let value = pop(&mut stack)?.into_value(self)?;
                         let op = match i.op { 0x1c => "-", 0x1e => "~", _ => "typeof" };
                         push = Some(
                             self.compiled_expression(vec![value], Expr::Unary(op.into(), arg(0)))?,
@@ -226,18 +238,18 @@ impl Runtime<'_> {
                     0x24 | 0x28 | 0x37 => {}
                     0x25 => push = Some(Value::Null),
                     0x26 => push = Some(Value::Bool(i.number != 0)),
-                    0x27 => return Ok(Some(Completion::Flow(Flow::Return(pop(&mut stack)?.value(self)?)))),
+                    0x27 => return Ok(Some(Completion::Flow(Flow::Return(pop(&mut stack)?.into_value(self)?)))),
                     0x2a | 0x30 => {
                         let mut args = Vec::new();
                         for _ in 0..i.number {
-                            args.push(pop(&mut stack)?.value(self)?);
+                            args.push(pop(&mut stack)?.into_value(self)?);
                         }
                         args.reverse();
                         let target = pop(&mut stack)?;
                         let label = target.label();
                         let value = if i.op == 0x30 {
                             let name = match &target {
-                                Cell::Name(n) => n.clone(),
+                                Cell::Name(n) => (*n).to_owned(),
                                 _ => return Err("compiled constructor must be named".into()),
                             };
                             let expressions = (0..args.len()).map(|j| *arg(j)).collect();
@@ -280,7 +292,7 @@ impl Runtime<'_> {
                     0x2d => {
                         let target = pop(&mut stack)?;
                         if let Cell::Name(n) = &target {
-                            if !self.scopes.last().unwrap().borrow().contains_key(n) {
+                            if !self.scopes.last().unwrap().borrow().contains_key(*n) {
                                 target.set(self, Value::Null, true)?;
                             }
                         }
@@ -293,12 +305,12 @@ impl Runtime<'_> {
                         } else {
                             key.value(self)?
                         };
-                        let base = pop(&mut stack)?.value(self)?;
+                        let base = pop(&mut stack)?.into_value(self)?;
                         let key = Self::property_key(&base, key);
                         stack.push(Cell::Member(base, key));
                     }
                     0x32 => {
-                        let object = match pop(&mut stack)?.value(self)? {
+                        let object = match pop(&mut stack)?.into_value(self)? {
                             Value::Object(object) | Value::Array(object) => object,
                             _ => return Err("compiled with requires an object".into()),
                         };
@@ -318,7 +330,7 @@ impl Runtime<'_> {
                     }
                     0x41 => {
                         push = Some(match pop(&mut stack)? {
-                            Cell::Name(name) => self.eval(&Expr::Unary("delete".into(), Box::new(Expr::Name(name))))?,
+                            Cell::Name(name) => self.eval(&Expr::Unary("delete".into(), Box::new(Expr::Name(name.to_owned()))))?,
                             Cell::Member(base, key) => self.compiled_expression(vec![base], Expr::Unary("delete".into(),
                                 Box::new(Expr::Member(arg(0), Box::new(Expr::String(key))))))?,
                             _ => return Err("compiled delete requires a reference".into()),
@@ -326,11 +338,11 @@ impl Runtime<'_> {
                     }
                     0x34 => push = Some(Value::String(i.text.clone().into())),
                     0x42 => {
-                        pop(&mut stack)?.value(self)?;
+                        pop(&mut stack)?.into_value(self)?;
                         push = Some(Value::Null);
                     }
                     0x39 => {
-                        let mut value = pop(&mut stack)?.value(self)?;
+                        let mut value = pop(&mut stack)?.into_value(self)?;
                         let mut origin = pc - 1;
                         if matches!(value, Value::Null) {
                             if let Some(caught) = self.caught.last() { value = caught.clone(); }
@@ -385,7 +397,7 @@ impl Runtime<'_> {
                         return Ok(Some(Completion::Jump(handler.end)));
                     }
                     0x35 => {
-                        let source = pop(&mut stack)?.value(self)?;
+                        let source = pop(&mut stack)?.into_value(self)?;
                         let target = pop(&mut stack)?;
                         let cursor = stack.last_mut().ok_or("compiled for-in missing cursor")?;
                         if matches!(cursor, Cell::Value(Value::Number(Number::Integer(0)))) {

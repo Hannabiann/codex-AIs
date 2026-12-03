@@ -188,6 +188,18 @@ impl Runtime<'_> {
         }
         Ok(())
     }
+    fn bind_request_parameter(&mut self, connection: &Object, name: &str, value: Value) -> Result<(), String> {
+        // kodweb normalizes HTTP names, not KS identifiers. Keep one value on
+        // Connection: lexical mirrors become stale after assignment or delete.
+        let name = name.to_lowercase();
+        self.check_request_key(&name)?;
+        self.scopes[0].borrow_mut().remove(&name);
+        connection.borrow_mut().insert(name.clone(), value);
+        if !self.request_parameters.contains(&name) {
+            self.request_parameters.push(name);
+        }
+        Ok(())
+    }
     pub fn with_http_paths(self, dirs: &[crate::db::VirtualDir]) -> Self {
         if let Some(dir) = dirs.iter().find(|d| d.path == self.path) {
             if let Value::Object(this) = &self.scopes[0].borrow()["this"] {
@@ -531,14 +543,7 @@ impl Runtime<'_> {
                 ) {
                     return Err("reserved request parameter".into());
                 }
-                dir.borrow_mut().insert(
-                    key.clone(),
-                    Value::String(value.into()),
-                );
-                self.scopes[0]
-                    .borrow_mut()
-                    .insert(key.clone(), dir.borrow()[&key].clone());
-                self.request_parameters.push(key);
+                self.bind_request_parameter(&dir, &key, Value::String(value.into()))?;
             }
         }
         for (key, value) in &request.form {
@@ -549,21 +554,12 @@ impl Runtime<'_> {
             ) {
                 return Err("reserved form parameter".into());
             }
-            dir.borrow_mut()
-                .insert(key.clone(), Value::String(value.clone().into()));
-            self.scopes[0]
-                .borrow_mut()
-                .insert(key.clone(), Value::String(value.clone().into()));
-            self.request_parameters.push(key.clone());
+            self.bind_request_parameter(&dir, key, Value::String(value.clone().into()))?;
         }
         for upload in &request.uploads {
             self.check_request_key(&upload.name)?;
             let value = InputStream::value(&upload.data);
-            dir.borrow_mut().insert(upload.name.clone(), value.clone());
-            self.scopes[0]
-                .borrow_mut()
-                .insert(upload.name.clone(), value);
-            self.request_parameters.push(upload.name.clone());
+            self.bind_request_parameter(&dir, &upload.name, value)?;
         }
         if command == "raspred_settings" && request.method == "POST" {
             // Unchecked controls are absent HTTP arguments. Do not inherit the
@@ -574,9 +570,7 @@ impl Runtime<'_> {
                     .iter()
                     .any(|(k, _)| k.eq_ignore_ascii_case(name))
                 {
-                    dir.borrow_mut().insert(name.into(), Value::Null);
-                    self.scopes[0].borrow_mut().insert(name.into(), Value::Null);
-                    self.request_parameters.push(name.into());
+                    self.bind_request_parameter(&dir, name, Value::Null)?;
                 }
             }
         }
