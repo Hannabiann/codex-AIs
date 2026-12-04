@@ -85,11 +85,6 @@ pub(super) fn request(source: &str) -> Cow<'_, str> {
             );
         }
     }
-    result = result.replacen(
-        "mp_xml_getIndentedDocumentString ( xmlDoc )",
-        "xmlDoc.xml",
-        1,
-    );
     // A manual transfer belongs to its HTTP request and heavy executor. Keep
     // the native exchanger and response, without waiting on the owner At loop.
     replace_function(
@@ -121,22 +116,6 @@ pub(super) fn request(source: &str) -> Cow<'_, str> {
     Cow::Owned(result)
 }
 pub(super) fn library(source: &str) -> Option<String> {
-    // Native with(Document) reads these host properties; qualify them without
-    // changing the stored script or the exchange document format.
-    if matches_source(
-        source,
-        (
-            46006,
-            [
-                160, 47, 150, 153, 144, 145, 109, 177, 85, 115, 42, 131, 248, 11, 146, 148, 91, 28,
-                208, 64, 218, 167, 57, 246, 32, 255, 18, 249, 160, 212, 133, 181,
-            ],
-        ),
-    ) {
-        return Some(source.replacen(r#"with (doc) sax.StartElement ( 'document' , { 'version':MP_XML_EL_DOCUMENT_VERSION , 'revision':nRevision , 'behavior':sBehavior , 
-				'dbVersion':Ver , 'nd':NumDoc , 'name':Name , 'area':Area , 'areaName':AreaName } );"#,r#"sax.StartElement ( 'document' , { 'version':MP_XML_EL_DOCUMENT_VERSION , 'revision':nRevision , 'behavior':sBehavior , 
-				'dbVersion':doc.Ver , 'nd':doc.NumDoc , 'name':doc.Name , 'area':doc.Area , 'areaName':doc.AreaName } );"#,1));
-    }
     if !matches_source(
         source,
         (
@@ -211,27 +190,6 @@ pub(super) fn library(source: &str) -> Option<String> {
             "function sd_CFtpExchanger_get() { return __codex_sd_getNetwork(this); }\n",
         );
     }
-    replace_function(
-        &mut result,
-        "mail_parseXmlIntoObject(",
-        "mail_getCourtSetting(",
-        "function mail_parseXmlIntoObject(stream) { return __codex_ExchangeAutoParse(stream); }\n",
-    );
-    // Native export removes these two cached participant links from its
-    // temporary case document without writing that removal to the database.
-    result=result.replace("dbo.xmlWrite(fileTemp);", "dbo.xmlWrite(fileTemp, mp_getDbAreaName(dProcessed.Area)=='Дело' ? {aAttrs:['Первый истец','Первый ответчик'],bfIgnoreAttrs:true} : null);");
-    // Reapply the stock transient clear after re-locking the stored document.
-    // The source deliberately rebuilds grounds only from objects in this packet.
-    result = result.replace(
-        "dDoc.Lock();   \n\t\t\t\tvar bfWrite = false;",
-        "dDoc.Lock();\nmp__delAllFields(dDoc, 'Основание');\n\t\t\t\tvar bfWrite = false;",
-    );
-    replace_function(
-        &mut result,
-        "mail_createAutoSendXml(",
-        "mail_getFirstCourt(",
-        "function mail_createAutoSendXml(settings) { return __codex_ExchangeAutoXml(settings); }\n",
-    );
     replace_function(
         &mut result,
         "sd_CExchanger_init (",

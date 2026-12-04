@@ -7,11 +7,16 @@ pub use rtf_writer::rtf;
 
 #[derive(Clone, Debug)]
 pub enum Item {
+    ObjectList {
+        area: u16,
+        ids: Vec<u32>,
+    },
     Inline {
         text: Box<Item>,
         pictures: Vec<(usize, std::sync::Arc<Item>)>,
     },
     Table {
+        format: i32,
         rows: Vec<Row>,
         children: Vec<Item>,
     },
@@ -20,6 +25,7 @@ pub enum Item {
         start: usize,
         length: usize,
         styles: Vec<u32>,
+        font_attributes: Vec<usize>,
     },
     Picture {
         width: u16,
@@ -86,6 +92,14 @@ pub fn unpack(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 pub fn items(field: &Field) -> Result<Vec<Item>, String> {
+    parsed_items(field, false)
+}
+/// Native STextField views do not render the objects. Links and auxiliary
+/// style data must not prevent enumerating their text streams and lists.
+pub(crate) fn field_items(field: &Field) -> Result<Vec<Item>, String> {
+    parsed_items(field, true)
+}
+fn parsed_items(field: &Field, views: bool) -> Result<Vec<Item>, String> {
     let text = document::bytes(field)?;
     let metadata = document::metadata(field);
     if metadata.is_empty() {
@@ -97,6 +111,7 @@ pub fn items(field: &Field) -> Result<Vec<Item>, String> {
                 start: 0,
                 length: text.len(),
                 styles: vec![],
+                font_attributes: vec![],
             }]
         });
     }
@@ -106,8 +121,10 @@ pub fn items(field: &Field) -> Result<Vec<Item>, String> {
         at: 0,
     };
     let mut start = 0usize;
-    let out = read_items(&mut c, text.len(), &mut start, 0, &mut 10000, false)?;
-    if c.at != data.len() || start != text.len() {
+    let out = read_items(&mut c, text.len(), &mut start, 0, &mut 10000, views)?;
+    // DocTextField::Load (0062dc2d..0062dcaf) reads the declared objects,
+    // then releases the metadata stream; trailing style data is not an object.
+    if (!views && c.at != data.len()) || start != text.len() {
         return Err(format!(
             "rich text metadata/text length mismatch: {} of {}, {start} of {}",
             c.at,
@@ -117,35 +134,24 @@ pub fn items(field: &Field) -> Result<Vec<Item>, String> {
     }
     Ok(out)
 }
-/// Sum the Text streams exposed by the top-level native field enumerator.
-/// Tables/pictures have no Text property. The property editor does not need to
-/// render hyperlinks, OLE data or the optional style dictionary after the runs.
-pub fn attribute_text_size(field: &Field) -> Result<usize, String> {
-    let text = document::bytes(field)?;
-    if text.is_empty() || document::metadata(field).is_empty() {
-        return Ok(text.len());
+// DocObjList's optional JS properties are serialized as class-name/payload
+// frames followed by property names, terminated by WORD -1. Preserve framing
+// without interpreting or executing an embedded class (00786ff0).
+fn skip_list_properties(c: &mut Cursor<'_>) -> Result<(), String> {
+    loop {
+        match c.u16()? {
+            0xffff => return Ok(()),
+            5 => {
+                let name = c.u16()? as usize;
+                c.take(name)?;
+                let size = c.u32()? as usize;
+                c.take(size)?;
+            }
+            _ => return Err("unsupported serialized list property type".into()),
+        }
+        let name = c.u16()? as usize;
+        c.take(name)?;
     }
-    let data = unpack(document::metadata(field))?;
-    let mut c = Cursor {
-        bytes: &data,
-        at: 0,
-    };
-    let mut start = 0;
-    let objects = read_items(&mut c, text.len(), &mut start, 0, &mut 10000, true)?;
-    if start != text.len() {
-        return Err("text object lengths do not cover field".into());
-    }
-    Ok(objects
-        .iter()
-        .map(|item| match item {
-            Item::Text { length, .. } => *length,
-            Item::Inline { text, .. } => match text.as_ref() {
-                Item::Text { length, .. } => *length,
-                _ => 0,
-            },
-            _ => 0,
-        })
-        .sum())
 }
 /// Text controls 0/1 delimit emphasis; literal markup remains escaped.
 fn read_items(
@@ -154,7 +160,7 @@ fn read_items(
     start: &mut usize,
     depth: usize,
     budget: &mut usize,
-    size_only: bool,
+    views: bool,
 ) -> Result<Vec<Item>, String> {
     if depth > 16 {
         return Err("table nesting limit".into());
@@ -179,11 +185,13 @@ fn read_items(
                     return Err("rich text attribute limit".into());
                 }
                 let mut styles = Vec::new();
+                let mut font_attributes = Vec::new();
                 let mut embedded = Vec::new();
                 for _ in 0..attrs {
                     let attr = c.u16()?;
                     match attr & 255 {
                         9 => {
+                            font_attributes.push(styles.len());
                             let header = c.u16()?;
                             let data = c.take((header >> 4) as usize)?;
                             styles.push(if data.len() >= 4 {
@@ -196,13 +204,15 @@ fn read_items(
                             embedded.push((styles.len(), c.u32()? as usize));
                             styles.push(0);
                         }
-                        5 if size_only => {
+                        5 if views => {
                             // Native link descriptor: DWORD + 32-byte target (006293d0).
                             c.take(36)?;
+                            styles.push(0);
                         }
                         5 => return Err("rich text linked attribute is not implemented".into()),
                         _ => {
                             c.u32()?;
+                            styles.push(0);
                         }
                     }
                 }
@@ -218,6 +228,7 @@ fn read_items(
                     start: *start,
                     length,
                     styles,
+                    font_attributes,
                 };
                 *start += length;
                 // Attribute 8 is followed by a counted object stream, even
@@ -225,7 +236,7 @@ fn read_items(
                 if embedded.is_empty() {
                     out.push(item);
                 } else {
-                    let objects = read_items(c, text_len, start, depth + 1, budget, size_only)?;
+                    let objects = read_items(c, text_len, start, depth + 1, budget, views)?;
                     if objects.iter().any(|o| !matches!(o, Item::Picture { .. })) {
                         return Err("embedded non-picture text object is not implemented".into());
                     }
@@ -266,13 +277,42 @@ fn read_items(
                     data: c.take(size)?.to_vec(),
                 });
             }
+            3 if views => {
+                // DocObjList::Load 0062e820: flags, area, OID array, options.
+                // Dynamic attribute lists and optional query/header objects
+                // have different serializers; reject them rather than guess.
+                let flags = c.u16()?;
+                let area = c.u16()?;
+                if flags & 0x180 != 0 {
+                    return Err("dynamic rich text list is not implemented".into());
+                }
+                let count = c.u32()? as usize;
+                let bytes = c.take(count.checked_mul(4).ok_or("text list size overflow")?)?;
+                let ids = bytes.chunks_exact(4)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+                let options = c.u16()?;
+                if options & 3 != 0 {
+                    return Err("rich text list query/header metadata is not implemented".into());
+                }
+                if options & 8 != 0 {
+                    // Order descriptors: WORD count, ten bytes per entry (006f3620).
+                    let n = c.u16()? as usize;
+                    c.take(n.checked_mul(10).ok_or("text list order size overflow")?)?;
+                }
+                if options & 16 != 0 { skip_list_properties(c)?; }
+                out.push(Item::ObjectList { area, ids });
+            }
             7 => {
                 // DocObjTable 0062e6d0; TableRow 0062d1d0.
                 let header = c.u32()? as usize;
                 if !(4..=65536).contains(&header) {
                     return Err("table header size".into());
                 }
-                c.take(header)?;
+                let header = c.take(header)?;
+                // Native table format stores zero for the default, otherwise
+                // the signed WORD is one greater than the exposed Format.
+                let stored_format = i16::from_le_bytes([header[0], header[1]]) as i32;
+                let format = if stored_format == 0 { 0 } else { stored_format - 1 };
                 let nrows = c.u32()? as usize;
                 if nrows > 1000 {
                     return Err("table row limit".into());
@@ -318,11 +358,11 @@ fn read_items(
                         margin,
                     });
                 }
-                let children = read_items(c, text_len, start, depth + 1, budget, size_only)?;
+                let children = read_items(c, text_len, start, depth + 1, budget, views)?;
                 if total != children.len() {
                     return Err("table cell object count mismatch".into());
                 }
-                out.push(Item::Table { rows, children });
+                out.push(Item::Table { format, rows, children });
             }
             kind => return Err(format!("rich text object type {kind} is not implemented")),
         }
@@ -437,12 +477,14 @@ pub fn html(field: &Field, mut picture_url: impl FnMut(usize) -> String) -> Resu
             let i = *index;
             *index += 1;
             match item {
+                Item::ObjectList { .. } => return Err("rich text list rendering is not implemented".into()),
                 Item::Inline { text, pictures } => {
                     let Item::Text {
                         format,
                         start,
                         length,
                         styles,
+                        ..
                     } = text.as_ref()
                     else {
                         return Err("invalid embedded paragraph".into());
@@ -476,6 +518,7 @@ pub fn html(field: &Field, mut picture_url: impl FnMut(usize) -> String) -> Resu
                     start,
                     length,
                     styles,
+                    ..
                 } => {
                     let align = match format & 3 {
                         1 => " align=right",
@@ -505,7 +548,7 @@ pub fn html(field: &Field, mut picture_url: impl FnMut(usize) -> String) -> Resu
                         html.push_str(&format!("<BR>{image}<BR>"));
                     }
                 }
-                Item::Table { rows, children } => {
+                Item::Table { rows, children, .. } => {
                     // Native HTML writer 0060c701: width * 92 / table width.
                     let padding = rows.first().map_or(0, |r| r.padding);
                     // Native 0060cfc0 uses the first row as the table width,

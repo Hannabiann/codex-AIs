@@ -1,23 +1,30 @@
-//! Page-sized materialization of the native P-area object cursor.
+//! Demand-driven SQL ordering through native name indexes.
 use super::*;
 use crate::db::mainkey::name_cursor::NameCursor;
+use crate::ks::database::{ObjectCursor, ObjectRows};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 pub(super) struct ObjectPages {
-    estimated: usize,
     rows: Vec<u32>,
     streams: Vec<NameCursor>,
     heap: BinaryHeap<Reverse<(Vec<u8>, u32, usize)>>,
     finished: bool,
+    error: Option<String>,
+}
+impl std::fmt::Debug for ObjectPages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectPages").field("rows", &self.rows.len())
+            .field("finished", &self.finished).field("error", &self.error).finish()
+    }
 }
 impl ObjectPages {
-    fn new(streams: Vec<NameCursor>, estimated: usize) -> Result<Self, String> {
+    fn new(streams: Vec<NameCursor>) -> Result<Self, String> {
         let mut result = Self {
-            estimated,
             rows: Vec::new(),
             streams,
             heap: BinaryHeap::new(),
             finished: false,
+            error: None,
         };
         for (i, stream) in result.streams.iter_mut().enumerate() {
             if let Some((key, oid)) = stream.next()? {
@@ -26,10 +33,13 @@ impl ObjectPages {
         }
         Ok(result)
     }
-    fn page(&mut self, start: usize, size: usize) -> Result<Vec<u32>, String> {
-        let end = start
-            .checked_add(size)
-            .ok_or("object page range overflow")?;
+    fn fill(&mut self, end: usize) -> Result<(), String> {
+        if let Some(error) = &self.error { return Err(error.clone()); }
+        let result = self.extend(end);
+        if let Err(error) = &result { self.error = Some(error.clone()); }
+        result
+    }
+    fn extend(&mut self, end: usize) -> Result<(), String> {
         while self.rows.len() < end && !self.finished {
             crate::execution::check()?;
             if let Some(Reverse((_, oid, i))) = self.heap.pop() {
@@ -49,26 +59,38 @@ impl ObjectPages {
                 self.finished = true;
             }
         }
-        Ok(self.rows[start.min(self.rows.len())..end.min(self.rows.len())].to_vec())
+        Ok(())
     }
 }
+impl ObjectRows for ObjectPages {
+    fn row(&mut self, position: usize) -> Result<Option<u32>, String> {
+        self.fill(position.saturating_add(1))?;
+        Ok(self.rows.get(position).copied())
+    }
+    fn all(&mut self) -> Result<Vec<u32>, String> {
+        self.fill(usize::MAX)?;
+        Ok(self.rows.clone())
+    }
+    fn len(&mut self) -> Result<usize, String> {
+        self.fill(usize::MAX)?;
+        Ok(self.rows.len())
+    }
+    fn failed(&self) -> bool { self.error.is_some() }
+}
 impl<E: Deref<Target = Db4Engine>> Contexts<E> {
-    pub(super) fn object_page_impl(
+    pub(super) fn object_cursor_impl(
         &self,
         scope: u32,
         sql: &str,
-        start: usize,
-        size: usize,
-    ) -> Result<crate::ks::database::ObjectPage, String> {
+    ) -> Result<Option<ObjectCursor>, String> {
         use crate::ks::{host::Column, sql::BoundPredicate};
         self.refresh_writes();
-        let q = crate::ks::sql::parse(sql)?;
+        // JOIN and other query shapes keep their existing execution path.
+        let Ok(q) = crate::ks::sql::parse(sql) else { return Ok(None); };
+        if q.projection.0 != [Column::Object] || q.order.len() != 1 { return Ok(None); }
         let schema = self.shared_schema(scope)?;
         let area = schema.area(&q.area).ok_or("object page area missing")?;
-        let name = area
-            .fields
-            .get(&1)
-            .ok_or("object page name field missing")?;
+        let Some(name) = area.fields.get(&1) else { return Ok(None); };
         if q.projection.0 != [Column::Object]
             || q.order != [(name.name.clone(), false)]
             || q.predicate.has_context()
@@ -84,17 +106,14 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                         .is_some_and(|f| f.kind == 2 && f.flags & 1 != 0)
                 })
         {
-            let rows = self.query(scope, sql)?;
-            let end = start.saturating_add(size).min(rows.len());
-            return Ok(crate::ks::database::ObjectPage {
-                area: area.id,
-                estimated: rows.len(),
-                ids: rows[start.min(rows.len())..end].to_vec(),
-                start,
-            });
+            return Ok(None);
         }
         let key = (scope, sql.to_owned());
         let mut cache = self.object_pages.borrow_mut();
+        // A cancelled/failed walk must not poison a later SQL request.
+        if cache.get(&key).is_some_and(|c| c.rows.lock().map_or(true, |r| r.failed())) {
+            cache.remove(&key);
+        }
         if !cache.contains_key(&key) {
             let predicate: BoundPredicate = q.predicate.bind(area)?;
             let (predicate, _) = self.resolve_sql_links(scope, area, &predicate)?;
@@ -160,21 +179,12 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             // Bound live cursors/identity arrays, not the number of SQL results.
             // Filter changes discard the previous page cache for this scope.
             cache.retain(|(s, _), _| *s != scope);
-            cache.insert(key.clone(), ObjectPages::new(streams, estimated)?);
-        }
-        let cursor = cache.get_mut(&key).unwrap();
-        let estimated = cursor.estimated;
-        match cursor.page(start, size) {
-            Ok(ids) => Ok(crate::ks::database::ObjectPage {
+            cache.insert(key.clone(), ObjectCursor {
                 area: area.id,
                 estimated,
-                ids,
-                start,
-            }),
-            Err(error) => {
-                cache.remove(&key);
-                Err(error)
-            }
+                rows: std::sync::Arc::new(std::sync::Mutex::new(ObjectPages::new(streams)?)),
+            });
         }
+        Ok(cache.get(&key).cloned())
     }
 }

@@ -49,12 +49,11 @@ impl Value {
 impl Runtime<'_> {
     pub(super) fn stored_draft(&self, oid: u32, scope: u32, props: Object) -> Result<document_write::Edit, Fault> {
         if let Some(Value::EditDocument(d)) = props.borrow().get("\0read_draft") { return Ok(d.clone()); }
-        let old = self.document_edits.borrow().get(&(scope, oid)).cloned();
-        let d = match old { Some(d) => d, None => {
-            let mut draft = document_write::Draft::new(scope, Some(self.read_document(oid, scope)?));
-            draft.properties = props.clone();
-            draft.handle()
-        }};
+        // An OID identifies persistent data, not an edit buffer. A second
+        // Document must not inherit another handle's uncommitted fields.
+        let mut draft = document_write::Draft::new(scope, Some(self.read_document(oid, scope)?));
+        draft.properties = props.clone();
+        let d = draft.handle();
         props.borrow_mut().insert("\0read_draft".into(), Value::EditDocument(d.clone()));
         Ok(d)
     }

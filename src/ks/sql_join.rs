@@ -770,7 +770,7 @@ fn cell_bytes(c: &ColumnValues) -> usize {
         ColumnValues::Identity | ColumnValues::IdentityOid(_) => 4,
         ColumnValues::Strings(v) => v.iter().map(String::len).sum(),
         ColumnValues::Links(v) => v.len() * 4,
-        ColumnValues::Dates(v) => v.len() * 8,
+        ColumnValues::Dates(v) | ColumnValues::Timestamps(v) => v.len() * 8,
         ColumnValues::Decimals(v) => v.len() * 34,
         ColumnValues::StreamRef { .. } => 8,
     }

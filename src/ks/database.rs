@@ -40,11 +40,19 @@ pub struct SharedScope {
     pub mounts: Vec<SharedMount>,
 }
 pub type ScopeHandle = std::sync::Arc<std::sync::Mutex<SharedScope>>;
-pub struct ObjectPage {
+/// Shared, immutable SQL membership with demand-driven ordering. Positions
+/// belong to ResultSet handles, so cloned handles can seek independently.
+#[derive(Clone, Debug)]
+pub struct ObjectCursor {
     pub area: u16,
-    pub ids: Vec<u32>,
-    pub start: usize,
     pub estimated: usize,
+    pub rows: std::sync::Arc<std::sync::Mutex<dyn ObjectRows>>,
+}
+pub trait ObjectRows: std::fmt::Debug + Send {
+    fn row(&mut self, position: usize) -> Result<Option<u32>, String>;
+    fn all(&mut self) -> Result<Vec<u32>, String>;
+    fn len(&mut self) -> Result<usize, String>;
+    fn failed(&self) -> bool;
 }
 pub enum DeleteError {
     Missing,
@@ -76,14 +84,12 @@ pub trait DatabaseHost {
     fn prepare_cursor(&self, _scope: u32, _oids: &[u32]) -> Result<(), String> {
         Ok(())
     }
-    fn object_page(
+    fn object_cursor(
         &self,
         _scope: u32,
         _sql: &str,
-        _start: usize,
-        _size: usize,
-    ) -> Result<ObjectPage, String> {
-        Err("Paged object query is not configured".into())
+    ) -> Result<Option<ObjectCursor>, String> {
+        Ok(None)
     }
     fn delete_document_from_volume(
         &mut self,
@@ -95,9 +101,6 @@ pub trait DatabaseHost {
         Err(DeleteError::Failed(
             "Volume-specific document deletion is not configured".into(),
         ))
-    }
-    fn distribution_judges(&self, _scope: u32, _sql: &str) -> Result<Vec<u32>, String> {
-        Err("Historical distribution catalog is not configured".into())
     }
     fn delete_document(
         &mut self,
@@ -114,15 +117,10 @@ pub trait DatabaseHost {
     fn volume_schema(&self, _scope: u32, _volume: u32) -> Result<Schema, String> {
         Err("Volume schema requires a mounted database".into())
     }
-    fn import_document(
-        &mut self,
-        _scope: u32,
-        _volume: u32,
-        _record: &Record,
-    ) -> Result<(), String> {
-        Err("KOD import requires a writable database".into())
+    fn write_volume(&self, _scope: u32, _area: u16) -> Result<Volume, String> {
+        Err("No writable volume for this document area".into())
     }
-    /// Maintenance packages preserve distinct OIDs with the same displayed name.
+    /// Explicit-volume writes preserve distinct OIDs with the same displayed name.
     fn import_case_document(&mut self, _scope: u32, _volume: u32, _record: &Record) -> Result<(), String> {
         Err("Case KOD import requires a writable database".into())
     }
@@ -277,7 +275,8 @@ pub trait DatabaseHost {
                     };
                     values.push(super::date::Date::from_parts(p)?.millis);
                 }
-                row.push(ColumnValues::Dates(values));
+                row.push(if kind == 12 { ColumnValues::Timestamps(values) }
+                         else { ColumnValues::Dates(values) });
                 continue;
             }
             if kind == 13 {

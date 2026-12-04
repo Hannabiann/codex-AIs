@@ -91,12 +91,6 @@ fn property(value: &Value, name: &str) -> Result<Value, Fault> {
         _ => Err("Exchange settings must be an object".into()),
     }
 }
-fn escaped(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
 fn directory(base: &Path, name: &str) -> Result<PathBuf, Fault> {
     if name.trim().is_empty() {
         return Err("Не задан каталог обмена".into());
@@ -428,84 +422,4 @@ impl Runtime<'_> {
         archive::deliver(&source, &target)?;
         Ok(Value::Bool(true))
     }
-    pub(super) fn exchange_auto_parse(&mut self, values: &[Value]) -> Result<Value, Fault> {
-        let [Value::ReadStream(stream)] = values else {
-            return Err("Exchange automatic settings require XML stream".into());
-        };
-        let input = stream.borrow();
-        if input.closed {
-            return Err("XML stream closed".into());
-        }
-        let source = crate::db::decode(&input.data[input.position..]);
-        drop(input);
-        let mut result = HashMap::new();
-        let mut court = None;
-        let mut depth = 0;
-        for event in xml_sax::events(&source)? {
-            match event {
-                xml_sax::Event::Start(name, attrs) => {
-                    depth += 1;
-                    let attrs: HashMap<_, _> = attrs.into_iter().collect();
-                    if depth == 1
-                        && (name != "settings"
-                            || attrs.get("xmlversion").map(String::as_str) != Some("1.2"))
-                    {
-                        return Err("Unsupported exchange settings XML version".into());
-                    }
-                    if depth == 2 && name == "court" {
-                        court = attrs.get("oid").cloned();
-                        if let Some(id) = &court {
-                            result.insert(
-                                id.clone(),
-                                Value::Object(Rc::new(RefCell::new(HashMap::new()))),
-                            );
-                        }
-                    }
-                    if depth == 3 {
-                        if let (Some(id), Some(value)) = (&court, attrs.get("value")) {
-                            if let Some(Value::Object(o)) = result.get(id) {
-                                o.borrow_mut().insert(name, Value::String(value.clone().into()));
-                            }
-                        }
-                    }
-                }
-                xml_sax::Event::End(_) => {
-                    if depth == 2 {
-                        court = None;
-                    }
-                    depth -= 1;
-                }
-                _ => (),
-            }
-        }
-        Ok(Value::Object(Rc::new(RefCell::new(result))))
-    }
-    pub(super) fn exchange_auto_xml(&self, values: &[Value]) -> Result<Value, Fault> {
-        let [Value::Object(settings)] = values else {
-            return Err("Exchange automatic settings require object".into());
-        };
-        let mut xml = String::from("<settings xmlversion=\"1.2\">");
-        let settings = settings.borrow();
-        let mut ids = settings.keys().collect::<Vec<_>>();
-        ids.sort();
-        for id in ids {
-            let Value::Object(row) = &settings[id] else {
-                return Err("Invalid court settings row".into());
-            };
-            xml.push_str(&format!("<court oid=\"{}\">", escaped(id)));
-            let row = row.borrow();
-            let mut keys = row.keys().collect::<Vec<_>>();
-            keys.sort();
-            for key in keys {
-                if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || key.is_empty() {
-                    return Err("Invalid automatic setting name".into());
-                }
-                xml.push_str(&format!("<{key} value=\"{}\"/>", escaped(&row[key].text())));
-            }
-            xml.push_str("</court>");
-        }
-        xml.push_str("</settings>");
-        xml_ole::from_source(xml, false)
-    }
 }
-

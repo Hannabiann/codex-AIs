@@ -62,6 +62,25 @@ pub(crate) fn is_route(target: &str) -> bool {
         && query.split('&').next() == Some("ispravlenieForm")
         && query.split('&').any(|v| v == "codex_restore=1")
 }
+pub(crate) fn classic_save(request: &RequestContext) -> bool {
+    let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+    request.method == "POST" && request.user.is_some()
+        && matches!(path, "/20a" | "/20a/")
+        && query.split('&').next() == Some("ispravlenieForm")
+        && !is_route(&request.target)
+        && request.uploads.iter().any(|u| u.name == "filekod")
+}
+
+/// Prepare executable uploads before running the stock replacement script.
+/// This is an import feature, not a change to Document.ReadFromStream/Compile.
+pub(crate) fn prepare_classic(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let record = crate::db::writer::kod::decode_file(bytes)?;
+    let record = crate::db::writer::kod::prepare(&record)?;
+    let mut bytes = 123456789u32.to_le_bytes().to_vec();
+    bytes.extend(record.integer(1024).ok_or("KOD identity missing")?.to_le_bytes());
+    bytes.extend(crate::db::writer::encode_record(&record)?);
+    Ok(bytes)
+}
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")

@@ -90,7 +90,7 @@ pub struct Contexts<E> {
     schemas: RefCell<BTreeMap<u32, std::sync::Arc<Schema>>>,
     queries: RefCell<BTreeMap<(u32, String), Vec<u32>>>,
     sql_links: RefCell<context_links::LinkCache>,
-    object_pages: RefCell<BTreeMap<(u32, String), context_pages::ObjectPages>>,
+    object_pages: RefCell<BTreeMap<(u32, String), crate::ks::database::ObjectCursor>>,
     records: RefCell<RecordCache>,
     fulltext: RefCell<BTreeMap<(u32, String), super::free_text::ResultData>>,
     word_statistics: RefCell<BTreeMap<(u32, String), u64>>,
@@ -496,8 +496,8 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         }
         Ok(path)
     }
-    fn import_kod_record(&mut self, scope: u32, volume: u32, record: &Record, by_oid: bool) -> Result<(), String> {
-        let catalog = if by_oid { Some(self.shared_schema(scope)?) } else { None };
+    fn import_kod_record(&mut self, scope: u32, volume: u32, record: &Record) -> Result<(), String> {
+        let catalog = self.shared_schema(scope)?;
         let mount = self
             .mounts(scope)?
             .iter()
@@ -520,7 +520,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                 && matches!(field.value,super::fields::Value::Binary{kind:Some(k),..} if k==field.id)
                 && area.fields.get(&field.id).is_some_and(|f|f.kind==4) {continue;}
             if !area.fields.get(&field.id)
-                .or_else(|| catalog.as_ref().and_then(|s| s.areas.get(&record.area))
+                .or_else(|| catalog.areas.get(&record.area)
                     .and_then(|a| a.fields.get(&field.id)))
                 .is_some_and(|f| f.kind == field.wire_type)
             {
@@ -538,11 +538,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         {
             return Err("DB4 write outside data root".into());
         }
-        if by_oid {
-            super::writer::kod::import_by_oid(&path, record)?;
-        } else {
-            super::writer::kod::import(&path, record)?;
-        }
+        super::writer::kod::import_by_oid(&path, record)?;
         self.refresh_writes();
         Ok(())
     }
@@ -593,11 +589,14 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
             .map(|m| m.schema.clone())
             .ok_or_else(|| "Volume is detached".into())
     }
-    fn import_document(&mut self, scope: u32, volume: u32, record: &Record) -> Result<(), String> {
-        self.import_kod_record(scope, volume, record, false)
+    fn write_volume(&self, scope: u32, area: u16) -> Result<Volume, String> {
+        // A detached snapshot's Lock() chooses the first writable matching
+        // mount. This differs from the overlay used for editing stored records.
+        self.mounts(scope)?.iter().find(|m| m.writable && m.schema.areas.contains_key(&area))
+            .map(|m| m.volume.clone()).ok_or_else(|| "Нет доступного для записи тома DB4 для этой области".into())
     }
     fn import_case_document(&mut self, scope: u32, volume: u32, record: &Record) -> Result<(), String> {
-        self.import_kod_record(scope, volume, record, true)
+        self.import_kod_record(scope, volume, record)
     }
     fn volume_writable(&self, scope: u32, volume: u32) -> Result<bool, String> {
         Ok(self
@@ -605,14 +604,12 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
             .iter()
             .any(|m| m.volume.id == volume && m.writable))
     }
-    fn object_page(
+    fn object_cursor(
         &self,
         scope: u32,
         sql: &str,
-        start: usize,
-        size: usize,
-    ) -> Result<crate::ks::database::ObjectPage, String> {
-        self.object_page_impl(scope, sql, start, size)
+    ) -> Result<Option<crate::ks::database::ObjectCursor>, String> {
+        self.object_cursor_impl(scope, sql)
     }
     fn select_indexed(
         &self,
@@ -1194,24 +1191,6 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         let key=(list.scope,format!("{q:?}"));
         let fulltext=self.fulltext.borrow().get(&key).cloned().unwrap_or_default();
         Ok(crate::ks::host::QueryData{area:Some(area.id),oids,cells,fulltext})
-    }
-    fn distribution_judges(&self, scope: u32, sql: &str) -> Result<Vec<u32>, String> {
-        self.refresh_writes();
-        let q = crate::ks::sql::parse(sql)?;
-        let schema = self.shared_schema(scope)?;
-        let area = schema.area(&q.area).ok_or("Distribution catalog absent")?;
-        if area.id != 7345
-            || !matches!(
-                q.projection.0.as_slice(),
-                [crate::ks::host::Column::Oid | crate::ks::host::Column::Object]
-            )
-        {
-            return Err("Distribution query must select judge identities".into());
-        }
-        // The general SQL path now implements native section membership.
-        // Keep the host entry point for existing KS adapters without a second,
-        // judge-specific interpretation of the same predicate.
-        self.query_select(scope, &q)
     }
 }
 impl<E: Deref<Target = Db4Engine>> Contexts<E> {

@@ -1,4 +1,4 @@
-//! Private DB4 images during DeleteObject; one durable decision for all volumes.
+//! Private DB4 images during a write request; one durable decision for all volumes.
 //! Native files are untouched until commit. Recovery runs before mounting config.
 use super::*;
 use std::{
@@ -11,7 +11,7 @@ use std::{
 
 const DIRECTORY: &str = "codex-AIs.transactions";
 const MAGIC: &[u8] = b"CAISTX01";
-const CONFLICT: &str = "CASCADE_CONFLICT: база изменилась во время подготовки удаления";
+const CONFLICT: &str = "CASCADE_CONFLICT: база изменилась во время подготовки операции";
 const MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static RECOVERY_REQUIRED: AtomicBool = AtomicBool::new(false);
@@ -127,9 +127,9 @@ fn destination(root: &Path, relative: &str, volume: bool) -> Result<PathBuf, Str
     if volume {
         if !relative
             .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("db4"))
+            .is_some_and(|x| x.eq_ignore_ascii_case("db4") || x.eq_ignore_ascii_case("dbs"))
         {
-            return Err("Transaction volume must be DB4".into());
+            return Err("Transaction volume must be DB4 or DBS".into());
         }
     } else if !relative
         .components()

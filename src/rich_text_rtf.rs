@@ -147,6 +147,7 @@ fn render(
 ) -> Result<(), String> {
     for part in parts {
         match part {
+            Item::ObjectList { .. } => return Err("rich text list rendering is not implemented".into()),
             Item::Inline {
                 text: paragraph,
                 pictures,
@@ -156,6 +157,7 @@ fn render(
                     start,
                     length,
                     styles,
+                    ..
                 } = paragraph.as_ref()
                 else {
                     return Err("invalid embedded paragraph".into());
@@ -177,6 +179,7 @@ fn render(
                 start,
                 length,
                 styles,
+                ..
             } => {
                 let align = ["ql", "qr", "qc", "qj"][(format & 3) as usize];
                 write!(out, "\\pard\\plain\\f0\\fs18\\{align}",).unwrap();
@@ -190,7 +193,7 @@ fn render(
                 )?;
                 out.push_str("\\par\n");
             }
-            Item::Table { rows, children } => {
+            Item::Table { rows, children, .. } => {
                 if depth >= 16 {
                     return Err("RTF table nesting limit".into());
                 }

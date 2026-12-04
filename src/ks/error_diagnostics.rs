@@ -210,8 +210,21 @@ impl Runtime<'_> {
             table(&mut out, "Global variables and constants", global);
             seen.insert(Rc::as_ptr(global) as usize);
         }
-        for (i, scope) in self.scopes.iter().enumerate().skip(1).chain(self.with_objects.iter().enumerate()) {
+        for (i, scope) in self.scopes.iter().enumerate().skip(1) {
             if seen.insert(Rc::as_ptr(scope) as usize) { table(&mut out, &format!("Captured/context scope {i}"), scope); }
+        }
+        for (i, context) in self.with_objects.iter().enumerate() {
+            let scope = match context {
+                Value::Object(o) | Value::Array(o) | Value::ReadOnlyObject(o) | Value::Application(o) => Some(o.clone()),
+                other => other.document_properties(),
+            };
+            if let Some(scope) = scope {
+                if seen.insert(Rc::as_ptr(&scope) as usize) {
+                    table(&mut out, &format!("With context {i}"), &scope);
+                }
+            }
+            let (kind, text) = value(context, "with", 0, &mut vec![]);
+            let _ = writeln!(out, "With context {i}\t{kind}\t{text}");
         }
         for frame in &self.diagnostics.frames {
             for (i, scope) in frame.function.env.iter().enumerate() {

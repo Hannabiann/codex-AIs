@@ -695,7 +695,7 @@ impl Select {
         &self,
         area: &crate::db::schema::Area,
     ) -> Result<Vec<Option<(u16, u16)>>, String> {
-        self.projection
+        self.projection.resolve(area)
             .0
             .iter()
             .map(|column| {
@@ -1024,6 +1024,7 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
     }
     let mut chars = sql.chars().peekable();
     let mut tokens: Vec<Token> = Vec::new();
+    let mut parentheses = 0usize;
     while let Some(c) = chars.next() {
         if c.is_whitespace() {
             continue;
@@ -1070,6 +1071,18 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
             }
             tokens.push(Token('n', s));
         } else if "*.=;(),<>{}".contains(c) {
+            if c == '(' {
+                parentheses += 1;
+            } else if c == ')' {
+                // K5 stops at an unmatched closing parenthesis. Its suffix is
+                // not another condition, including any trailing ORDER BY.
+                // Both SELECT parsers still validate the complete prefix;
+                // quoted text and balanced lists/subqueries are unaffected.
+                if parentheses == 0 {
+                    break;
+                }
+                parentheses -= 1;
+            }
             tokens.push(Token(c, c.to_string()));
         } else {
             return Err(format!("unsupported SQL character {c:?}"));
@@ -1108,7 +1121,9 @@ impl Parser {
         }
         let mut columns = Vec::new();
         let mut qualifiers = Vec::new();
-        loop {
+        if p.sym('*') {
+            columns.push(Column::All);
+        } else { loop {
             if columns.len() >= MAX_COLUMNS {
                 return Err("SQL column limit".into());
             }
@@ -1151,7 +1166,7 @@ impl Parser {
             if !p.sym(',') {
                 break;
             }
-        }
+        } }
         let projection = Projection(columns);
         if !p.kw("FROM") {
             return Err("SQL FROM missing".into());

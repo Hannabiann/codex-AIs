@@ -49,11 +49,11 @@ impl Handle {
     }
     pub(crate) fn list_snapshot(&self) -> Result<(u32,u16,Vec<u32>),String> {
         let Self::Rows(r)=self else{return Err("Expected SQL result list".into());};
-        let (closed, connection, area, oids) = r.inspect(|r|
-            (r.closed, r.connection.clone(), r.area, r.oids.clone()));
+        let r = r.borrow();
+        let (closed, connection, area) = (r.closed, r.connection.clone(), r.area);
         let (connection_closed, scope) = connection.inspect(|c| (c.closed, c.scope));
         if closed || connection_closed { return Err("SQL result closed".into()); }
-        Ok((scope, area.unwrap_or(0), oids.as_ref().clone()))
+        Ok((scope, area.unwrap_or(0), r.all_ids()?))
     }
     pub(crate) fn database_scope(&self) -> Option<u32> {
         self.connection().map(|c| c.inspect(|c| c.scope))
@@ -87,7 +87,7 @@ pub struct Rows {
     cursor_window: Option<(usize, usize)>,
     pub fulltext: Arc<crate::db::free_text::ResultData>,
     position: i64,
-    page: Option<(usize, usize)>, // global start and native estimated row count
+    lazy: Option<super::database::ObjectCursor>,
     closed: bool,
     mount_revision: Option<u64>,
 }
@@ -97,6 +97,22 @@ impl Connection {
     }
 }
 impl Rows {
+    fn oid_at(&self, position: i64) -> Result<Option<u32>, String> {
+        if position < 0 { return Ok(None); }
+        if let Some(cursor) = &self.lazy {
+            cursor.rows.lock().map_err(|_| "SQL cursor lock poisoned")?.row(position as usize)
+        } else { Ok(self.oids.get(position as usize).copied()) }
+    }
+    fn all_ids(&self) -> Result<Vec<u32>, String> {
+        if let Some(cursor) = &self.lazy {
+            cursor.rows.lock().map_err(|_| "SQL cursor lock poisoned")?.all()
+        } else { Ok(self.oids.as_ref().clone()) }
+    }
+    fn len(&self) -> Result<usize, String> {
+        if let Some(cursor) = &self.lazy {
+            cursor.rows.lock().map_err(|_| "SQL cursor lock poisoned")?.len()
+        } else { Ok(self.oids.len()) }
+    }
     fn cell(&self, col: usize) -> Option<&ColumnValues> {
         self.cells
             .get(self.position as usize)
@@ -135,6 +151,7 @@ pub enum ResultValue {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Column {
+    All,
     Object,
     FreeTextRank,
     Annotation,
@@ -144,6 +161,7 @@ pub enum Column {
 impl Column {
     fn name(&self) -> &str {
         match self {
+            Self::All => "*",
             Self::Object => "OBJECT",
             Self::FreeTextRank => "FREETEXT_RANK",
             Self::Annotation => "ANNOTATION(OBJECT)",
@@ -156,7 +174,15 @@ impl Column {
 pub struct Projection(pub Vec<Column>);
 impl Projection {
     pub fn has_fields(&self) -> bool {
-        self.0.iter().any(|c| matches!(c, Column::Field(_)))
+        self.0.iter().any(|c| matches!(c, Column::Field(_) | Column::All))
+    }
+    pub fn resolve(&self, area: &crate::db::schema::Area) -> std::borrow::Cow<'_, Self> {
+        if self.0 == [Column::All] {
+            // Native SELECT * follows DefFields attribute order, then OID.
+            // OBJECT is not implicit. Text/binary fields remain stream columns.
+            std::borrow::Cow::Owned(Self(area.fields.values().map(|f| Column::Field(f.name.clone()))
+                .chain(std::iter::once(Column::Oid)).collect()))
+        } else { std::borrow::Cow::Borrowed(self) }
     }
     fn index(&self, args: &[Arg<'_>]) -> Result<Option<usize>, String> {
         match args {
@@ -196,6 +222,7 @@ pub enum ColumnValues {
     Strings(Vec<String>),
     Links(Vec<u32>),
     Dates(Vec<f64>),
+    Timestamps(Vec<f64>),
     Decimals(Vec<[u8; 34]>),
     StreamRef { oid: u32, field: u16, kind: u16, present: bool },
 }
@@ -225,43 +252,6 @@ pub fn script_query(sql: &str) -> Result<ScriptQuery, String> {
     result
 }
 impl Handle {
-    pub(super) fn object_page(
-        scope: u32,
-        page: super::database::ObjectPage,
-        sql: &str,
-    ) -> Result<Self, String> {
-        let result = Self::identities(scope, page.area, page.ids, sql)?;
-        if let Self::Rows(rows) = &result {
-            rows.borrow_mut().page = Some((page.start, page.estimated));
-        }
-        Ok(result)
-    }
-    pub(super) fn identities(
-        scope: u32,
-        area: u16,
-        oids: Vec<u32>,
-        sql: &str,
-    ) -> Result<Self, String> {
-        Ok(Self::Rows(Arc::new(SnapshotCell::new(Rows {
-            area: Some(area),
-            connection: Arc::new(SnapshotCell::new(Connection {
-                closed: false,
-                scope,
-                shared_scope: None,
-            })),
-            oids: Arc::new(oids),
-            projection: script_query(sql)?.projection,
-            cells: Arc::new(Vec::new()),
-            row_cache: None,
-            cursor_fields: None,
-            cursor_window: None,
-            fulltext: Default::default(),
-            position: -1,
-            page: None,
-            closed: false,
-            mount_revision: None,
-        }))))
-    }
     fn prepare_row(
         r: &mut Rows,
         method: &str,
@@ -413,14 +403,27 @@ impl Handle {
                 }
                 match method {
                     "execute" | "executeQuery" => {
+                        let scope = s.connection.borrow().scope;
+                        let lazy = if s.bound_list.is_none() {
+                            database.map(|host| host.object_cursor(scope, &s.sql)).transpose()?.flatten()
+                        } else { None };
                         let QueryData {
                             area,
                             oids,
                             cells,
                             fulltext,
-                        } = query(s.connection.borrow().scope, &s.sql)?;
+                        } = if let Some(cursor) = &lazy {
+                            QueryData { area: Some(cursor.area), ..Default::default() }
+                        } else { query(scope, &s.sql)? };
+                        let mut projection = script_query(&s.sql)?.projection;
+                        if projection.0 == [Column::All] {
+                            let host = database.ok_or("SELECT * requires a database schema")?;
+                            let schema = host.shared_schema(s.connection.borrow().scope)?;
+                            let area = schema.areas.get(&area.ok_or("SQL result area missing")?)
+                                .ok_or("SQL result area absent from schema")?;
+                            projection = projection.resolve(area).into_owned();
+                        }
                         // Identity-only cursors do not materialize cell arrays.
-                        // Area P paginates these even for millions of objects.
                         if !cells.is_empty() && oids.len() > super::sql::MAX_SQL_ROWS {
                             return Err("SQL row limit".into());
                         }
@@ -434,14 +437,17 @@ impl Handle {
                             cursor_fields: None,
                             cursor_window: None,
                             fulltext: Arc::new(fulltext),
-                            projection: script_query(&s.sql)?.projection,
+                            projection,
                             position: -1,
-                            page: None,
+                            lazy,
                             closed: false,
                         }));
-                        s.result = Some(r.clone());
+                        let nonempty = r.borrow().oid_at(0)?.is_some();
+                        // Native getResultSet returns undefined after an empty
+                        // execute. Do not retain the previous successful result.
+                        s.result = nonempty.then(|| r.clone());
                         Ok(if method == "execute" {
-                            V::Bool(r.inspect(|r| !r.oids.is_empty()))
+                            V::Bool(nonempty)
                         } else {
                             V::Handle(Self::Rows(Arc::new(SnapshotCell::new(r.borrow().clone()))))
                         })
@@ -473,8 +479,8 @@ impl Handle {
                         _ => -1,
                     };
                     if position >= 0 {
-                        if let Some(oid) = r.oids.get(position as usize) {
-                            if database.read(connection.scope, *oid)?.is_none() { return Err(api_error(603, "")); }
+                        if let Some(oid) = r.oid_at(position)? {
+                            if database.read(connection.scope, oid)?.is_none() { return Err(api_error(603, "")); }
                         }
                     }
                 }
@@ -497,7 +503,7 @@ impl Handle {
                         Ok(V::Null)
                     }
                     "afterLast" if args.is_empty() => {
-                        r.position = r.oids.len() as i64;
+                        r.position = r.len()? as i64;
                         Ok(V::Null)
                     }
                     "absolute" | "next" | "prev" => {
@@ -512,18 +518,21 @@ impl Handle {
                             if !n.is_finite() || n.fract() != 0.0 || n.abs() > i32::MAX as f64 {
                                 return Err("invalid row index".into());
                             }
-                            *n as i64 - r.page.map_or(0, |(start, _)| start as i64)
+                            // Native JDBCResult::absolute clamps a negative
+                            // absolute index to the first row. prev/beforeFirst
+                            // still allow the position before that row.
+                            (*n as i64).max(0)
                         } else {
                             return Err("invalid cursor arguments".into());
                         };
                         r.position = p;
-                        Ok(V::Bool(p >= 0 && (p as usize) < r.oids.len()))
+                        Ok(V::Bool(r.oid_at(p)?.is_some()))
                     }
                     "getAsciiStream" | "getStream" | "_getStream" => {
                         let Some(col) = r.projection.index(args)? else {
                             return Ok(V::Null);
                         };
-                        if r.position < 0 || r.position as usize >= r.oids.len() {
+                        if r.oid_at(r.position)?.is_none() {
                             return Ok(V::Null);
                         }
                         if let Some(ColumnValues::StreamRef { oid, field, kind, .. }) = r.cell(col) {
@@ -544,12 +553,11 @@ impl Handle {
                         if r.position < 0 {
                             return Ok(V::Null);
                         }
-                        Ok(r.oids
-                            .get(r.position as usize)
+                        Ok(r.oid_at(r.position)?
                             .map(|oid| {
                                 let oid = match r.cell(col) {
                                     Some(ColumnValues::IdentityOid(id)) => *id,
-                                    _ => *oid,
+                                    _ => oid,
                                 };
                                 V::Annotation(oid, r.connection.borrow().scope)
                             })
@@ -560,12 +568,12 @@ impl Handle {
                         let Some(col) = r.projection.index(args)? else {
                             return Ok(V::Null);
                         };
-                        if r.position < 0 || r.position as usize >= r.oids.len() {
+                        if r.oid_at(r.position)?.is_none() {
                             return Ok(V::Null);
                         }
                         let cell = r.cell(col).ok_or("SQL typed column missing")?;
                         Ok(match cell {
-                            ColumnValues::Dates(values)
+                            ColumnValues::Dates(values) | ColumnValues::Timestamps(values)
                                 if method.contains("Date") || method == "getTimestamp" =>
                             {
                                 if values.is_empty() {
@@ -597,25 +605,45 @@ impl Handle {
                             return Ok(V::Null);
                         };
                         if !matches!(r.projection.0[col], Column::Field(_)) {
+                            if r.projection.0[col] == Column::Oid {
+                                let oid = r.oid_at(r.position)?.map(|oid| {
+                                    match r.cell(col) { Some(ColumnValues::IdentityOid(id)) => *id, _ => oid }
+                                });
+                                return Ok(match (method, oid) {
+                                    ("_getString", _) => V::Null,
+                                    (_, Some(oid)) => V::String(oid.to_string()),
+                                    _ => V::Null,
+                                });
+                            }
                             return Err("getString requires a string field column".into());
                         }
-                        if r.position < 0 || r.position as usize >= r.oids.len() {
+                        if r.oid_at(r.position)?.is_none() {
                             return Ok(V::Null);
                         }
                         let cell = r.cell(col).ok_or("SQL result column data missing")?;
                         let converted;
                         let values = match cell {
+                            ColumnValues::StreamRef { present: false, .. } => return Ok(V::Null),
+                            ColumnValues::Decimals(v) if v.is_empty() => return Ok(V::Null),
                             ColumnValues::Strings(v) => v,
                             ColumnValues::Links(v) => {
+                                if method == "_getString" { return Ok(V::Null); }
                                 converted = v.iter().map(u32::to_string).collect::<Vec<_>>();
                                 &converted
                             }
-                            ColumnValues::Dates(v) => {
+                            ColumnValues::Dates(v) | ColumnValues::Timestamps(v) => {
+                                let timestamp = matches!(cell, ColumnValues::Timestamps(_));
+                                if timestamp && method == "_getString" { return Ok(V::Null); }
                                 converted = v
                                     .iter()
                                     .map(|&millis| {
                                         let p = super::date::Date { millis }.parts();
-                                        format!("{:02}.{:02}.{:04}", p[2], p[1] + 1, p[0])
+                                        if timestamp {
+                                            format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:02}",
+                                                p[0], p[1] + 1, p[2], p[3], p[4], p[5], p[6] / 10)
+                                        } else {
+                                            format!("{:02}.{:02}.{:04}", p[2], p[1] + 1, p[0])
+                                        }
                                     })
                                     .collect::<Vec<_>>();
                                 &converted
@@ -629,10 +657,10 @@ impl Handle {
                                 V::StringArray(values.clone())
                             }
                         } else {
-                            // Native scalar strings expose the final stored
-                            // occurrence; _getString preserves all occurrences.
-                            // Verified against a two-address letter in post.db4.
-                            let value = if matches!(cell, ColumnValues::Strings(_)) {
+                            // Native scalar strings and links expose the final stored
+                            // occurrence; _getString preserves string occurrences,
+                            // but is null for link and Timestamp columns.
+                            let value = if matches!(cell, ColumnValues::Strings(_) | ColumnValues::Links(_)) {
                                 values.last()
                             } else {
                                 values.first()
@@ -644,7 +672,7 @@ impl Handle {
                         let Some(col) = r.projection.index(args)? else {
                             return Ok(V::Null);
                         };
-                        let Some(&oid) = r.oids.get(r.position as usize) else {
+                        let Some(oid) = r.oid_at(r.position)? else {
                             return Ok(V::Null);
                         };
                         if r.projection.0[col] == Column::Object {
@@ -667,7 +695,7 @@ impl Handle {
                         Ok(match r.cell(col).ok_or("SQL result column data missing")? {
                             ColumnValues::Strings(v) if v.len() <= 1 =>
                                 v.first().cloned().map(V::String).unwrap_or(V::Null),
-                            ColumnValues::Dates(v) if v.len() <= 1 =>
+                            ColumnValues::Dates(v) | ColumnValues::Timestamps(v) if v.len() <= 1 =>
                                 v.first().copied().map(V::Date).unwrap_or(V::Null),
                             ColumnValues::Links(v) if v.is_empty() => V::Null,
                             ColumnValues::Decimals(v) if v.is_empty() => V::Null,
@@ -689,17 +717,14 @@ impl Handle {
                         }
                         // Native 007d2a30 returns no array outside a row.
                         if method == "_getInt"
-                            && (r.position < 0 || r.position as usize >= r.oids.len())
+                            && (r.oid_at(r.position)?.is_none())
                         {
                             return Ok(V::Null);
                         }
                         if r.position < 0 {
                             return Err("cursor before first row".into());
                         }
-                        let mut oid = *r
-                            .oids
-                            .get(r.position as usize)
-                            .ok_or("cursor not on a row")?;
+                        let mut oid = r.oid_at(r.position)?.ok_or("cursor not on a row")?;
                         if let Some(ColumnValues::IdentityOid(joined)) = r.cell(col) {
                             oid = *joined;
                         }
@@ -750,7 +775,7 @@ impl Handle {
                             Column::FreeTextRank => {
                                 V::Number(r.fulltext.ranks.get(&oid).copied().unwrap_or(0) as f64)
                             }
-                            Column::Field(_) | Column::Annotation => {
+                            Column::Field(_) | Column::Annotation | Column::All => {
                                 return Err(
                                     "getObject for field projections is not implemented".into()
                                 )
@@ -758,7 +783,7 @@ impl Handle {
                         })
                     }
                     "_getEstimatedSize" if args.is_empty() => Ok(V::Number(
-                        r.page.map_or(r.oids.len(), |(_, total)| total) as f64,
+                        r.lazy.as_ref().map_or(r.oids.len(), |c| c.estimated) as f64,
                     )),
                     _ => Err(format!("unsupported result method: {method}")),
                 }

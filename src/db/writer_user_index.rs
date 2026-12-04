@@ -69,7 +69,7 @@ fn title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> 
         || !area
             .fields
             .get(&1)
-            .is_some_and(|f| f.kind == 2 && matches!(f.name.as_str(), "UserID" | "Наименование"))
+            .is_some_and(|f| f.kind == 2 && (executable || matches!(f.name.as_str(), "UserID" | "Наименование")))
         || area.fields.values().any(|f| f.id != 1 && f.flags & 32 != 0)
     {
         return Err(
