@@ -185,7 +185,7 @@ pub(super) fn file_base(rt: &Runtime, name: &str) -> String {
     };
     p.to_string_lossy().replace('\\', "/")
 }
-fn local_name(uri: &str) -> Result<String, Fault> {
+pub(super) fn local_name(uri: &str) -> Result<String, Fault> {
     let path = if let Some(s) = uri.strip_prefix("file://") {
         if let Some(s) = s.strip_prefix("localhost/") {
             format!("/{s}")

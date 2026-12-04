@@ -11,63 +11,68 @@ fn array(items: Vec<Value>) -> Value {
 fn object(map: HashMap<String, Value>) -> Value {
     Value::ReadOnlyObject(Rc::new(RefCell::new(map)))
 }
-pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8]) -> Result<Value, Fault> {
+pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8], scope: u32) -> Result<Value, Fault> {
     use crate::rich_text::Item;
     let mut map = HashMap::new();
     match item {
-        Item::Inline { text, .. } => return self::item(text, bytes),
+        Item::Inline { text, .. } => return self::item(text, bytes, scope),
+        Item::ObjectList { area, ids } => {
+            map.insert("Type".into(), Value::integer(3));
+            map.insert("Area".into(), Value::integer(*area as i64));
+            map.insert("List".into(), Value::List(Rc::new(super::super::shared_cell::LocalCell::new(
+                record_list::RecordList {
+                    scope, area:*area, order:None, conditions:Vec::new(),
+                    literal_substrings:Vec::new(), query_all:false,
+                    ids:record_list::ListIds::new(Some(ids.clone())),
+                }
+            ))));
+        }
         Item::Text {
             format,
             start,
             length,
             styles,
+            font_attributes,
         } => {
             let input = bytes
                 .get(*start..start + length)
                 .ok_or("report text outside field")?;
             let mut plain = Vec::new();
-            let mut flags = Vec::new();
-            let mut stack = vec![0u32];
-            let mut styles = styles.iter();
-            for &b in input {
+            let mut spans = Vec::new();
+            let mut stack = Vec::new();
+            let mut next = 0usize;
+            for (pos, &b) in input.iter().enumerate() {
                 match b {
-                    0 => stack.push(styles.next().copied().unwrap_or(1)),
+                    0 => {
+                        stack.push((next, pos));
+                        next += 1;
+                    }
                     1 => {
-                        if stack.len() > 1 {
-                            stack.pop();
+                        // Native GetFontAttrArray ends each attribute at the
+                        // first following close marker, including nested runs.
+                        for (index, start) in stack.drain(..) {
+                            if font_attributes.binary_search(&index).is_ok() {
+                                spans.push((start, pos - start, styles[index]));
+                            }
                         }
                     }
-                    _ => {
-                        plain.push(b);
-                        flags.push(stack.iter().fold(0, |a, b| a | b));
-                    }
+                    _ => plain.push(b),
                 }
             }
-            let mut runs = Vec::new();
-            let mut at = 0;
-            if flags.iter().any(|&f| f != 0) {
-                while at < flags.len() {
-                    let f = flags[at];
-                    let mut end = at + 1;
-                    while end < flags.len() && flags[end] == f {
-                        end += 1;
-                    }
-                    let attrs = ["bold", "italic", "underline", "strikeout"]
-                        .iter()
-                        .enumerate()
-                        .map(|(i, n)| (n.to_string(), Value::Bool(f & (1 << i) != 0)))
-                        .collect();
-                    runs.push(object(HashMap::from([
-                        // The registry reader consumes each run with
-                        // Stream.read(pos + count - 1). These spans are adjacent;
-                        // pos is relative to the previous span, not the full text.
-                        ("pos".into(), Value::numeric(1.0)),
-                        ("count".into(), Value::numeric((end - at) as f64)),
-                        ("attributes".into(), object(attrs)),
-                    ])));
-                    at = end;
-                }
-            }
+            // Native offsets include the opening control byte and exclude
+            // the closing one. Link/section markers do not create font spans.
+            spans.sort_unstable_by_key(|&(pos, _, _)| pos);
+            let runs = spans.into_iter().map(|(pos, count, flags)| {
+                let attrs = ["bold", "italic", "underline", "strikeout"]
+                    .iter().enumerate()
+                    .map(|(i, name)| (name.to_string(), Value::Bool(flags & (1 << i) != 0)))
+                    .collect();
+                object(HashMap::from([
+                    ("pos".into(), Value::integer(pos as i64)),
+                    ("count".into(), Value::integer(count as i64)),
+                    ("attributes".into(), object(attrs)),
+                ]))
+            }).collect();
             map.insert("Type".into(), Value::numeric(1.0));
             map.insert("Format".into(), Value::numeric(*format as f64));
             let stream = InputStream::value(&plain);
@@ -81,7 +86,7 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8]) -> Result<Value,
                 Value::Native("report.text.fonts".into()),
             );
         }
-        Item::Table { rows, children } => {
+        Item::Table { format, rows, children } => {
             let mut out = Vec::new();
             let mut at = 0;
             for row in rows {
@@ -94,7 +99,7 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8]) -> Result<Value,
                     let value = array(
                         child
                             .iter()
-                            .map(|v| item_value(v, bytes))
+                            .map(|v| item_value(v, bytes, scope))
                             .collect::<Result<Vec<_>, _>>()?,
                     );
                     if let Value::Array(a) = &value {
@@ -134,6 +139,7 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8]) -> Result<Value,
                 return Err("report table has unassigned child objects".into());
             }
             map.insert("Type".into(), Value::numeric(7.0));
+            map.insert("Format".into(), Value::integer(*format as i64));
             map.insert("Rows".into(), array(out));
         }
         Item::Picture { width, height, .. } => {
@@ -149,6 +155,40 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8]) -> Result<Value,
     }
     Ok(object(map))
 }
-fn item_value(value: &crate::rich_text::Item, bytes: &[u8]) -> Result<Value, Fault> {
-    item(value, bytes)
+fn item_value(value: &crate::rich_text::Item, bytes: &[u8], scope: u32) -> Result<Value, Fault> {
+    item(value, bytes, scope)
+}
+
+pub(super) fn font_attributes(receiver: Option<Value>, args: &[Value]) -> Result<Value, Fault> {
+    let Some(Value::ReadOnlyObject(o)) = receiver else {
+        return Err("text font receiver missing".into());
+    };
+    let integer = |index: usize, default: i64| match args.get(index) {
+        None => Ok(default),
+        Some(Value::Number(Number::Integer(n))) => Ok(*n as i32 as i64),
+        _ => Err(Fault::api(7002, "Type mismatch")),
+    };
+    let start = integer(0, 0)?;
+    let end = start + integer(1, i32::MAX as i64)?;
+    let fonts = o.borrow().get("\0fonts").cloned();
+    let mut runs = Vec::new();
+    if let Some(Value::Array(fonts)) = fonts {
+        let fonts = fonts.borrow();
+        let len = fonts.get("length").map_or(0., |v| v.number().unwrap_or(0.)) as usize;
+        for i in 0..len {
+            let Some(Value::ReadOnlyObject(run)) = fonts.get(&i.to_string()) else { continue; };
+            let run = run.borrow();
+            let pos = run["pos"].number()? as i64;
+            let count = run["count"].number()? as i64;
+            let from = pos.max(start);
+            let to = (pos + count).min(end);
+            if from < to {
+                let mut clipped = run.clone();
+                clipped.insert("pos".into(), Value::integer(from));
+                clipped.insert("count".into(), Value::integer(to - from));
+                runs.push(object(clipped));
+            }
+        }
+    }
+    Ok(array(runs))
 }

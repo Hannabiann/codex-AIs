@@ -1104,6 +1104,7 @@ impl Runtime<'_> {
                         area: 0,
                         order: None,
                         conditions: vec![],
+                        literal_substrings: vec![],
                         query_all: false,
                         ids: super::record_list::ListIds::new(Some(ids)),
                     };
@@ -1137,6 +1138,7 @@ impl Runtime<'_> {
                         area: *area_id,
                         order: sort.map(|attr| vec![attr]),
                         conditions: vec![],
+                        literal_substrings: vec![],
                         query_all: false,
                         ids: super::record_list::ListIds::new(Some(ids)),
                     };

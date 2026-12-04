@@ -81,6 +81,9 @@ pub(super) struct RecordList {
     pub area: u16,
     pub order: Option<Vec<u16>>,
     pub conditions: Vec<String>,
+    // LIKE supplies index candidates; wildcard characters in native mode 2
+    // are literal and need a residual check on those candidates.
+    pub literal_substrings: Vec<(u16, String)>,
     pub query_all: bool,
     pub ids: ListIds,
 }
@@ -282,7 +285,21 @@ impl Runtime<'_> {
         if std::env::var_os("KODEKS_TRACE_SQL").is_some_and(|v| v == "1") {
             eprintln!("KS List query: {sql}");
         }
-        let ids = host.query(list.scope, &sql)?;
+        let mut ids = host.query(list.scope, &sql)?;
+        if !list.literal_substrings.is_empty() {
+            let mut selected = Vec::new();
+            for oid in ids {
+                crate::execution::check()?;
+                let Some(record) = host.read(list.scope, oid)? else { continue; };
+                if list.literal_substrings.iter().all(|(field, needle)| record.fields.iter().any(|f| {
+                    f.id == *field && f.wire_type == 2 && match &f.value {
+                        crate::db::fields::Value::String(bytes) => crate::db::decode(bytes).to_uppercase().contains(needle),
+                        _ => false,
+                    }
+                })) { selected.push(oid); }
+            }
+            ids = selected;
+        }
         drop(host);
         let mut ids = ids;
         if let Some(attrs) = &list.order {
@@ -326,6 +343,7 @@ impl Runtime<'_> {
             (_, 0) => "=",
             (1, 1) => "<=",
             (1, 2) => ">=",
+            (2, 2) => "LIKE",
             (_, 1) => "=",
             (_, 2) => "<>",
             (2, 4) => "LIKE",
@@ -361,6 +379,11 @@ impl Runtime<'_> {
                 };
                 let p = d.borrow().parts();
                 format!("{{d '{:04}-{:02}-{:02}'}}", p[0], p[1] + 1, p[2])
+            }
+            2 if mode == 2.0 => {
+                let text = values[1].text().to_uppercase();
+                if text.contains(['*', '?']) { list.literal_substrings.push((field.id, text.clone())); }
+                format!("'*{}*'", text.replace('\'', "''"))
             }
             2 | 3 => format!(
                 "'{}{}'",

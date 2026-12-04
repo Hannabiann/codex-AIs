@@ -30,6 +30,7 @@ impl Runtime<'_> {
                 area,
                 order: Some(vec![u16::MAX]),
                 conditions: vec![],
+                literal_substrings: vec![],
                 query_all: false,
                 ids: ListIds::new(Some(ids)),
             }))))
@@ -86,6 +87,7 @@ impl Runtime<'_> {
             area: definition.reference,
             order: None,
             conditions: vec![],
+            literal_substrings: vec![],
             query_all: false,
             ids: ListIds::new(Some(ids)),
         }))))
@@ -116,6 +118,7 @@ impl Runtime<'_> {
             area: list.area,
             order: list.order.clone(),
             conditions: vec![],
+            literal_substrings: vec![],
             query_all: false,
             ids: ListIds::new(Some(self.list_ids(&list)?)),
         };
@@ -216,6 +219,7 @@ impl Runtime<'_> {
             area: list.area,
             order: list.order.clone(),
             conditions: vec![],
+            literal_substrings: vec![],
             query_all: false,
             ids: ListIds::new(Some(ids)),
         }));
@@ -268,6 +272,7 @@ impl Runtime<'_> {
             area: list.area,
             order: list.order.clone(),
             conditions: vec![],
+            literal_substrings: vec![],
             query_all: false,
             ids: ListIds::new(Some(ids[first..end].to_vec())),
         };

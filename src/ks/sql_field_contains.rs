@@ -22,11 +22,25 @@ fn term(s: &str) -> Result<Pattern, String> {
         return Err(format!("CONTAINS syntax (727):{s}"));
     }
     let s = s.strip_suffix('!').unwrap_or(s);
+    // The native attribute search drops punctuation around word markers
+    // such as "$qq" and "$pe". Keep wildcard positions and punctuation
+    // inside the word (case-number separators remain significant).
+    let s = if let (Some(first), Some(last)) = (s.find(char::is_alphanumeric), s.rfind(char::is_alphanumeric)) {
+        let end = last + s[last..].chars().next().unwrap().len_utf8();
+        let prefix = &s[..first];
+        let suffix = &s[end..];
+        let clean = |margin: &str, separators: &str| {
+            if margin.chars().all(|c| c == '*' || separators.contains(c)) {
+                margin.chars().filter(|c| *c == '*').collect::<String>()
+            } else { margin.to_owned() }
+        };
+        format!("{}{}{}", clean(prefix, "$#@_+."), &s[first..end], clean(suffix, "$_;:."))
+    } else { s.to_owned() };
     let edge = |c: char| c.is_alphanumeric() || c == '*';
     if !s.starts_with(edge) || !s.ends_with(edge) {
         return Ok(Pattern::Never);
     }
-    let mask = regex::escape(s).replace(r"\*", r"[\p{L}\p{N}]*");
+    let mask = regex::escape(&s).replace(r"\*", r"[\p{L}\p{N}]*");
     Ok(Pattern::Term(
         regex::RegexBuilder::new(&format!(r"\b{mask}\b"))
             .case_insensitive(true)

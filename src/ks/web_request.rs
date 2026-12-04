@@ -558,7 +558,9 @@ impl Runtime<'_> {
         }
         for upload in &request.uploads {
             self.check_request_key(&upload.name)?;
-            let value = InputStream::value(&upload.data);
+            let value = if upload.name == "filekod" && crate::vm::kod_restore::classic_save(request) {
+                InputStream::value(&crate::vm::kod_restore::prepare_classic(&upload.data)?)
+            } else { InputStream::value(&upload.data) };
             self.bind_request_parameter(&dir, &upload.name, value)?;
         }
         if command == "raspred_settings" && request.method == "POST" {

@@ -18,6 +18,7 @@ pub(super) struct DraftState {
     pub oid: u32,
     pub area: u16,
     pub locked: bool,
+    write_volume: Option<crate::ks::database::Volume>,
     expected: Option<Record>,
     // Slots never move: a deleted field handle cannot start editing another field.
     fields: Vec<Option<Field>>,
@@ -85,6 +86,7 @@ impl Draft {
             oid: record.as_ref().and_then(|r| r.integer(1024)).unwrap_or(0),
             area: record.as_ref().map_or(u16::MAX, |r| r.area),
             locked: false,
+            write_volume: None,
             fields: record
                 .as_ref()
                 .map(|r| r.fields.iter().cloned().map(Some).collect())
@@ -191,6 +193,7 @@ impl WritableField {
                 fields: vec![field].into(),
             }),
             index: 0,
+            text_items: Default::default(),
         })
     }
     pub fn value(&self) -> Result<Value, Fault> {
@@ -284,6 +287,7 @@ impl Runtime<'_> {
         &self,
         oid: u32,
         scope: u32,
+        properties: Object,
         value: &Value,
     ) -> Result<(), Fault> {
         self.allow_document_write()?;
@@ -294,14 +298,9 @@ impl Runtime<'_> {
                 "Changing a stored document area is only supported for deletion overlays".into(),
             );
         }
-        if self.document_edits.borrow().contains_key(&(scope, oid)) {
-            return Err("Document already has an active edit handle".into());
-        }
-        let mut draft = Draft::new(scope, Some(self.read_document(oid, scope)?));
-        draft.area = 0;
-        self.document_edits
-            .borrow_mut()
-            .insert((scope, oid), draft.handle());
+        // Stage the tombstone on this instance. Only Lock registers an edit
+        // owner; readers of the same OID still see the persistent document.
+        self.stored_draft(oid, scope, properties)?.borrow_mut().area = 0;
         Ok(())
     }
     pub(super) fn edit_property(&self, doc: Edit, key: String) -> Result<Value, Fault> {
@@ -312,6 +311,8 @@ impl Runtime<'_> {
             "Area" => Value::numeric(d.area as f64),
             "Locked" => Value::Bool(d.locked),
             "Ver" if d.oid == 0 => Value::integer(0),
+            "Volume" if d.write_volume.is_some() => Value::Volume(d.scope, d.write_volume.clone().unwrap()),
+            "Volume" if d.imported => Value::Null,
             "Volume" if d.oid == 0 && !d.test_read_failed => Value::Null,
             "Name" => d
                 .record()
@@ -330,6 +331,8 @@ impl Runtime<'_> {
             }
             "Lock" | "Unlock" | "Write" | "NewField" | "DeleteField" | "Attr" | "Next"
             | "Compile" | "Execute" | "TestRead" => Value::EditMethod(doc.clone(), key),
+            "Delete" | "SaveTo" | "TextLength" if d.oid != 0 =>
+                Value::DocumentMethod(d.oid, d.scope, key, d.properties.clone()),
             _ if d.oid != 0 && !d.imported => {
                 let (oid, scope) = (d.oid, d.scope);
                 drop(d);
@@ -455,7 +458,7 @@ impl Runtime<'_> {
         if key == "Stream" {
             let mut held = field.doc.borrow_mut();
             let d=field.state_mut(&mut held)?;
-            if d.imported {
+            if d.imported && !d.locked {
                 // Preview is detached from the database and needs no write lock.
                 return match &d.field(field.index)?.value {
                     Data::Binary { data, .. } => Ok(InputStream::value(data)),
@@ -528,7 +531,7 @@ impl Runtime<'_> {
         let mut held = field.doc.borrow_mut();
         let doc=field.state_mut(&mut held)?;
         doc.check_lock()?;
-        if doc.imported || doc.field(field.index)?.wire_type != 4 {
+        if doc.field(field.index)?.wire_type != 4 {
             return Err("FromStream requires an editable text field".into());
         }
         let mut source = source.borrow_mut();
@@ -541,29 +544,6 @@ impl Runtime<'_> {
         doc.fields[field.index].as_mut().unwrap().value = text;
         source.position = source.data.len();
         Ok(Value::Null)
-    }
-    pub(super) fn edit_existing(
-        &mut self,
-        oid: u32,
-        scope: u32,
-        method: &str,
-        args: &[Value],
-    ) -> Result<Value, Fault> {
-        self.allow_document_write()?;
-        let existing = self.document_edits.borrow().get(&(scope, oid)).cloned();
-        let doc = if let Some(d) = existing {
-            d
-        } else {
-            if method != "Lock" {
-                return Err("Document must be locked before editing".into());
-            }
-            let d = Draft::new(scope, Some(self.read_document(oid, scope)?)).handle();
-            self.document_edits
-                .borrow_mut()
-                .insert((scope, oid), d.clone());
-            d
-        };
-        self.edit_call(doc, method, args)
     }
     pub(super) fn edit_call(
         &mut self,
@@ -600,22 +580,36 @@ impl Runtime<'_> {
                 }
             };
         }
-        if method == "Write" || method == "Lock" && doc.borrow().oid == 0 { self.allow_document_write()?; }
         if doc.borrow().test_read_failed {
             return Err("Cannot edit an unreadable document; partial-record recovery is not supported".into());
         }
-        if doc.borrow().imported {
-            return Err("Imported snapshots must be saved through the KOD import form".into());
-        }
-        if matches!(method, "Lock" | "Unlock" | "Write") && !args.is_empty() {
+        if matches!(method, "Unlock" | "Write") && !args.is_empty() {
             return Err("Document lock/write expects no arguments".into());
         }
         if method == "Lock" {
+            let selected = match args {
+                [] => None,
+                [Value::Volume(scope, volume)] => Some((*scope, volume.clone())),
+                _ => return Err(Fault::api(7002, "Type mismatch")),
+            };
             let mut d = doc.borrow_mut();
             if d.locked {
                 return Ok(Value::Bool(true));
             }
+            if let Some((scope, volume)) = selected {
+                if !d.imported {
+                    return Err("Explicit volume selection currently requires a document read from a stream".into());
+                }
+                if !self.dbhost.as_ref().ok_or("Document writer missing")?.borrow().volume_writable(scope, volume.id)? {
+                    return Err(Fault::api(695, "Volume is read-only"));
+                }
+                d.scope = scope;
+                d.write_volume = Some(volume);
+            } else if d.imported && d.write_volume.is_none() {
+                d.write_volume = Some(self.dbhost.as_ref().ok_or("Document writer missing")?.borrow().write_volume(d.scope, d.area)?);
+            }
             if d.oid == 0 {
+                self.allow_document_write()?;
                 let oid = self
                     .dbhost
                     .as_ref()
@@ -628,7 +622,7 @@ impl Runtime<'_> {
                     wire_type: 5,
                     value: Data::Integer(oid),
                 }));
-            } else if let Some(expected) = &d.expected {
+            } else if let Some(expected) = d.expected.as_ref().filter(|_| !d.imported) {
                 if self
                     .dbhost
                     .as_ref()
@@ -647,7 +641,7 @@ impl Runtime<'_> {
                 .get(&(d.scope, d.oid))
                 .is_some_and(|other| !same(other, &doc))
             {
-                return Err("Document already has an active edit handle".into());
+                return Err(Fault::api(610, "Object is locked"));
             }
             self.document_edits
                 .borrow_mut()
@@ -670,15 +664,19 @@ impl Runtime<'_> {
         if method == "Write" {
             let mut d = doc.borrow_mut();
             if !d.locked || d.oid == 0 {
-                return Err("Document must be locked before writing".into());
+                return Err(Fault::api(658, "Document must be locked before writing"));
             }
+            self.allow_document_write()?;
             d.check_lock()?;
             let record = d.record();
-            self.dbhost
-                .as_ref()
-                .ok_or("Document writer missing")?
-                .borrow_mut()
-                .write_document(d.scope, &record, d.expected.as_ref())?;
+            let mut host = self.dbhost.as_ref().ok_or("Document writer missing")?.borrow_mut();
+            if let Some(volume) = &d.write_volume {
+                // Name lookup/replacement belongs to KS. Write addresses only
+                // this OID in the explicitly selected, writable native volume.
+                host.import_case_document(d.scope, volume.id, &record)?;
+            } else {
+                host.write_document(d.scope, &record, d.expected.as_ref())?;
+            }
             d.expected = Some(record);
             return Ok(Value::Bool(true));
         }
@@ -686,9 +684,14 @@ impl Runtime<'_> {
             if args.is_empty() || args.len() > 2 {
                 return Err("temporary document method arguments".into());
             }
+            if method == "Compile" { doc.borrow().check_lock()?; }
             let id = {
                 let d = doc.borrow();
-                self.field_definition(d.scope, d.area, &args[0])?.ok_or("temporary script field missing")?.0
+                match self.field_definition(d.scope, d.area, &args[0])? {
+                    Some((id, _)) => id,
+                    None if method == "Compile" => return Ok(Value::Bool(false)),
+                    None => return Err("temporary script field missing".into()),
+                }
             };
             if method == "Execute" {
                 let (oid, scope, changed) = {
@@ -702,8 +705,24 @@ impl Runtime<'_> {
                 let code = doc.borrow().fields.iter().flatten().find_map(|f| f.compiled_code(id)).map(<[u8]>::to_vec);
                 return self.execute_memory_program(code, args.get(1).cloned().unwrap_or(Value::EditDocument(doc)));
             }
-            doc.borrow().check_lock()?;
-            // A failed Compile invalidates the previous executable revision.
+            let source = {
+                let d = doc.borrow();
+                let Some(index) = d
+                    .fields
+                    .iter()
+                    .position(|f| {
+                        f.as_ref()
+                            .is_some_and(|f| f.id == id && f.wire_type == 4)
+                    })
+                else { return Ok(Value::Bool(false)); };
+                if let Some(stream) = d.streams.get(&index) {
+                    let stream = stream.borrow();
+                    if stream.charset == "utf-8" { std::str::from_utf8(&stream.data).map_err(|_| "invalid UTF-8 script")?.to_owned() }
+                    else { crate::db::decode(&stream.data) }
+                } else { crate::db::decode(crate::document::bytes(d.field(index)?)?) }
+            };
+            // Missing source is a native no-op, preserving bytecode-only forms.
+            // Invalid source, unlike absent source, invalidates the old code.
             {
                 let mut d = doc.borrow_mut();
                 d.compiled_attrs.insert(id);
@@ -711,28 +730,6 @@ impl Runtime<'_> {
                     f.as_ref().and_then(|f| f.compiled_code(id)).map(|_| i)).collect::<Vec<_>>();
                 for i in indices { d.fields[i] = None; d.streams.remove(&i); }
             }
-            let source = {
-                let d = doc.borrow();
-                let (id, kind) = self
-                    .field_definition(d.scope, d.area, &args[0])?
-                    .ok_or("temporary script field missing")?;
-                if kind != 4 {
-                    return Err("temporary script requires a text field".into());
-                }
-                let index = d
-                    .fields
-                    .iter()
-                    .position(|f| {
-                        f.as_ref()
-                            .is_some_and(|f| f.id == id && f.wire_type == kind)
-                    })
-                    .ok_or("temporary script field missing")?;
-                if let Some(stream) = d.streams.get(&index) {
-                    let stream = stream.borrow();
-                    if stream.charset == "utf-8" { std::str::from_utf8(&stream.data).map_err(|_| "invalid UTF-8 script")?.to_owned() }
-                    else { crate::db::decode(&stream.data) }
-                } else { crate::db::decode(crate::document::bytes(d.field(index)?)?) }
-            };
             let code = crate::ks::compiler::compile(&source).map_err(|e| Fault::api(7005, e))?;
             doc.borrow_mut().fields.push(Some(Field { id, wire_type: 8,
                 value: Data::Binary { data: code, kind: Some(id), file: None } }));
@@ -803,6 +800,7 @@ impl Runtime<'_> {
             })));
         }
         if method == "DeleteField" {
+            doc.borrow().check_lock()?;
             let [Value::WritableField(field)] = args else {
                 return Err("DeleteField expects a writable field".into());
             };

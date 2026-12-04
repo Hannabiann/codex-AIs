@@ -266,6 +266,11 @@ impl Runtime<'_> {
                                 _ => None,
                             };
                             let callable = match &target {
+                                Cell::Name(name) => {
+                                    let (value, context) = self.name_for_call(name)?;
+                                    receiver = context;
+                                    value
+                                }
                                 Cell::Member(base, key) => self.member_for_call(base.clone(), key.clone())?,
                                 _ => target.value(self)?,
                             };
@@ -310,10 +315,7 @@ impl Runtime<'_> {
                         stack.push(Cell::Member(base, key));
                     }
                     0x32 => {
-                        let object = match pop(&mut stack)?.into_value(self)? {
-                            Value::Object(object) | Value::Array(object) => object,
-                            _ => return Err("compiled with requires an object".into()),
-                        };
+                        let object = pop(&mut stack)?.into_value(self)?;
                         let mut level = 1;
                         let mut end = None;
                         for (at, instruction) in program.instructions.iter().enumerate().skip(pc) {
@@ -322,7 +324,7 @@ impl Runtime<'_> {
                         }
                         let end = end.ok_or("compiled with without end")?;
                         with_regions.push((pc, end, self.with_objects.len()));
-                        self.with_objects.push(object);
+                        self.enter_with(object)?;
                     }
                     0x33 => {
                         let (_, _, depth) = with_regions.pop().ok_or("compiled with end without start")?;

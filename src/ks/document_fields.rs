@@ -29,18 +29,27 @@ pub(super) struct Field {
     pub scope: u32,
     pub record: std::sync::Arc<Record>,
     pub index: usize,
+    // Only immutable parsed metadata is shared. Each access still creates a
+    // fresh object view and Text reader, as the native field API does.
+    pub text_items: std::sync::OnceLock<Result<std::sync::Arc<[crate::rich_text::Item]>, String>>,
 }
 
 impl Field {
-    pub fn text_objects(&self) -> Result<Vec<Value>, Fault> {
+    fn text_items(&self) -> Result<&[crate::rich_text::Item], Fault> {
         if self.data().wire_type != 4 {
             return Err("text object enumeration requires text field".into());
         }
-        let bytes = crate::document::bytes(self.data())?;
-        crate::rich_text::items(self.data())?
-            .iter()
-            .map(|item| super::report_text::item(item, bytes))
-            .collect()
+        self.text_items.get_or_init(|| crate::rich_text::field_items(self.data()).map(std::sync::Arc::from))
+            .as_deref().map_err(|e| e.clone().into())
+    }
+    pub fn text_object_count(&self) -> Result<usize, Fault> {
+        Ok(self.text_items()?.len())
+    }
+    pub fn text_object(&self, index: usize) -> Result<Value, Fault> {
+        match self.text_items()?.get(index) {
+            Some(item) => super::report_text::item(item, crate::document::bytes(self.data())?, self.scope),
+            None => Ok(Value::Null),
+        }
     }
 
     pub fn data(&self) -> &DbField {
@@ -145,10 +154,6 @@ impl Runtime<'_> {
         scope: u32,
         args: &[Value],
     ) -> Result<Value, Fault> {
-        let draft = self.document_edits.borrow().get(&(scope, oid)).cloned();
-        if let Some(draft) = draft {
-            return self.edit_attr(draft, "Attr", args);
-        }
         if args.len() > 3 {
             return Err("Document.Attr expects [attribute[, checkLinks[, nativeType]]]".into());
         }
@@ -195,6 +200,7 @@ impl Runtime<'_> {
                 scope,
                 record,
                 index,
+                text_items: Default::default(),
             },
             check_links,
         )
@@ -258,10 +264,6 @@ impl Runtime<'_> {
         scope: u32,
         args: &[Value],
     ) -> Result<Value, Fault> {
-        let draft = self.document_edits.borrow().get(&(scope, oid)).cloned();
-        if let Some(draft) = draft {
-            return self.edit_attr(draft, "Next", args);
-        }
         if args.is_empty() {
             return Ok(Value::Null);
         }
@@ -281,6 +283,7 @@ impl Runtime<'_> {
         self.read_document(oid, scope)?;
         let mut next = previous.as_ref().clone();
         next.index += 1;
+        next.text_items = Default::default();
         let Some(candidate) = next.record.fields.get(next.index) else {
             return Ok(Value::Null);
         };

@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 mod dom;
 #[path = "xml_xslt.rs"]
 mod xslt;
+#[path = "xml_sax_ole.rs"]
+mod sax;
 
 pub(super) type Handle = Arc<crate::ks::shared_cell::Cell<XmlObject>>;
 const NOT_WELL_FORMED: u32 = 0xc00ce223;
@@ -99,6 +101,7 @@ impl ParseError {
 }
 
 pub(super) enum XmlObject {
+    Sax(sax::Object),
     Template(xslt::Template),
     Processor(xslt::Processor),
     Implementation,
@@ -111,6 +114,7 @@ pub(super) enum XmlObject {
 impl std::fmt::Debug for XmlObject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Sax(_) => f.write_str("XMLSAX"),
             Self::Template(_) => f.write_str("XSLTemplate"),
             Self::Processor(_) => f.write_str("XSLProcessor"),
             Self::Implementation => f.write_str("XMLDOMImplementation"),
@@ -419,6 +423,9 @@ pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
     if id == "cadescom.hasheddata" {
         return Ok(hashed_data::construct());
     }
+    if let Some(object) = sax::construct(&id) {
+        return Ok(Value::Xml(Arc::new(crate::ks::shared_cell::Cell::new(XmlObject::Sax(object)))));
+    }
     let object = match id.as_str() {
         "msxml2.domdocument.6.0"
         | "msxml2.freethreadeddomdocument.6.0"
@@ -451,6 +458,9 @@ pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
 }
 
 pub(super) fn member(object: &Handle, key: &str) -> Result<Value, Fault> {
+    if sax::is_object(object) {
+        return sax::member(object, key);
+    }
     let _guard = dom::read_guard();
     member_inner(object, key)
 }
@@ -476,7 +486,7 @@ fn member_inner(object: &Handle, key: &str) -> Result<Value, Fault> {
         }
     }
     match &*object.borrow() {
-        XmlObject::Template(_) | XmlObject::Processor(_) => unreachable!(),
+        XmlObject::Template(_) | XmlObject::Processor(_) | XmlObject::Sax(_) => unreachable!(),
         XmlObject::Implementation => Err(dom::error(format!(
             "Implementation member {key} is unavailable"
         ))),
@@ -529,6 +539,9 @@ fn document_view(object: &Handle) -> Option<Handle> {
 }
 
 pub(super) fn member_for_call(object: &Handle, key: &str) -> Result<Value, Fault> {
+    if sax::is_object(object) {
+        return Ok(Value::XmlMethod(object.clone(), key.into()));
+    }
     if dom::is_method(key)
         || matches!(
             key,
@@ -558,6 +571,9 @@ pub(super) fn member_for_call(object: &Handle, key: &str) -> Result<Value, Fault
 }
 
 pub(super) fn set_property(object: &Handle, key: &str, value: Value) -> Result<(), Fault> {
+    if sax::is_object(object) {
+        return sax::set(object, key, value);
+    }
     let _guard = dom::property_guard(object, key);
     if matches!(
         key,
@@ -662,6 +678,9 @@ impl Runtime<'_> {
         values: &[Value],
     ) -> Result<Value, Fault> {
         crate::execution::check()?;
+        if sax::is_object(&object) {
+            return sax::call(self, object, method, values);
+        }
         if xslt::is_method(method)
             && (method != "reset" || matches!(&*object.borrow(), XmlObject::Processor(_)))
         {

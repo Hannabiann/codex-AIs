@@ -11,6 +11,8 @@ mod array_search;
 mod base64;
 #[path = "compiled_runtime.rs"]
 mod compiled_runtime;
+#[path = "with_context.rs"]
+mod with_context;
 #[path = "program.rs"]
 mod program;
 #[path = "shared_state.rs"]
@@ -524,6 +526,7 @@ pub struct Runtime<'a> {
     numeric_arrays: array_search::NumericSearchCache,
     schema_links: HashMap<(usize, u16, bool), (Object, Value)>,
     document_vars: RefCell<HashMap<(u32, u32), Object>>,
+    // Active lock owners, not an OID-wide view of uncommitted fields.
     document_edits: RefCell<HashMap<(u32, u32), document_write::Edit>>,
     document_write_allowed: bool,
     bras_export_allowed: bool,
@@ -559,7 +562,7 @@ pub struct Runtime<'a> {
     closure_cells: RefCell<Vec<std::rc::Weak<RefCell<HashMap<String, Value>>>>>,
     document_cells: RefCell<Vec<std::rc::Weak<RefCell<HashMap<String, Value>>>>>,
     attribute: Option<Box<dyn Fn(u32, &str) -> Result<u16, String> + 'a>>,
-    with_objects: Vec<Object>,
+    with_objects: Vec<Value>,
     call_arguments: Vec<(Rc<Function>, Rc<CallArguments>)>,
     query: Option<Query<'a>>,
     pub scheduler: super::scheduler::Scheduler,
@@ -1113,13 +1116,10 @@ impl<'a> Runtime<'a> {
  self.numeric_arrays.invalidate(&o);
  let mut map=o.borrow_mut();
  // Native Array ignores writes to length and arbitrary named properties.
- if let Ok(index)=key.parse::<usize>(){if index.to_string()==key{if index>=u32::MAX as usize{return Err("KS array index limit".into());}let old=map.get("length").unwrap().number()? as usize;if index>=old{map.insert("length".into(),Value::numeric((index+1) as f64));}map.insert(key,v);}}Ok(())},Value::Document(oid,scope,props)=>{if key=="Area" && self.document_write_allowed {return self.assign_stored_area(oid,scope,&v);}let o=props;if o.borrow().len()>10000{return Err("document member limit".into());}o.borrow_mut().insert(key,v);Ok(())},Value::TempDocument(d)=>{if !matches!(key.as_str(),"Area"|"NumDoc"){return Err("unsupported temporary document property".into());}d.borrow().properties.borrow_mut().insert(key,v);Ok(())},Value::Function(f)=>{if f.properties.borrow().len()>=10000{return Err("function property limit".into());}f.properties.borrow_mut().insert(key,v);Ok(())},Value::ReadStream(s)=>s.set_property(&key,v),Value::HttpOutput=>{if self.http_output.borrow().len()>=64{return Err("HTTP header limit".into());}self.http_output.borrow_mut().insert(key,v);Ok(())},Value::StoredField(_)=>Err("Document fields are read-only; persistent field writes are not implemented".into()),Value::ReadOnlyObject(_)=>Err("Application.Config writes require the native registry writer; source volumes remain read-only".into()),Value::Object(o)|Value::Application(o)=>{if o.borrow().len()>10000{return Err("KS object member limit".into());}o.borrow_mut().insert(key,v);Ok(())},_=>Err("property assignment requires an object".into())}
+ if let Ok(index)=key.parse::<usize>(){if index.to_string()==key{if index>=u32::MAX as usize{return Err("KS array index limit".into());}let old=map.get("length").unwrap().number()? as usize;if index>=old{map.insert("length".into(),Value::numeric((index+1) as f64));}map.insert(key,v);}}Ok(())},Value::Document(oid,scope,props)=>{if key=="Area" && self.document_write_allowed {return self.assign_stored_area(oid,scope,props.clone(),&v);}let o=props;if o.borrow().len()>10000{return Err("document member limit".into());}o.borrow_mut().insert(key,v);Ok(())},Value::TempDocument(d)=>{if !matches!(key.as_str(),"Area"|"NumDoc"){return Err("unsupported temporary document property".into());}d.borrow().properties.borrow_mut().insert(key,v);Ok(())},Value::Function(f)=>{if f.properties.borrow().len()>=10000{return Err("function property limit".into());}f.properties.borrow_mut().insert(key,v);Ok(())},Value::ReadStream(s)=>s.set_property(&key,v),Value::HttpOutput=>{if self.http_output.borrow().len()>=64{return Err("HTTP header limit".into());}self.http_output.borrow_mut().insert(key,v);Ok(())},Value::StoredField(_)=>Err(Fault::api(658,"Document must be locked before editing")),Value::ReadOnlyObject(_)=>Err("Application.Config writes require the native registry writer; source volumes remain read-only".into()),Value::Object(o)|Value::Application(o)=>{if o.borrow().len()>10000{return Err("KS object member limit".into());}o.borrow_mut().insert(key,v);Ok(())},_=>Err("property assignment requires an object".into())}
     }
     fn read_document(&self, oid: u32, scope: u32) -> Result<crate::db::fields::Record, Fault> {
         self.synchronize_shared_database(scope)?;
-        if let Some(d) = self.document_edits.borrow().get(&(scope, oid)) {
-            return Ok(d.borrow().record());
-        }
         (if let Some(host) = &self.dbhost {
             host.borrow().read(scope, oid)?
         } else {
@@ -1141,9 +1141,9 @@ impl<'a> Runtime<'a> {
         oid: u32,
         scope: u32,
     ) -> Result<crate::db::fields::RecordMetadata, Fault> {
-        // Pending edits take precedence over the mounted snapshot, just as for
-        // a full read. The metadata type cannot be saved as a full document.
-        if self.document_edits.borrow().contains_key(&(scope, oid)) || self.dbhost.is_none() {
+        // Unsaved fields belong to a Document instance, never to an OID read.
+        // The metadata type cannot be saved as a full document.
+        if self.dbhost.is_none() {
             return Ok((&self.read_document(oid, scope)?).into());
         }
         self.dbhost
@@ -1451,19 +1451,22 @@ impl<'a> Runtime<'a> {
         self.write(&text[start..])
     }
     fn get(&self, n: &str) -> Result<Value, Fault> {
-        for o in self.with_objects.iter().rev() {
-            if let Some(v) = Self::property(o, n)? {
-                return Ok(v);
-            }
+        if let Some(value) = self.get_binding(n)? { return Ok(value); }
+        match self.with_objects.last() {
+            Some(object) => self.member(object.clone(), n.into()),
+            None => Ok(Value::Null),
         }
+    }
+    // A present undefined binding still shadows the with receiver.
+    fn get_binding(&self, n: &str) -> Result<Option<Value>, Fault> {
         for scope in self.scopes.iter().rev() {
             if self.scopes.len() > 1 && Rc::ptr_eq(scope, &self.scopes[0]) { continue; }
             shared_graph::refresh(scope)?;
             if let Some(v) = scope.borrow().get(n) {
                 if Rc::ptr_eq(scope, &self.scopes[0]) && self.global_is_shared(n) {
-                    if let Some(shared) = self.shared_globals.get(n)? { return Ok(shared); }
+                    if let Some(shared) = self.shared_globals.get(n)? { return Ok(Some(shared)); }
                 }
-                return Ok(v.clone());
+                return Ok(Some(v.clone()));
             }
         }
         // Execute's explicit receiver is not an implicit lexical scope.
@@ -1472,19 +1475,19 @@ impl<'a> Runtime<'a> {
             .and_then(|s|s.borrow().get("this").cloned())
         {
             if let Some(value) = Self::property(&receiver, n)? {
-                return Ok(value);
+                return Ok(Some(value));
             }
         }
         if self.scopes.len() > 1 {
             if let Some(value) = self.scopes[0].borrow().get(n) {
                 if self.global_is_shared(n) {
-                    if let Some(shared) = self.shared_globals.get(n)? { return Ok(shared); }
+                    if let Some(shared) = self.shared_globals.get(n)? { return Ok(Some(shared)); }
                 }
-                return Ok(value.clone());
+                return Ok(Some(value.clone()));
             }
         }
         if self.global_is_shared(n) {
-            if let Some(value)=self.shared_globals.get(n)? {return Ok(value);}
+            if let Some(value)=self.shared_globals.get(n)? {return Ok(Some(value));}
         }
         // The directory's dynamic properties (e.g. report add-clause values)
         // are visible as globals while lexical locals still take precedence.
@@ -1494,16 +1497,16 @@ impl<'a> Runtime<'a> {
         if self.scheduled_request {
             for scope in self.scopes.iter().rev().skip(1) {
                 if let Some(Value::Object(context)) = scope.borrow().get("this") {
-                    if let Some(value) = Self::property(context, n)? { return Ok(value); }
+                    if let Some(value) = Self::property(context, n)? { return Ok(Some(value)); }
                 }
             }
         }
         if let Some(Value::Object(directory)) = self.scopes[0].borrow().get("this") {
             if let Some(value) = directory.borrow().get(n) {
-                return Ok(value.clone());
+                return Ok(Some(value.clone()));
             }
         }
-        match n {
+        let value: Result<Value, Fault> = match n {
             "Shell" => Ok(Value::Object(Rc::new(RefCell::new(HashMap::from([(
                 "Execute".into(),
                 Value::Native("attachment.shell".into()),
@@ -1516,8 +1519,6 @@ impl<'a> Runtime<'a> {
             "StartProfile"
             | "__codex_LinkFields"
             | "__codex_DeletePreview"
-            | "__codex_TextFieldSize"
-            | "__codex_ImportKod"
             | "__codex_MgmtExport"
             | "__codex_MgmtImport"
             | "__codex_ArchiveLegacyEntry"
@@ -1530,8 +1531,6 @@ impl<'a> Runtime<'a> {
             | "__codex_ExchangePack"
             | "__codex_ExchangeUnpack"
             | "__codex_ExchangeDeliver"
-            | "__codex_ExchangeAutoParse"
-            | "__codex_ExchangeAutoXml"
             | "__codex_ExchangeMailSend"
             | "__codex_ExchangeFtpList"
             | "__codex_ExchangeFtpSend"
@@ -1539,8 +1538,6 @@ impl<'a> Runtime<'a> {
             | "__codex_ExchangeStage"
             | "__codex_ExchangeAck"
             | "replaceBkmarkCharsInRTF"
-            | "__codex_DistributionJudges"
-            | "__codex_PAreaPage"
             | "StopProfile"
             | "escape"
             | "unescape"
@@ -1570,17 +1567,11 @@ impl<'a> Runtime<'a> {
             | "RmDir"
             | "Unlink"
             | "FindOrCreateHashObject" => Ok(Value::Native(n.into())),
-            _ => Ok(Value::Null),
-        }
+            _ => return Ok(None),
+        };
+        value.map(Some)
     }
     fn set(&mut self, n: &str, v: Value) -> Result<(), Fault> {
-        for o in self.with_objects.iter().rev() {
-            if Self::property(o, n)?.is_some() {
-                let mutation = shared_graph::Mutation::begin(Some(o), Some(n))?;
-                o.borrow_mut().insert(n.into(), v);
-                return mutation.finish(Ok(()));
-            }
-        }
         // The 5.3 compiler propagates a var initializer's declaration mode into
         // anonymous bodies. Ordinary methods use assignment, not declaration.
         if self.scopes.last().unwrap().borrow().contains_key("\0local_assignments") {
@@ -1607,6 +1598,13 @@ impl<'a> Runtime<'a> {
             if let Some(Value::Object(receiver)) = receiver {
                 if Self::property(&receiver, n)?.is_some() {
                     return self.assign_member(Value::Object(receiver), n.into(), v);
+                }
+            }
+        }
+        if let Some(object) = self.with_objects.last().cloned() {
+            if self.get_binding(n)?.is_none() {
+                if self.with_has_property(&object, n)? {
+                    return self.assign_member(object, n.into(), v);
                 }
             }
         }
@@ -1681,10 +1679,7 @@ impl<'a> Runtime<'a> {
             Stmt::Compiled(program, entry) => return self.compiled(program, *entry),
             Stmt::With(e, body) => {
                 let value = self.eval(e)?;
-                let Value::Object(o) = value else {
-                    return Err("with requires an object".into());
-                };
-                self.with_objects.push(o);
+                self.enter_with(value)?;
                 let r = self.stmt(body);
                 self.with_objects.pop();
                 return r;
@@ -1944,6 +1939,9 @@ impl<'a> Runtime<'a> {
         self.enumeration_keys(value).map(|keys| Enumeration::Keys(keys.into_iter()))
     }
     fn enumeration_keys(&mut self, value: Value) -> Result<Vec<Value>, Fault> {
+        if let Value::WritableField(f) = &value {
+            return self.enumeration_keys(Value::StoredField(Arc::new(f.snapshot()?)));
+        }
         if let Value::Array(o) | Value::Object(o) = &value {shared_graph::refresh(o)?;}
         let numeric_keys = matches!(
             &value,
@@ -1951,7 +1949,7 @@ impl<'a> Runtime<'a> {
         );
         let mut keys = match value {
             Value::RichField(f) => (0..f.borrow().len()?).map(|i|i.to_string()).collect(),
-            Value::StoredField(f) => (0..f.text_objects()?.len())
+            Value::StoredField(f) => (0..f.text_object_count()?)
                 .map(|i| i.to_string())
                 .collect(),
             Value::List(list) => (0..self.list_len(&list.borrow())?)
@@ -2032,7 +2030,7 @@ impl<'a> Runtime<'a> {
             } else { Value::String(key.into()) }
         }).collect())
     }
-    fn function(&self, name: Option<String>, params: Vec<String>, body: Arc<Vec<Stmt>>, anonymous: bool, local_assignments: bool) -> Value {
+    fn function(&self, name: Option<String>, params: Vec<String>, body: Arc<Vec<Stmt>>, _anonymous: bool, local_assignments: bool) -> Value {
         let prototype = Value::Object(Rc::new(RefCell::new(HashMap::new())));
         let properties = Rc::new(RefCell::new(HashMap::from([(
             "prototype".into(),
@@ -2054,7 +2052,6 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
-        if !anonymous { env.extend(self.with_objects.iter().cloned()); }
         {
             let mut cells = self.closure_cells.borrow_mut();
             cells.extend(env.iter().map(Rc::downgrade));
@@ -2223,11 +2220,8 @@ impl<'a> Runtime<'a> {
                 "PI" => Ok(Value::real(std::f64::consts::PI)),
                 _ => Err(format!("Math.{key} not implemented").into()),
             },
-            (Value::StoredField(f), _) if key.parse::<usize>().is_ok() => Ok(f
-                .text_objects()?
-                .get(key.parse::<usize>().unwrap())
-                .cloned()
-                .unwrap_or(Value::Null)),
+            (Value::StoredField(f), _) if key.parse::<usize>().is_ok() =>
+                f.text_object(key.parse::<usize>().unwrap()),
             (Value::RichField(text), "InsertText" | "InsertTable" | "Insert" | "TextLength" | "InsertList" | "MarkContext") => {
                 Ok(Value::RichMethod(text, key))
             }
@@ -2355,12 +2349,7 @@ impl<'a> Runtime<'a> {
             (Value::Document(oid, scope, _), "Area") => Ok(Value::numeric(
                 self.document_metadata(oid, scope)?.area as f64,
             )),
-            (Value::Document(oid, scope, _), "Locked") => Ok(Value::Bool(
-                self.document_edits
-                    .borrow()
-                    .get(&(scope, oid))
-                    .is_some_and(|d| d.borrow().locked),
-            )),
+            (Value::Document(_, _, _), "Locked") => Ok(Value::Bool(false)),
             (Value::Document(oid, scope, _), "AreaName") => {
                 let area = self.document_metadata(oid, scope)?.area;
                 let structure = self.member(self.database_for(scope)?, "Struct".into())?;
@@ -2670,10 +2659,6 @@ impl<'a> Runtime<'a> {
             (Value::Object(o), "At") if !o.borrow().contains_key("At") => {
                 Ok(Value::Native("At".into()))
             }
-            (
-                Value::Array(o),
-                "push" | "pop" | "join" | "sort" | "search" | "concat" | "Remove" | "Delete" | "toString",
-            ) => Ok(Value::ArrayMethod(o, key)),
             (Value::Array(o) | Value::Arguments(o), _) => Ok(o.borrow().get(&key).cloned().unwrap_or(Value::Null)),
             (Value::Native(n), "Config") if n == "Application" => Ok(Value::ReadOnlyObject(
                 self.config
@@ -2743,8 +2728,56 @@ impl<'a> Runtime<'a> {
             .into()),
         }
     }
+    fn delete_member(&mut self, base: Value, key: String) -> Result<Value, Fault> {
+        let properties = base.document_properties();
+        let tracked = match &base { Value::Object(o) | Value::Array(o) | Value::Document(_, _, o) => Some(o), Value::Function(f)=>Some(&f.properties), _ => properties.as_ref() };
+        let mutation = shared_graph::Mutation::begin(tracked, Some(&key))?;
+        match base {
+            Value::Arguments(_) => return Ok(Value::Null),
+            Value::Array(o) => {
+                self.numeric_arrays.invalidate(&o);
+                if let Ok(index) = key.parse::<usize>() {
+                    let mut map = o.borrow_mut();
+                    let length = map.get("length").unwrap().number()? as usize;
+                    if index < length {
+                        let shifted = map.iter().filter_map(|(k, v)| {
+                            k.parse::<usize>().ok().filter(|&i| i > index)
+                                .map(|i| ((i - 1).to_string(), v.clone()))
+                        }).collect::<Vec<_>>();
+                        map.retain(|k, _| k.parse::<usize>().map_or(true, |i| i < index));
+                        map.extend(shifted);
+                        map.insert("length".into(), Value::integer((length - 1) as i64));
+                    }
+                }
+            }
+            Value::Object(o) => {
+                self.numeric_arrays.invalidate(&o);
+                o.borrow_mut().remove(&key);
+            }
+            Value::Function(f) => {
+                if f.activation_args.is_some() { return Ok(Value::Null); }
+                if key != "prototype" {
+                    if let Some(Value::Object(prototype)) =
+                        f.properties.borrow().get("prototype")
+                    {
+                        let change=shared_graph::Mutation::begin(Some(prototype),Some(&key))?;
+                        prototype.borrow_mut().remove(&key);
+                        change.finish(Ok(()))?;
+                    }
+                }
+                f.properties.borrow_mut().remove(&key);
+            }
+            v if v.document_properties().is_some() => {
+                if !document_instance::builtin(&key) { v.document_properties().unwrap().borrow_mut().remove(&key); }
+                return mutation.finish(Ok(Value::Null));
+            }
+            _ => return Err("delete requires a writable object".into()),
+        }
+        mutation.finish(Ok(Value::Bool(true)))
+    }
     fn member_for_call(&self, base: Value, key: String) -> Result<Value, Fault> {
         match &base {
+            Value::Array(o) if matches!(key.as_str(), "push" | "pop" | "join" | "sort" | "search" | "concat" | "Remove" | "Delete" | "toString") => return Ok(Value::ArrayMethod(o.clone(), key)),
             Value::Xml(v) => return xml_ole::member_for_call(v,&key),
             Value::List(v) if matches!(key.as_str(), "AddCondition" | "Add" | "Find" | "AddEmptyCondition" | "Delete" | "IsInArray" | "CRC" | "NumDocByOrder") => return Ok(Value::ListMethod(v.clone(),key)),
             Value::Css(v) if matches!(key.as_str(),"insertRule"|"deleteRule") => return Ok(Value::CssMethod(v.clone(),key)),
@@ -3167,6 +3200,7 @@ impl<'a> Runtime<'a> {
                                         area,
                                         order: None,
                                         conditions: Vec::new(),
+                                        literal_substrings: Vec::new(),
                                         query_all: !args.is_empty(),
                                         ids: record_list::ListIds::new(None),
                                     },
@@ -3286,29 +3320,11 @@ impl<'a> Runtime<'a> {
                                     .iter()
                                     .map(|a| self.eval(a))
                                     .collect::<Result<Vec<_>, _>>()?;
-                                let mut fields = HashMap::new();
-                                let length = if let [Value::Number(n)] = values.as_slice() {
-                                    if !n.is_finite()
-                                        || *n < 0.0
-                                        || *n > u32::MAX as f64
-                                        || n.fract() != 0.0
-                                    {
-                                        return Err("Array length limit".into());
-                                    }
-                                    n.as_f64() as usize
-                                } else {
-                                    if values.len() > u32::MAX as usize {
-                                        return Err("Array length limit".into());
-                                    }
-                                    let length = values.len();
-                                    fields.extend(
-                                        values
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, v)| (i.to_string(), v)),
-                                    );
-                                    length
-                                };
+                                // KS treats constructor arguments as elements, including
+                                // one numeric argument. It is not JavaScript Array(length).
+                                let length = values.len();
+                                let mut fields: HashMap<_, _> = values.into_iter().enumerate()
+                                    .map(|(i, v)| (i.to_string(), v)).collect();
                                 fields.insert("length".into(), Value::numeric(length as f64));
                                 return Ok(Value::Array(Rc::new(RefCell::new(fields))));
                             }
@@ -3401,6 +3417,9 @@ impl<'a> Runtime<'a> {
                             scope.borrow_mut().remove(name);
                             return mutation.finish(Ok(Value::Null));
                         }
+                        if let Some(base) = self.with_objects.last().cloned() {
+                            return self.delete_member(base, name.clone());
+                        }
                         return Ok(Value::Null);
                     }
                     let Expr::Member(base, key) = e.as_ref() else {
@@ -3408,51 +3427,7 @@ impl<'a> Runtime<'a> {
                     };
                     let base = self.eval(base)?;
                     let key = self.eval(key)?.text();
-                    let properties = base.document_properties();
-                    let tracked = match &base { Value::Object(o) | Value::Array(o) | Value::Document(_, _, o) => Some(o), Value::Function(f)=>Some(&f.properties), _ => properties.as_ref() };
-                    let mutation = shared_graph::Mutation::begin(tracked, Some(&key))?;
-                    match base {
-                        Value::Arguments(_) => return Ok(Value::Null),
-                        Value::Array(o) => {
-                            self.numeric_arrays.invalidate(&o);
-                            if let Ok(index) = key.parse::<usize>() {
-                                let mut map = o.borrow_mut();
-                                let length = map.get("length").unwrap().number()? as usize;
-                                if index < length {
-                                    let shifted = map.iter().filter_map(|(k, v)| {
-                                        k.parse::<usize>().ok().filter(|&i| i > index)
-                                            .map(|i| ((i - 1).to_string(), v.clone()))
-                                    }).collect::<Vec<_>>();
-                                    map.retain(|k, _| k.parse::<usize>().map_or(true, |i| i < index));
-                                    map.extend(shifted);
-                                    map.insert("length".into(), Value::integer((length - 1) as i64));
-                                }
-                            }
-                        }
-                        Value::Object(o) => {
-                            self.numeric_arrays.invalidate(&o);
-                            o.borrow_mut().remove(&key);
-                        }
-                        Value::Function(f) => {
-                            if f.activation_args.is_some() { return Ok(Value::Null); }
-                            if key != "prototype" {
-                                if let Some(Value::Object(prototype)) =
-                                    f.properties.borrow().get("prototype")
-                                {
-                                    let change=shared_graph::Mutation::begin(Some(prototype),Some(&key))?;
-                                    prototype.borrow_mut().remove(&key);
-                                    change.finish(Ok(()))?;
-                                }
-                            }
-                            f.properties.borrow_mut().remove(&key);
-                        }
-                        v if v.document_properties().is_some() => {
-                            if !document_instance::builtin(&key) { v.document_properties().unwrap().borrow_mut().remove(&key); }
-                            return mutation.finish(Ok(Value::Null));
-                        }
-                        _ => return Err("delete requires a writable object".into()),
-                    }
-                    return mutation.finish(Ok(Value::Bool(true)));
+                    return self.delete_member(base, key);
                 }
                 if op == "void" {
                     self.eval(e)?;
@@ -3490,8 +3465,9 @@ impl<'a> Runtime<'a> {
                 }
                 let v = self.eval(e)?;
                 if op == "typeof" {
+                    if matches!(v, Value::List(_)) { return Ok(Value::String("List".into())); }
                     if matches!(v, Value::HashedData(_)) { return Ok(Value::String("SynchronousOLEobject".into())); }
-                    if matches!(v, Value::Xml(_)) { return Ok(Value::String("OLEobject".into())); }
+                    if matches!(v, Value::Xml(_)) { return Ok(Value::String("SynchronousOLEobject".into())); }
                     let field = match &v { Value::StoredField(f)=>Some(f.clone()), Value::WritableField(f)=>Some(std::sync::Arc::new(f.snapshot()?)), _=>None };
                     if field.is_some_and(|f|f.data().wire_type==5) {return Ok(Value::String("LinkField".into()));}
                     if matches!(v, Value::Host(super::host::Handle::Rows(_))) {
@@ -3566,16 +3542,10 @@ impl<'a> Runtime<'a> {
                     } else {
                         "expression".into()
                     };
-                    let mut receiver = None;
-                    if let Expr::Name(name) = f.as_ref() {
-                        for o in self.with_objects.iter().rev() {
-                            if Self::property(o, name)?.is_some() {
-                                receiver = Some(Value::Object(o.clone()));
-                                break;
-                            }
-                        }
-                    }
-                    (self.eval(f)?, receiver, label)
+                    let (value, receiver) = if let Expr::Name(name) = f.as_ref() {
+                        self.name_for_call(name)?
+                    } else { (self.eval(f)?, None) };
+                    (value, receiver, label)
                 };
                 let mut values = Vec::new();
                 for a in args {
@@ -4599,9 +4569,19 @@ impl<'a> Runtime<'a> {
                             .unwrap_or_default().into(),
                     )),
                     "substring" => {
-                        let a = num(0, 0)?.min(chars.len());
-                        let b = num(1, chars.len())?.min(chars.len());
-                        Ok(Value::String(chars[a.min(b)..a.max(b)].iter().collect::<String>().into()))
+                        // KS uses integer DWORD positions, not JavaScript's
+                        // clamped/sorted indices. Negative values wrap, and an
+                        // end before the start produces an empty string.
+                        let index = |i: usize, default: usize| -> Result<usize, Fault> {
+                            match values.get(i) {
+                                None => Ok(default),
+                                Some(Value::Number(Number::Integer(n))) => Ok(*n as u32 as usize),
+                                _ => Err(Fault::api(7002, "substring expects integer positions")),
+                            }
+                        };
+                        let a = index(0, 0)?.min(chars.len());
+                        let b = index(1, chars.len())?.min(chars.len());
+                        Ok(Value::String(chars[a..b.max(a)].iter().collect::<String>().into()))
                     }
                     "isDigit" => {
                         if !values.is_empty() {
@@ -5014,7 +4994,10 @@ impl<'a> Runtime<'a> {
                         return Err("Document.SaveTo expects an archive File".into());
                     };
                     use std::io::Write;
-                    let record = self.read_document(oid, scope)?;
+                    let draft = props.borrow().get("\0read_draft").cloned();
+                    let record = if let Some(Value::EditDocument(d)) = draft {
+                        d.borrow().record()
+                    } else { self.read_document(oid, scope)? };
                     let mut bytes = oid.to_le_bytes().to_vec();
                     bytes.extend(crate::db::writer::encode_record(&record)?);
                     let _guard = file.lock_log()?;
@@ -5026,8 +5009,8 @@ impl<'a> Runtime<'a> {
                     return Ok(Value::Null);
                 }
                 if method == "Delete" {
-                    if self.kod_snapshot_loaded {
-                        return Err("KOD replacement requires the atomic import adapter; this stored form revision is unsupported".into());
+                    if self.kod_snapshot_loaded && !crate::db::writer::cascade::active() {
+                        return Err("KOD replacement requires a request transaction".into());
                     }
                     if !self.document_write_allowed {
                         return Err(
@@ -5111,12 +5094,6 @@ impl<'a> Runtime<'a> {
                         )?;
                     return Ok(Value::Bool(true));
                 }
-                if matches!(
-                    method.as_str(),
-                    "Lock" | "Unlock" | "Write" | "NewField" | "DeleteField"
-                ) {
-                    return self.edit_existing(oid, scope, &method, &values);
-                }
                 if method == "\0abstract" {
                     if !values.is_empty() {
                         return Err("FormDoc.abstract expects no arguments".into());
@@ -5134,7 +5111,10 @@ impl<'a> Runtime<'a> {
                     ))));
                 }
                 if method == "TextLength" {
-                    let record = self.read_document(oid, scope)?;
+                    let draft = props.borrow().get("\0read_draft").cloned();
+                    let record = if let Some(Value::EditDocument(d)) = draft {
+                        d.borrow().record()
+                    } else { self.read_document(oid, scope)? };
                     return Ok(Value::numeric(
                         record
                             .fields
@@ -5272,7 +5252,7 @@ impl<'a> Runtime<'a> {
                         for (index,data) in record.fields.iter().enumerate() {
                             if data.id==field && data.wire_type==kind {
                                 let value=Value::StoredField(std::sync::Arc::new(document_fields::Field {
-                                    display:String::new(),oid,scope,record:record.clone(),index,
+                                    display:String::new(),oid,scope,record:record.clone(),index,text_items:Default::default(),
                                 }));
                                 streams.insert(streams.len().to_string(),self.member(value,"Stream".into())?);
                             }
@@ -5587,16 +5567,6 @@ impl<'a> Runtime<'a> {
                     Ok(Value::Null)
                 }
                 "Document.ReadFromStream" => self.read_kod_document(&values),
-                "__codex_TextFieldSize" => {
-                    let [Value::StoredField(field)] = values.as_slice() else {
-                        return Err("Text field size expects one stored text attribute".into());
-                    };
-                    if field.data().wire_type != 4 {
-                        return Err("Text field size requires a text attribute".into());
-                    }
-                    Ok(Value::numeric(crate::rich_text::attribute_text_size(field.data())? as f64))
-                }
-                "__codex_ImportKod" => self.import_kod_document(&values),
                 "__codex_MgmtExport" => self.maintenance_export(&values),
                 "__codex_MgmtImport" => self.maintenance_import(&values),
                 "__codex_ArchiveLegacyEntry" => Ok(Value::Bool(self.archive_access.legacy_entry)),
@@ -5609,8 +5579,6 @@ impl<'a> Runtime<'a> {
                 "__codex_ExchangePack" => self.exchange_pack(&values),
                 "__codex_ExchangeUnpack" => self.exchange_unpack(&values),
                 "__codex_ExchangeDeliver" => self.exchange_deliver(&values),
-                "__codex_ExchangeAutoParse" => self.exchange_auto_parse(&values),
-                "__codex_ExchangeAutoXml" => self.exchange_auto_xml(&values),
                 "__codex_ExchangeMailSend" => self.exchange_mail_send(&values),
                 "__codex_ExchangeFtpList" => self.exchange_ftp_list(&values),
                 "__codex_ExchangeFtpSend" => self.exchange_ftp_send(&values),
@@ -5630,16 +5598,7 @@ impl<'a> Runtime<'a> {
                     };
                     Ok(Value::Null)
                 }
-                "report.text.fonts" => {
-                    let Some(Value::ReadOnlyObject(o)) = receiver else {
-                        return Err("text font receiver missing".into());
-                    };
-                    if values.len() != 2 || values[0].number()? != 0.0 {
-                        return Err("font runs currently require the full text range".into());
-                    }
-                    let fonts = o.borrow().get("\0fonts").cloned().unwrap_or(Value::Null);
-                    Ok(fonts)
-                }
+                "report.text.fonts" => report_text::font_attributes(receiver, &values),
                 "path.SaveState" => self.save_path_settings(receiver, &values, path_settings::Scope::Distribution),
                 "path.SaveExchange" => self.save_path_settings(receiver, &values, path_settings::Scope::Exchange),
                 "path.SaveInformation" => self.save_path_settings(receiver, &values, path_settings::Scope::Information),
@@ -5737,62 +5696,6 @@ impl<'a> Runtime<'a> {
                     };
                     let value = info.borrow().get(&key).cloned().unwrap_or(Value::Null);
                     Ok(value)
-                }
-                "__codex_PAreaPage" => {
-                    if values.len() != 4 {
-                        return Err(
-                            "P-area query expects database, SQL, offset and page size".into()
-                        );
-                    }
-                    let Value::Database(base) = &values[0] else {
-                        return Err("P-area database missing".into());
-                    };
-                    let scope = Self::db_scope(base)?;
-                    let start = values[2].number()?;
-                    let size = values[3].number()?;
-                    if !start.is_finite()
-                        || start < 0.0
-                        || start > i32::MAX as f64
-                        || start.fract() != 0.0
-                        || !size.is_finite()
-                        || size < 1.0
-                        || size > 500.0
-                        || size.fract() != 0.0
-                    {
-                        return Err("Invalid P-area page range".into());
-                    }
-                    let sql = values[1].text();
-                    let host = self
-                        .dbhost
-                        .as_ref()
-                        .ok_or("Database host missing")?
-                        .borrow();
-                    let page = host.object_page(scope, &sql, start as usize, size as usize)?;
-                    // Native empty SQL results are null. Keep the empty-list
-                    // branch, but retain a cursor for a page past a nonempty list.
-                    if page.estimated == 0 && page.ids.is_empty() {
-                        return Ok(Value::Null);
-                    }
-                    Ok(Value::Host(super::host::Handle::object_page(
-                        scope, page, &sql,
-                    )?))
-                }
-                "__codex_DistributionJudges" => {
-                    if values.len() != 1 {
-                        return Err("Distribution query expects SQL".into());
-                    }
-                    let host = self
-                        .dbhost
-                        .as_ref()
-                        .ok_or("Database host missing")?
-                        .borrow();
-                    let ids = host.distribution_judges(0, &values[0].text())?;
-                    Ok(Value::Host(super::host::Handle::identities(
-                        0,
-                        7345,
-                        ids,
-                        &values[0].text(),
-                    )?))
                 }
                 "FindOrCreateHashObject" => {
                     if values.len() < 2 || values.len() > 4 {

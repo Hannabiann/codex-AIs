@@ -1,6 +1,5 @@
 //! Native KOD snapshots: decode without writes, publish through one DB4 transaction.
 use super::{document_write::Draft, Fault, Runtime, Value};
-use std::{cell::RefCell, rc::Rc};
 
 impl Runtime<'_> {
     pub(crate) fn kod_link_exists(&self, oid: u32) -> Result<bool, String> {
@@ -93,24 +92,4 @@ impl Runtime<'_> {
         Ok(Value::EditDocument(draft.handle()))
     }
 
-    pub(super) fn import_kod_document(&self, args: &[Value]) -> Result<Value, Fault> {
-        if !self.document_write_allowed {
-            return Err("KOD import requires an authenticated editing request".into());
-        }
-        let [Value::EditDocument(doc), Value::Volume(scope, volume)] = args else {
-            return Err("KOD import expects a snapshot and a selected volume".into());
-        };
-        let doc = doc.borrow();
-        if !doc.imported {
-            return Err("KOD snapshot required".into());
-        }
-        let record = doc.record();
-        let record=crate::db::writer::kod::prepare(&record)?;
-        self.dbhost
-            .as_ref()
-            .ok_or("Document writer missing")?
-            .borrow_mut()
-            .import_document(*scope, volume.id, &record)?;
-        Ok(Value::Null)
-    }
 }

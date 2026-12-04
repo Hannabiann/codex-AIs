@@ -141,11 +141,11 @@ impl Runtime<'_> {
         for object in self
             .scopes
             .iter()
-            .chain(&self.with_objects)
             .chain(self.config.iter())
         {
             live.object(object);
         }
+        live.pending.extend(self.with_objects.iter().cloned());
         live.object(&self.http_output);
         for (function, arguments) in &self.call_arguments {
             live.pending.push(Value::Function(function.clone()));

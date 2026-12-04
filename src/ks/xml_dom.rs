@@ -405,7 +405,7 @@ impl Tree {
         }
         Ok(tree)
     }
-    fn ids(&self, selection: &Selection) -> Vec<NodeId> {
+    pub(super) fn ids(&self, selection: &Selection) -> Vec<NodeId> {
         if let Selection::Attributes(parent) = selection {
             if let Some(order) = self.attribute_order.get(parent) {
                 return order
@@ -433,7 +433,7 @@ impl Tree {
             Selection::Fixed(ids) => ids.clone(),
         }
     }
-    fn name(&self, id: NodeId) -> (String, String, String, String) {
+    pub(super) fn name(&self, id: NodeId) -> (String, String, String, String) {
         if self.fragments.contains(&id) {
             return (
                 "#document-fragment".into(),

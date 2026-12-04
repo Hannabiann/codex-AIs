@@ -12,6 +12,7 @@ fn main() {
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("assets/codex-AIs.ico");
     let version = env::var("CARGO_PKG_VERSION").unwrap();
     let numbers = version
+        .split(['-', '+']).next().unwrap()
         .split('.')
         .chain(std::iter::repeat("0"))
         .take(4)
