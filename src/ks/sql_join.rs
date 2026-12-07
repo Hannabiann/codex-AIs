@@ -341,12 +341,30 @@ pub fn parse(sql_text: &str) -> Result<Option<Join>, String> {
     }))
 }
 impl Join {
+    pub(super) fn validate(&self, schema: &crate::db::schema::Schema, sql_text: &str) -> Result<(), String> {
+        for i in 0..self.areas.len() {
+            let mut query = sql::parse(&self.query(i, None, "OID"))?;
+            query.projection = Projection(self.columns.iter().filter(|(a,_)| *a == i)
+                .map(|(_,column)| column.clone()).collect());
+            query.order = self.order.iter().filter(|(r,_)| r.area == i)
+                .map(|(r,descending)| (r.field.clone(), *descending)).collect();
+            super::sql_errors::validate(&query, schema, sql_text)?;
+            let area = schema.area(&self.areas[i]).expect("validated join area");
+            for (a,b) in &self.edges {
+                for reference in [a,b] {
+                    if reference.area == i { super::sql_errors::field(area, &reference.field, sql_text)?; }
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn signature(&self) -> sql::Select {
         sql::Select {
             area: self.areas[0].clone(),
             projection: Projection(self.columns.iter().map(|(_, c)| c.clone()).collect()),
             predicate: sql::Predicate::All,
             order: Vec::new(),
+            order_kinds: Vec::new(),
         }
     }
     fn query(&self, area: usize, extra: Option<String>, columns: &str) -> String {
@@ -664,6 +682,10 @@ impl Join {
 fn validate_edge(a: &Ref, b: &Ref, areas: &[&Area]) -> Result<(), String> {
     let aid = a.field.eq_ignore_ascii_case("OID");
     let bid = b.field.eq_ignore_ascii_case("OID");
+    if aid && bid {
+        // Native prepares the statement, then reports HY004 at execution.
+        return Err(super::host::api_error(668, "Ошибка выполнения SQL HY004 \nОшибочный тип операндов: ="));
+    }
     if !aid
         && !bid
         && [a, b].iter().all(|r| {

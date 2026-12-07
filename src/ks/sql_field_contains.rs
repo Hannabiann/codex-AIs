@@ -5,6 +5,7 @@ pub enum Pattern {
     Term(regex::Regex),
     All(Vec<Pattern>),
     Any(Vec<Pattern>),
+    Not(Box<Pattern>),
     Never,
 }
 impl Pattern {
@@ -13,6 +14,7 @@ impl Pattern {
             Self::Term(re) => re.is_match(text),
             Self::All(items) => items.iter().all(|p| p.matches(text)),
             Self::Any(items) => items.iter().any(|p| p.matches(text)),
+            Self::Not(item) => !item.matches(text),
             Self::Never => false,
         }
     }
@@ -58,6 +60,7 @@ pub fn parse(text: &str) -> Result<Pattern, String> {
         Value(Pattern),
         And,
         Or,
+        Not,
         Open,
         Close,
     }
@@ -70,7 +73,7 @@ pub fn parse(text: &str) -> Result<Pattern, String> {
             '|' => Token::Or,
             '(' => Token::Open,
             ')' => Token::Close,
-            '%' => return Err(ERROR.into()),
+            '%' => Token::Not,
             '"' => {
                 let mut phrase = String::new();
                 let mut closed = false;
@@ -84,6 +87,7 @@ pub fn parse(text: &str) -> Result<Pattern, String> {
                 if !closed {
                     return Err("CONTAINS syntax (720)".into());
                 }
+                if stop_word(&phrase) { continue; }
                 Token::Value(term(&phrase)?)
             }
             c => {
@@ -94,14 +98,11 @@ pub fn parse(text: &str) -> Result<Pattern, String> {
                 {
                     word.push(input.next().unwrap());
                 }
-                if word.starts_with('-') {
-                    continue;
-                }
-                if matches!(word.to_uppercase().as_str(), "AND" | "И") {
-                    Token::And
-                } else {
-                    Token::Value(term(&word)?)
-                }
+                // These are discarded query words, not boolean operators.
+                // Only &, | and % alter the expression tree in K5.
+                if stop_word(&word) { continue; }
+                if word.starts_with('-') && tokens.is_empty() { return Err(ERROR.into()); }
+                Token::Value(term(&word)?)
             }
         };
         tokens.push(token);
@@ -113,10 +114,11 @@ pub fn parse(text: &str) -> Result<Pattern, String> {
         if depth > 24 {
             return Err("CONTAINS field nesting limit".into());
         }
-        let token = tokens.get(*at).ok_or(ERROR)?.clone();
+        let token = tokens.get(*at).ok_or("CONTAINS syntax (724)")?.clone();
         *at += 1;
         match token {
             Token::Value(p) => Ok(p),
+            Token::Not => Ok(Pattern::Not(Box::new(atom(tokens, at, depth + 1)?))),
             Token::Open => {
                 let p = expression(tokens, at, depth + 1)?;
                 if !matches!(tokens.get(*at), Some(Token::Close)) {
@@ -125,7 +127,8 @@ pub fn parse(text: &str) -> Result<Pattern, String> {
                 *at += 1;
                 Ok(p)
             }
-            _ => Err(ERROR.into()),
+            Token::Close => Err("CONTAINS syntax (721)".into()),
+            _ => Err("CONTAINS syntax (724)".into()),
         }
     }
     fn conjunction(tokens: &[Token], at: &mut usize, depth: usize) -> Result<Pattern, String> {
@@ -133,7 +136,7 @@ pub fn parse(text: &str) -> Result<Pattern, String> {
         loop {
             match tokens.get(*at) {
                 Some(Token::And) => *at += 1,
-                Some(Token::Value(_) | Token::Open) => {}
+                Some(Token::Value(_) | Token::Open | Token::Not) => {}
                 _ => break,
             }
             values.push(atom(tokens, at, depth)?);
@@ -148,13 +151,21 @@ pub fn parse(text: &str) -> Result<Pattern, String> {
         }
         Ok(Pattern::Any(values))
     }
-    if tokens.is_empty() {
+    if text.is_empty() { return Ok(Pattern::Never); }
+    if !tokens.iter().any(|t| matches!(t, Token::Value(_))) {
         return Err("CONTAINS syntax (726)".into());
     }
     let mut at = 0;
     let pattern = expression(&tokens, &mut at, 0)?;
     if at != tokens.len() {
-        return Err(ERROR.into());
+        return Err(if tokens[at..].iter().any(|t| matches!(t, Token::Close | Token::Open)) {
+            "CONTAINS syntax (721)"
+        } else { ERROR }.into());
     }
     Ok(pattern)
+}
+fn stop_word(s: &str) -> bool {
+    matches!(s.to_uppercase().as_str(), "AND" | "OR" | "NOT" | "THE" |
+        "И" | "ИЛИ" | "А" | "НЕ" | "В" | "ВО" | "НА" | "С" | "СО" |
+        "К" | "О" | "ОБ" | "ОТ" | "ПО" | "ДО" | "ИЗ" | "ЗА" | "ДЛЯ" | "НО")
 }

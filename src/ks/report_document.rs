@@ -250,16 +250,20 @@ impl Runtime<'_> {
             }
             let key = {
                 let p = props.borrow();
-                let structure = self.member(p["Base"].clone(), "Struct".into())?;
-                let area = self.member(structure, p["Area"].text())?;
-                self.member(self.member(area, args[0].text())?, "Attr".into())?.text()
+                if matches!(args[0], Value::Number(_)) {
+                    args[0].text()
+                } else {
+                    let structure = self.member(p["Base"].clone(), "Struct".into())?;
+                    let area = self.member(structure, p["Area"].text())?;
+                    self.member(self.member(area, args[0].text())?, "Attr".into())?.text()
+                }
             };
             if method == "Execute" {
                 let code = doc.borrow().compiled.get(&key).cloned();
                 return self.execute_memory_program(code, args.get(1).cloned().unwrap_or(Value::TempDocument(doc)));
             }
             doc.borrow_mut().compiled.remove(&key);
-            let field = self.report_document_call(doc.clone(), "Attr", &args[..1])?;
+            let field = self.report_document_call(doc.clone(), "Attr", &[args[0].clone(), Value::Bool(false), Value::integer(4)])?;
             let mut source = String::new();
             for part in elements(&field)? {
                 let part = map(&part)?;
@@ -285,11 +289,22 @@ impl Runtime<'_> {
             );
         }
         let p = props.borrow();
-        let structure = self.member(p["Base"].clone(), "Struct".into())?;
-        let area = self.member(structure, p["Area"].text())?;
-        let definition = self.member(area, args[0].text())?;
-        let key = self.member(definition.clone(), "Attr".into())?.text();
-        let mut kind = self.member(definition, "Type".into())?.number()? as u16;
+        let (key, mut kind) = if method == "NewField" {
+            let Value::Database(base) = &p["Base"] else { return Err("Report database missing".into()); };
+            let (id, kind) = self.new_field_definition(Self::db_scope(base)?, p["Area"].number()? as u16, args)?;
+            (id.to_string(), kind)
+        } else if let Some((id, kind)) = document_fields::explicit_field(args)? {
+            (id.to_string(), kind)
+        } else {
+            let Value::Database(base) = &p["Base"] else { return Err("Report database missing".into()); };
+            let scope = Self::db_scope(base)?;
+            let area = p["Area"].number()? as u16;
+            let Some((id, kind)) = self.field_definition(scope, area, &args[0])? else {
+                if method == "Attr" { return Ok(Value::Null); }
+                return Err(Fault::api(7002, ""));
+            };
+            (id.to_string(), kind)
+        };
         if method == "NewField" {
             if let Some(explicit) = args.get(2).filter(|v| !matches!(v, Value::Null)) {
                 let n = explicit.number()?;
@@ -316,7 +331,11 @@ impl Runtime<'_> {
                     draft
                 }
             };
-            self.edit_set(draft.clone(), "Area", area)?;
+            // A fresh detached document needs no schema merely to hold data.
+            // Changing to an actual area still goes through normal validation.
+            if draft.borrow().area as f64 != area.number()? {
+                self.edit_set(draft.clone(), "Area", area)?;
+            }
             return self.edit_call(draft, method, args);
         }
         if method == "Attr" {

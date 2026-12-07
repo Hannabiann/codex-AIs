@@ -3,6 +3,25 @@
 use super::{Fault, Runtime, Value};
 use crate::db::fields::{Field as DbField, Record, Value as DbValue};
 
+pub(super) fn field_type_name(kind: u16) -> &'static str {
+    match kind {
+        1 => "DateField",
+        2 | 3 => "StringField",
+        4 => "TextFld",
+        5 => "LinkField",
+        13 => "LongDoubleField",
+        _ => "Object",
+    }
+}
+
+// Numeric attribute + explicit native type is self-contained. It does not
+// require an area declaration (native temporary documents start in area 65535).
+pub(super) fn explicit_field(args: &[Value]) -> Result<Option<(u16, u16)>, Fault> {
+    let [Value::Number(_), _, kind] = args else { return Ok(None); };
+    if matches!(kind, Value::Null) { return Ok(None); }
+    Ok(Some((u16_arg(&args[0], "attribute number")?, u16_arg(kind, "field type")?)))
+}
+
 pub(super) fn binary_property(field: &DbField, key: &str) -> Result<Value, Fault> {
     let DbValue::Binary {file,..}=&field.value else {return Err("invalid binary field".into());};
     let Some(file)=file else {return Ok(Value::Null);};
@@ -95,6 +114,18 @@ fn u16_arg(v: &Value, what: &str) -> Result<u16, Fault> {
 }
 
 impl Runtime<'_> {
+    pub(super) fn new_field_definition(
+        &self, scope: u32, area: u16, args: &[Value],
+    ) -> Result<(u16, u16), Fault> {
+        if let Some(definition) = explicit_field(args)? { return Ok(definition); }
+        let definition = self.field_definition(scope, area, &args[0])?;
+        if let Some(kind) = args.get(2).filter(|v| !matches!(v, Value::Null)) {
+            // Native name lookup returns the unknown-attribute sentinel. An
+            // explicit type still permits a field in a temporary container.
+            return Ok((definition.map_or(u16::MAX, |d| d.0), u16_arg(kind, "field type")?));
+        }
+        definition.ok_or_else(|| Fault::api(7002, ""))
+    }
     pub(super) fn field_definition(
         &self,
         scope: u32,
@@ -227,7 +258,7 @@ impl Runtime<'_> {
             field.display = match &candidate.value {
                 DbValue::String(s) => crate::db::decode(s),
                 DbValue::Binary { file: Some(file), .. } => crate::db::decode(&file.name),
-                DbValue::Decimal(d) => super::decimal::Decimal::from_native(d)?.text(),
+                DbValue::Decimal(d) => super::decimal::Decimal::native_field_text(d)?,
                 DbValue::Date(d) => format!(
                     "{:02}.{:02}.{:04}",
                     d[3],

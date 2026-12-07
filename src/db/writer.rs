@@ -208,7 +208,18 @@ pub(super) fn open_guard() -> Result<std::sync::RwLockReadGuard<'static, ()>, St
 /// wait here if another worker is publishing a journal for the same volume.
 pub(super) fn ensure_recovered(path: &Path) -> Result<(), String> {
     cascade::check_recovery()?;
-    if !journal::exists(path)? {
+    // Metadata can fail transiently during journal publication/removal. Retry
+    // under the publication guard, not MUTATIONS: callers opening a volume
+    // while constructing a write can already hold the mutation mutex. Never
+    // interpret an access error as absence, or discard a persistent error.
+    let pending = match journal::exists(path) {
+        Ok(pending) => pending,
+        Err(_) => {
+            let _publication = open_guard()?;
+            journal::exists(path)?
+        }
+    };
+    if !pending {
         return Ok(());
     }
     let _mutation = crate::execution::lock(&MUTATIONS)?;
@@ -863,12 +874,11 @@ impl Image {
         if items.is_empty() {
             return Ok(0);
         }
+        if area == 65535 && attr == 2 {
+            return self.word_tree(items);
+        }
         let largest = items.iter().map(Vec::len).max().unwrap();
-        let capacity = if area == 65535 && attr == 2 {
-            4085
-        } else {
-            4089
-        };
+        let capacity = 4089;
         let leaf = (capacity - 7) / (largest + if variable { 2 } else { 0 });
         let branch = (capacity - 11) / (largest + 4 + if variable { 2 } else { 0 });
         if leaf < 2 || branch < 2 {
@@ -884,6 +894,56 @@ impl Image {
             height += 1;
         }
         self.tree_level(area, attr, items, variable, height, leaf, branch)
+    }
+    // Postings vary greatly in size. Reserving the largest key's size for
+    // every word produces thousands of nearly empty nodes. Pack by actual
+    // bytes and promote a boundary key once, as in a B-tree (not a B+ tree).
+    fn word_tree(&mut self, items: &[Vec<u8>]) -> Result<u32, String> {
+        fn runs(keys: &[Vec<u8>], branch: bool) -> Result<Vec<std::ops::Range<usize>>, String> {
+            let header = if branch { 11 } else { 7 };
+            let extra = if branch { 6 } else { 2 };
+            let mut groups = Vec::new();
+            let mut start = 0;
+            let mut size = header;
+            for (i, key) in keys.iter().enumerate() {
+                // Two keys must fit: a nonfinal group promotes its last key.
+                if key.len() + extra > (4089 - header) / 2 {
+                    return Err("DB40 word index key exceeds node capacity".into());
+                }
+                if size + key.len() + extra > 4089 {
+                    groups.push(start..i);
+                    start = i;
+                    size = header;
+                }
+                size += key.len() + extra;
+            }
+            if start < keys.len() { groups.push(start..keys.len()); }
+            Ok(groups)
+        }
+        let groups = runs(items, false)?;
+        let mut children = Vec::new();
+        let mut separators = Vec::new();
+        for (i, group) in groups.iter().enumerate() {
+            let promote = i + 1 < groups.len();
+            let end = group.end - usize::from(promote);
+            children.push(self.node(65535, 2, &items[group.start..end], &[], true)?);
+            if promote { separators.push(items[end].clone()); }
+        }
+        while children.len() > 1 {
+            let groups = runs(&separators, true)?;
+            let mut parents = Vec::new();
+            let mut promoted = Vec::new();
+            for (i, group) in groups.iter().enumerate() {
+                let promote = i + 1 < groups.len();
+                let end = group.end - usize::from(promote);
+                parents.push(self.node(65535, 2, &separators[group.start..end],
+                    &children[group.start..end + 1], true)?);
+                if promote { promoted.push(separators[end].clone()); }
+            }
+            children = parents;
+            separators = promoted;
+        }
+        children.pop().ok_or_else(|| "DB40 word index is empty".into())
     }
     fn tree_level(
         &mut self,
@@ -976,11 +1036,11 @@ impl Image {
             return Err("DB40 index node overflow".into());
         }
         if area == 65535 && attr == 2 {
-            // Native word readers require S frames, even for an uncompressed
-            // payload. A plain L frame is readable here but rejected by kodweb.
-            if body.len() > 4085 {
-                return Err("DB40 word index node overflow".into());
-            }
+            // Native readers require S frames; native updates additionally
+            // expect a full 4089-byte decoded node, including free space.
+            // A shortened node can be read here but cannot be safely edited
+            // by kodweb. The four codec bytes are outside that decoded node.
+            body.resize(4089, 0);
             let length = (body.len() as u16).to_le_bytes();
             let mut framed = length.to_vec();
             framed.extend(length);

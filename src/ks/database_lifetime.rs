@@ -114,7 +114,7 @@ impl Reachable {
                 | Value::RegistryMethod(_, _)
                 | Value::DirStat(_)
                 | Value::File(_)
-                | Value::AncestorDirectory(_)
+                | Value::DirectoryProbe(_)
                 | Value::FileMethod(_, _)
                 | Value::FilePath(_)
                 | Value::PathMethod(_, _)

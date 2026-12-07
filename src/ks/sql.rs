@@ -79,6 +79,28 @@ pub(crate) fn list_number_key(text: &str) -> Vec<u8> {
     encoding_rs::WINDOWS_1251.encode(&out.to_lowercase()).0.into_owned()
 }
 fn canonical_date(s: &str, kind: u16) -> Result<String, String> {
+    // K5 DATE literals are packed calendar components, not normalized dates.
+    // The lexical YYYY-MM-DD shape is strict; 00/99 months and February 30
+    // remain comparable values. Do not silently roll them into another day.
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 || bytes[..10].iter().enumerate().any(|(i,c)|
+        if i == 4 || i == 7 { *c != b'-' } else { !c.is_ascii_digit() })
+        || kind == 1 && bytes.len() != 10 {
+        return Err("SQL date syntax".into());
+    }
+    let normalized;
+    let s = if kind == 12 {
+        if bytes.len() < 19 || bytes[10] != b' ' || bytes[13] != b':' || bytes[16] != b':'
+            || [11,12,14,15,17,18].iter().any(|i| !bytes[*i].is_ascii_digit())
+            || bytes.len() > 19 && (bytes[19] != b'.' || bytes.len() == 20
+                || bytes[20..].iter().any(|c| !c.is_ascii_digit())) {
+            return Err("SQL date syntax".into());
+        }
+        let fraction = s.get(20..).unwrap_or("");
+        let millis = format!("{fraction:0<3}");
+        normalized = format!("{}.{}", &s[..19], &millis[..3]);
+        normalized.as_str()
+    } else { s };
     let parts = s
         .split(|c: char| !c.is_ascii_digit())
         .map(str::parse::<u32>)
@@ -95,7 +117,7 @@ fn canonical_date(s: &str, kind: u16) -> Result<String, String> {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         _ => 0,
     };
-    if y > 32767 || d == 0 || d > max {
+    if kind == 12 && (y > 32767 || d == 0 || d > max) {
         return Err("invalid SQL calendar date".into());
     }
     let date = format!("{y:04}-{m:02}-{d:02}");
@@ -117,8 +139,11 @@ fn canonical_date(s: &str, kind: u16) -> Result<String, String> {
 pub enum Predicate {
     None,
     Contains(String),
-    FieldContains {field: String, text: String},
+    FieldContains {field: String, text: String, name_alias: bool},
     FreeText(String),
+    // Function syntax and referenced fields bind during prepare. K5 reports
+    // an unknown scalar function at execution (even with an empty result).
+    UnknownFunction { name: String, fields: Vec<String> },
     Compare {
         field: String,
         op: Comparison,
@@ -503,8 +528,10 @@ impl Predicate {
     }
     pub fn bind(&self, area: &crate::db::schema::Area) -> Result<BoundPredicate, String> {
         Ok(match self {
-            Self::FieldContains {field,text} => {
-                let definition=if field.eq_ignore_ascii_case("KODEKS_NAME") {area.fields.get(&1)} else {area.fields.values().find(|f|f.name==*field)}
+            Self::UnknownFunction {name, ..} => return Err(super::host::api_error(668,
+                &format!("Ошибка выполнения SQL HY000 \nНеизвестная функция: {name}"))),
+            Self::FieldContains {field,text,name_alias} => {
+                let definition=if *name_alias {area.fields.get(&1)} else {area.fields.values().find(|f|f.name==*field)}
                     .ok_or_else(||format!("SQL field {field} absent"))?;
                 if !matches!(definition.kind,2|3){return Err("CONTAINS field must be a string".into());}
                 BoundPredicate::Text{attribute:definition.id,kind:definition.kind,
@@ -557,23 +584,18 @@ impl Predicate {
                     .find(|f| f.name == *field)
                     .ok_or_else(|| format!("SQL field {field} absent"))?;
                 if !matches!(f.kind, 1 | 2 | 3 | 12 | 13)
-                    || kind.is_some_and(|k| {
-                        k != f.kind && !(matches!(k, 1 | 12) && matches!(f.kind, 1 | 12))
-                    })
+                    || kind.is_some_and(|k| k != f.kind && !(k == 1 && f.kind == 12))
                 {
                     return Err(format!(
                         "SQL comparison type mismatch for {field}: field={}, literal={kind:?}",
                         f.kind
                     ));
                 }
-                let value = match (f.kind, *kind) {
-                    (1, Some(12)) => value
-                        .get(..10)
-                        .ok_or("SQL timestamp date missing")?
-                        .to_string(),
-                    (12, Some(1)) => format!("{value} 00:00:00.000"),
-                    _ => value.clone(),
-                };
+                // K5 permits a DATE literal for a Timestamp field, at
+                // midnight. The reverse conversion (Timestamp to DATE) fails.
+                let value = if f.kind == 12 && *kind == Some(1) {
+                    format!("{value} 00:00:00.000")
+                } else { value.clone() };
                 BoundPredicate::Compare {
                     attribute: f.id,
                     kind: f.kind,
@@ -688,7 +710,10 @@ pub struct Select {
     pub projection: Projection,
     pub predicate: Predicate,
     pub order: Vec<(String, bool)>,
+    pub order_kinds: Vec<OrderKind>,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OrderKind { Field, Rank, Number }
 impl Select {
     /// Validate even when the WHERE condition produces no rows.
     pub fn fields(
@@ -761,6 +786,9 @@ impl Parser {
         self.id()
     }
     fn comparison_operator(&mut self) -> Result<Comparison, String> {
+        if self.tokens.get(self.at).is_some_and(|t| "+-*/".contains(t.0)) {
+            return Err("SQL arithmetic comparison is not implemented".into());
+        }
         Ok(if self.sym('=') {
             Comparison::Eq
         } else if self.sym('<') {
@@ -772,6 +800,63 @@ impl Parser {
         } else {
             return Err("SQL comparison expected".into());
         })
+    }
+    fn function_argument(&mut self, area: &str, fields: &mut Vec<String>) -> Result<(), String> {
+        self.function_operand(area, fields)?;
+        while self.tokens.get(self.at).is_some_and(|t| "+-*/".contains(t.0)) {
+            self.at += 1;
+            self.function_operand(area, fields)?;
+        }
+        Ok(())
+    }
+    fn function_operand(&mut self, area: &str, fields: &mut Vec<String>) -> Result<(), String> {
+        if self.sym('(') {
+            self.depth += 1;
+            if self.depth > 32 { return Err("SQL nesting limit".into()); }
+            self.function_argument(area, fields)?;
+            self.depth -= 1;
+            if !self.sym(')') { return Err("SQL closing parenthesis missing".into()); }
+            return Ok(());
+        }
+        if self.tokens.get(self.at).is_some_and(|t| matches!(t.0, 'n' | '\'')) {
+            self.at += 1;
+            return Ok(());
+        }
+        let name = self.field_name(area)?;
+        if self.sym('(') { self.function_arguments(area, fields) }
+        else { fields.push(name); Ok(()) }
+    }
+    fn function_arguments(&mut self, area: &str, fields: &mut Vec<String>) -> Result<(), String> {
+        let start = fields.len();
+        self.depth += 1;
+        if self.depth > 32 { return Err("SQL nesting limit".into()); }
+        if !self.sym(')') {
+            loop {
+                self.function_argument(area, fields)?;
+                if !self.sym(',') { break; }
+            }
+            if !self.sym(')') { return Err("SQL closing parenthesis missing".into()); }
+        }
+        self.depth -= 1;
+        if fields.len() == start {
+            return Err(super::host::api_error(668, "Ошибка выполнения SQL HY000 \nОбщая ошибка: Optimize"));
+        }
+        Ok(())
+    }
+    fn function_predicate(&mut self, name: String, area: &str) -> Result<Predicate, String> {
+        let mut fields = Vec::new();
+        self.function_arguments(area, &mut fields)?;
+        if self.kw("IS") {
+            self.kw("NOT");
+            if !self.kw("NULL") { return Err("SQL IS requires NULL or NOT NULL".into()); }
+        } else if self.tokens.get(self.at).is_some_and(|t| "=<>".contains(t.0)) {
+            self.comparison_operator()?;
+            self.function_argument(area, &mut fields)?;
+        }
+        if fields.is_empty() {
+            return Err(super::host::api_error(668, "Ошибка выполнения SQL HY000 \nОбщая ошибка: Optimize"));
+        }
+        Ok(Predicate::UnknownFunction {name, fields})
     }
     fn predicate(&mut self, area: &str) -> Result<Predicate, String> {
         let mut p = self.and(area)?;
@@ -796,10 +881,13 @@ impl Parser {
             if !self.sym('(') {
                 return Err("CONTAINS requires parentheses".into());
             }
+            let mut name_alias = false;
             let field=if self.sym('*'){None}else{
+                name_alias = self.tokens.get(self.at).is_some_and(|t| t.0 == 'w' && t.1 == "KODEKS_NAME");
                 let first=self.id()?;
                 if self.sym('.') {
                     if first!=area{return Err("CONTAINS area mismatch".into());}
+                    name_alias = self.tokens.get(self.at).is_some_and(|t| t.0 == 'w' && t.1 == "KODEKS_NAME");
                     if self.sym('*'){None}else{Some(self.id()?)}
                 }else{Some(first)}
             };
@@ -815,7 +903,7 @@ impl Parser {
             if !self.sym(')') {
                 return Err("CONTAINS closing parenthesis missing".into());
             }
-            if let Some(field)=field {Predicate::FieldContains{field,text}}else{Predicate::Contains(text)}
+            if let Some(field)=field {Predicate::FieldContains{field,text,name_alias}}else{Predicate::Contains(text)}
         } else if self.kw("FREETEXT") {
             if !self.sym('(') {
                 return Err("FREETEXT requires parentheses".into());
@@ -843,6 +931,11 @@ impl Parser {
             self.at += 1;
             let op = self.comparison_operator()?.reversed();
             let field = self.field_name(area)?;
+            if self.sym('(') {
+                let p = self.function_predicate(field, area)?;
+                self.depth -= 1;
+                return Ok(p);
+            }
             if !field.eq_ignore_ascii_case("OID") {
                 return Err("SQL constant-left comparison requires OID".into());
             }
@@ -851,6 +944,11 @@ impl Parser {
             Self::scalar_comparison(field, op, &literal)?
         } else {
             let field = self.field_name(area)?;
+            if self.sym('(') {
+                let p = self.function_predicate(field, area)?;
+                self.depth -= 1;
+                return Ok(p);
+            }
             if self.kw("IS") {
                 let negated = self.kw("NOT");
                 if !self.kw("NULL") {
@@ -917,11 +1015,11 @@ impl Parser {
                 });
             }
             if self.kw("BETWEEN") {
-                let lower = self.comparison_literal(field.clone(), Comparison::Ge)?;
+                let lower = self.comparison_literal(field.clone(), Comparison::Ge, area)?;
                 if !self.kw("AND") {
                     return Err("SQL BETWEEN requires AND".into());
                 }
-                let upper = self.comparison_literal(field, Comparison::Le)?;
+                let upper = self.comparison_literal(field, Comparison::Le, area)?;
                 self.depth -= 1;
                 let p = Predicate::Between(Box::new(lower), Box::new(upper));
                 return Ok(if negated { Predicate::Not(Box::new(p)) } else { p });
@@ -933,7 +1031,7 @@ impl Parser {
                 self.literal_predicate(field, true)?
             } else {
                 let op = self.comparison_operator()?;
-                self.comparison_literal(field, op)?
+                self.comparison_literal(field, op, area)?
             }
         };
         self.depth -= 1;
@@ -968,7 +1066,7 @@ impl Parser {
             return Err("SQL predicate requires a string literal or link OID".into());
         })
     }
-    fn comparison_literal(&mut self, field: String, op: Comparison) -> Result<Predicate, String> {
+    fn comparison_literal(&mut self, field: String, op: Comparison, area: &str) -> Result<Predicate, String> {
         if self.sym('{') {
             let kind = if self.kw("d") {
                 1
@@ -992,6 +1090,14 @@ impl Parser {
                 value,
                 kind: Some(kind),
             });
+        }
+        if self.tokens.get(self.at).is_some_and(|t| t.0 == 'w')
+            && self.tokens.get(self.at + 1).is_some_and(|t| t.0 == '(') {
+            let name = self.id()?;
+            self.sym('(');
+            let mut p = self.function_predicate(name, area)?;
+            if let Predicate::UnknownFunction {fields, ..} = &mut p { fields.push(field); }
+            return Ok(p);
         }
         let t = self.tokens.get(self.at).ok_or("SQL comparison literal missing")?;
         self.at += 1;
@@ -1070,7 +1176,16 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
                 s.push(chars.next().unwrap());
             }
             tokens.push(Token('n', s));
-        } else if "*.=;(),<>{}".contains(c) {
+        } else if "*.=;(),<>{}+-/".contains(c) {
+            // Alternative comparison spellings require adjacent characters.
+            // Keep spaced '= >' invalid, as in the native lexer.
+            if c == '=' && chars.peek().is_some_and(|c| matches!(c, '<' | '>')) {
+                let direction = chars.next().unwrap();
+                tokens.push(Token(direction, direction.to_string()));
+                tokens.push(Token('=', "=".into()));
+                if tokens.len() > 4096 { return Err("SQL token limit".into()); }
+                continue;
+            }
             if c == '(' {
                 parentheses += 1;
             } else if c == ')' {
@@ -1181,6 +1296,7 @@ impl Parser {
             Predicate::All
         };
         let mut order = Vec::new();
+        let mut order_kinds = Vec::new();
         if p.kw("ORDER") {
             if !p.kw("BY") {
                 return Err("SQL ORDER requires BY".into());
@@ -1189,12 +1305,18 @@ impl Parser {
                 if order.len() >= 16 {
                     return Err("SQL ordering limit".into());
                 }
-                let mut field = p.id()?;
+                let token = p.tokens.get(p.at).ok_or("SQL identifier missing")?;
+                let numeric = token.0 == 'n';
+                let mut kind = if numeric { OrderKind::Number }
+                    else if token.0 == 'w' && token.1.eq_ignore_ascii_case("FREETEXT_RANK") { OrderKind::Rank }
+                    else { OrderKind::Field };
+                let mut field = if numeric { let name = token.1.clone(); p.at += 1; name } else { p.id()? };
                 if p.sym('.') {
                     if field != area {
                         return Err("SQL qualifier does not match FROM".into());
                     }
                     field = p.id()?;
+                    kind = OrderKind::Field;
                 }
                 let descending = if p.kw("DESC") {
                     true
@@ -1204,6 +1326,7 @@ impl Parser {
                     field.eq_ignore_ascii_case("FREETEXT_RANK")
                 };
                 order.push((field, descending));
+                order_kinds.push(kind);
                 if !p.sym(',') {
                     break;
                 }
@@ -1215,6 +1338,7 @@ impl Parser {
             projection,
             predicate,
             order,
+            order_kinds,
         })
     }
 }

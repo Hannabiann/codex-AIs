@@ -871,7 +871,13 @@ impl Db4Engine {
                 if matches!(
                     p,
                     P::Compare { kind: 1 | 12, .. } | P::Between { kind: 1 | 12, .. }
-                ) {
+                ) || matches!(p, P::Text { like: false, folded, .. } if folded.len() <= 1024) {
+                    // Equality probes (e.g. the same case prefix/year during
+                    // XML import) revisit immutable archive indexes after each
+                    // work-volume write. Reuse only the index candidates, keyed
+                    // by volume generation; merging and residual checks still
+                    // run normally. This shares the bounded LRU with ranges;
+                    // large literals still work but cannot inflate its keys.
                     self.cached_index_bounds((v, area.id, format!("{p:?}")), || {
                         self.predicate_candidates_impl(v, area, p, true)
                     })?

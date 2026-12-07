@@ -171,11 +171,23 @@ impl Sessions {
     ) -> Result<(Vec<u8>, u16, Vec<(String, String)>), VmError> {
         // Retry the entire native cascade, not an individual record publication.
         // Discard its Runtime too: no draft/KS cache from an aborted attempt survives.
-        for attempt in 0..3 {
+        let mut attempt = 0u32;
+        loop {
             let result=self.execute_request_once(engine.clone(),dir,record,object,request);
-            if attempt<2 && result.as_ref().err().is_some_and(|e|crate::db::writer::cascade::is_conflict(&e.0))
+            if result.as_ref().err().is_some_and(|e|crate::db::writer::cascade::retryable_conflict(&e.0))
                 && !crate::execution::cancelled() {
                 self.runtimes.remove(&dir.path);
+                attempt = attempt.saturating_add(1);
+                if let Some((monitor, id)) = &request.monitor {
+                    monitor.retry(*id, attempt);
+                }
+                // Continuous reception used to exhaust three expensive attempts
+                // and return 409. Wait cooperatively for a quiet write interval,
+                // then re-run native KS; never weaken phantom/conflict checks.
+                crate::db::writer::cascade::wait_for_retry(attempt).map_err(VmError)?;
+                if let Some((monitor, id)) = &request.monitor {
+                    monitor.state(*id, crate::monitor::State::Running);
+                }
                 continue;
             }
             if result.as_ref().err().is_some_and(|e|crate::db::writer::cascade::is_conflict(&e.0)) {
@@ -184,7 +196,6 @@ impl Sessions {
             }
             return result;
         }
-        unreachable!()
     }
     fn execute_request_once(
         &mut self,
@@ -346,7 +357,9 @@ impl Sessions {
             }
             Ok((body, code, headers))
         })();
-        if cascade.is_some() && result.is_err() && crate::db::writer::cascade::changed_since_begin()
+        // Native KS may catch an interrupted DB read and render an error page.
+        // A changed transaction must retry even when that script returned normally.
+        if cascade.is_some() && crate::db::writer::cascade::changed_since_begin()
             && !crate::execution::cancelled() {
             result=Err(VmError(crate::db::writer::cascade::conflict_error()));
         }
@@ -393,7 +406,7 @@ impl Sessions {
             let diagnostic = self.runtimes.get_mut(&dir.path).unwrap().take_error_diagnostic();
             crate::runtime_logs::error_detail("At KS", &format!("url={} error={}", crate::runtime_logs::diagnostic_url(target), e.0), &diagnostic);
         }
-        // Queue objects and their state remain in the same catalog runtime.
+        // Queue objects and signals are shared across the catalog's executors.
         if object == "~mp_at" {
             if let Err(VmError(message)) = &result {
                 if let Err(error) = self

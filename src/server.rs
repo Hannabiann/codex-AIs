@@ -477,6 +477,8 @@ struct RequestJob {
 }
 #[path = "server_exchange_queue.rs"]
 mod scheduled_exchange;
+#[path = "server_admission.rs"]
+mod admission;
 
 struct Worker {
     sender: tokio::sync::mpsc::Sender<RequestJob>,
@@ -516,6 +518,7 @@ struct Dispatcher {
     workers: Vec<Worker>,
     queue: Arc<tokio::sync::Semaphore>,
     ais_paths: Vec<String>,
+    word_dirs: Vec<VirtualDir>,
     owner_reserve: Arc<tokio::sync::Semaphore>,
     interface_reserve: Arc<tokio::sync::Semaphore>,
     static_cache: Arc<static_cache::Cache>,
@@ -785,7 +788,7 @@ fn lane(target: &str, request: &RequestContext) -> Lane {
     }
 }
 impl Dispatcher {
-    fn submit(
+    async fn submit(
         &self,
         id: u64,
         request: RequestContext,
@@ -805,25 +808,36 @@ impl Dispatcher {
             let tail = decoded.strip_prefix(path)?;
             (tail.is_empty() || tail.starts_with('/')).then(|| format!("/20a{tail}{query}"))
         });
-        let lane = route.map(|r| lane(&r, &request)).unwrap_or(Lane::Owner);
+        let lane = route.map(|r| lane(&r, &request)).unwrap_or_else(|| {
+            self.word_dirs.iter().find_map(|dir| {
+                let tail = decoded.strip_prefix(dir.path.trim_end_matches('/'))?;
+                if !tail.is_empty() && !tail.starts_with('/') { return None; }
+                let q = request.target.split_once('?').map_or("", |(_, q)| q);
+                let name = object_name(&decoded, q, dir).ok()?;
+                // Verified stock read paths; getdoc can create a case code,
+                // hrlist can publish cache objects. Both keep their owner, as
+                // do all mutations and unknown extensions of the Word API.
+                if request.method != "GET" || !request.body.is_empty() || !request.uploads.is_empty() {
+                    return Some(Lane::Owner);
+                }
+                Some(match name.as_str() {
+                    "getfile" | "getblank" | "testconnection" => Lane::Interface,
+                    "getdelo" | "getlistattr" => Lane::Search,
+                    _ => Lane::Owner,
+                })
+            }).unwrap_or(Lane::Owner)
+        });
         if let Some((monitor, id)) = &request.monitor {
             monitor.group(*id, lane.label());
         }
         // A full heavy queue must not consume the last admission slot for the
         // UI or Word. These reserves do not admit heavy requests.
-        let queued = self
-            .queue
-            .clone()
-            .try_acquire_owned()
-            .or_else(|error| {
-                let reserve = match (&lane, count) {
-                    (Lane::Interface, n) if n >= 3 => &self.interface_reserve,
-                    (Lane::Owner | Lane::Interface, n) if n >= 2 => &self.owner_reserve,
-                    _ => return Err(error),
-                };
-                reserve.clone().try_acquire_owned()
-            })
-            .map_err(|_| ())?;
+        let reserve = match (&lane, count) {
+            (Lane::Interface, n) if n >= 3 => Some(&self.interface_reserve),
+            (Lane::Owner | Lane::Interface, n) if n >= 2 => Some(&self.owner_reserve),
+            _ => None,
+        };
+        let queued = admission::acquire(&self.queue, reserve).await.map_err(|_| ())?;
         let index = match lane {
             Lane::Owner => 0,
             Lane::Interface => self.layout.interface(),
@@ -831,9 +845,11 @@ impl Dispatcher {
             Lane::Heavy => self.layout.bulk,
         };
         let worker = &self.workers[index];
-        worker
-            .sender
-            .try_send(RequestJob {
+        let slot = worker.sender.reserve().await.map_err(|_| ())?;
+        if let Some((monitor, id)) = &request.monitor {
+            monitor.state(*id, crate::monitor::State::Queued);
+        }
+        slot.send(RequestJob {
                 id,
                 request,
                 authorization,
@@ -841,8 +857,8 @@ impl Dispatcher {
                 control,
                 queued: Some(queued),
                 background: None,
-            })
-            .map_err(|_| ())
+            });
+        Ok(())
     }
 }
 pub fn dispatch_http(
@@ -1007,8 +1023,8 @@ fn start_dispatcher(
         std::thread::Builder::new()
             .name(format!("ks-runtime-{}", index + 1))
             .spawn(move || {
-                // Rc-based KS values stay on this thread. Transferable startup
-                // scalars and named signals are shared without moving closures.
+                // Rc-based KS values stay on this thread. Startup objects,
+                // closures, signals and timers use synchronized shared state.
                 let engine = match Db4Engine::init_from_config_root(root) {
                     Ok(e) => Arc::new(e),
                     Err(e) => {
@@ -1126,7 +1142,8 @@ fn start_dispatcher(
                             std::thread::sleep(std::time::Duration::from_millis(10))
                         }
                     }
-                    // Exactly one runtime owns each catalog's At / mp_g_JobsQueue.
+                    // One owner drains the shared At timers. Heavy queue jobs
+                    // execute elsewhere and can schedule their next invocation.
                     if index == 0 && tick.elapsed() >= std::time::Duration::from_millis(100) {
                         match sessions.due() {
                             Ok(paths) => {
@@ -1177,25 +1194,15 @@ fn start_dispatcher(
             .filter(|d| d.mapped_to.eq_ignore_ascii_case("spb.dbs"))
             .map(|d| d.path.trim_end_matches('/').to_string())
             .collect(),
+        word_dirs: engine.virtual_dirs.iter()
+            .filter(|d| d.mapped_to.eq_ignore_ascii_case("spdas.dbs"))
+            .cloned().collect(),
         owner_reserve: Arc::new(tokio::sync::Semaphore::new(1)),
         interface_reserve: Arc::new(tokio::sync::Semaphore::new(1)),
         static_cache: Arc::new(static_cache::Cache::default()),
         static_checks: Arc::new(tokio::sync::Semaphore::new(4)),
     }))
 }
-async fn reject_overloaded(stream: &mut TcpStream) {
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), async {
-        stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
-        // Closing a TCP socket with unread request bytes can reset the peer
-        // before it receives 503. Send FIN, then drain until the client closes.
-        // The whole rejection, including a stalled peer, keeps the 100 ms bound.
-        stream.shutdown().await?;
-        let mut discarded = [0u8; 1024];
-        while stream.read(&mut discarded).await? != 0 {}
-        Ok::<(), std::io::Error>(())
-    }).await;
-}
-
 pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()> {
     let settings = Arc::new(crate::settings::Store::load()?);
     crate::runtime_logs::start_rotation(settings.active.log_retention_days)?;
@@ -1206,12 +1213,14 @@ pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()
     eprintln!("codex-AIs HTTP server: http://{host}:{port}; KS compatibility runtime");
     eprintln!("HTTP interfaces: {} ({}); local browser: http://localhost:{port}/20a/",host,settings.host.source);
     let connections = Arc::new(tokio::sync::Semaphore::new(settings.active.connections));
+    let sockets = Arc::new(tokio::sync::Semaphore::new(settings.active.socket_limit()));
     eprintln!("KS pool: {}", settings.worker_selection.explanation);
     let monitor = Arc::new(crate::monitor::Monitor::new(
         settings.active.clone(),
         settings.worker_selection.clone(),
     ));
     monitor.start_resources();
+    monitor.bind_http_admission(connections.clone());
     let status_checks = Arc::new(tokio::sync::Semaphore::new(4));
     let dispatcher = start_dispatcher(
         engine.clone(),
@@ -1225,17 +1234,18 @@ pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()
         dispatcher.interface_reserve.clone(),
     ]);
     loop {
-        let (mut stream, peer) = listener.accept().await?;
-        let Ok(permit) = connections.clone().try_acquire_owned() else {
-            reject_overloaded(&mut stream).await;
-            continue;
-        };
+        // Headers have their own bounded window. /admin?status is recognized
+        // before waiting for an ordinary HTTP slot, even if KS admission is full.
+        let permit = sockets.clone().acquire_owned().await
+            .map_err(std::io::Error::other)?;
+        let (stream, peer) = listener.accept().await?;
         monitor.connected();
         let monitor = monitor.clone();
         let status_checks = status_checks.clone();
         let settings = settings.clone();
         let e = engine.clone();
         let dispatcher = dispatcher.clone();
+        let connections = connections.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _guard = crate::monitor::ConnectionGuard {
@@ -1249,6 +1259,7 @@ pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()
                 peer.to_string(),
                 status_checks,
                 settings,
+                connections,
             )
             .await
             {
@@ -1265,8 +1276,10 @@ async fn connection(
     peer: String,
     status_checks: Arc<tokio::sync::Semaphore>,
     settings: Arc<crate::settings::Store>,
+    connections: Arc<tokio::sync::Semaphore>,
 ) -> std::io::Result<()> {
     let mut pending = Vec::new();
+    let mut active_connection = None;
     for sequence in 0..1000 {
         // Idle keep-alive sockets do not occupy a KS executor or an active request.
         if pending.is_empty() {
@@ -1304,7 +1317,11 @@ async fn connection(
             &status_checks,
             &settings,
             control,
-            sequence < 999,
+            // At the connection limit finish this response with Connection:
+            // close, so active keep-alive clients cannot monopolize all slots.
+            sequence < 999 && connections.available_permits() > 0,
+            &connections,
+            &mut active_connection,
         )
         .await
         {
@@ -1318,6 +1335,21 @@ async fn connection(
         }
     }
     Ok(())
+}
+async fn admission_disconnected(stream: &TcpStream) {
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.ready(tokio::io::Interest::READABLE).await {
+            Ok(ready) if !ready.is_read_closed() => {},
+            _ => return,
+        }
+        match stream.peek(&mut byte).await {
+            Ok(0) | Err(_) => return,
+            // Do not consume or allocate a request body before HTTP admission.
+            // Payload already in the socket must not cause a busy poll loop.
+            Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+        }
+    }
 }
 async fn disconnected(stream: &mut TcpStream, pending: &mut Vec<u8>) {
     let mut buffer = [0u8; 2048];
@@ -1346,6 +1378,8 @@ async fn connection_request(
     settings: &Arc<crate::settings::Store>,
     control: Arc<crate::execution::Control>,
     allow_keep_alive: bool,
+    connections: &Arc<tokio::sync::Semaphore>,
+    active_connection: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> std::io::Result<bool> {
     let mut request = std::mem::take(pending);
     let mut keep_alive = false;
@@ -1457,6 +1491,19 @@ async fn connection_request(
             if method == "GET" && content_length > 0 {
                 break message("400 Bad Request", "GET body is not supported");
             }
+            let (p, q) = context.target.split_once('?').unwrap_or((&context.target, ""));
+            let monitor_read = method == "GET" && matches!(p, "/admin" | "/admin/")
+                && q.split('&').next() == Some("status");
+            if !monitor_read && active_connection.is_none() {
+                monitor.state(id, crate::monitor::State::HttpAdmission);
+                // Keep only the bounded header/prefetch buffer while waiting.
+                // peek observes FIN/RST without consuming a PUT/POST body.
+                let admitted = tokio::select! {
+                    permit = connections.clone().acquire_owned() => permit,
+                    _ = admission_disconnected(stream) => { control.cancel(); return Ok(false); }
+                };
+                *active_connection = Some(admitted.map_err(std::io::Error::other)?);
+            }
             if matches!(method.as_str(), "POST" | "PUT") {
                 let deadline = tokio::time::Instant::now()
                     + std::time::Duration::from_secs(settings.active.body_seconds);
@@ -1512,8 +1559,9 @@ async fn connection_request(
                 if !advanced && method != "GET" {
                     break message("405 Method Not Allowed", "Monitor is read-only");
                 }
-                let Ok(permit) = status_checks.clone().try_acquire_owned() else {
-                    break message("503 Service Unavailable", "Monitor authentication limit");
+                let permit = tokio::select! {
+                    p = status_checks.clone().acquire_owned() => p.map_err(std::io::Error::other)?,
+                    _ = disconnected(stream, pending) => { control.cancel(); return Ok(false); }
                 };
                 monitor.state(id, crate::monitor::State::Status);
                 let e = engine.clone();
@@ -1597,14 +1645,15 @@ async fn connection_request(
             let (chunks, events) = streaming::channel();
             context.response_stream = Some(chunks);
             let http11 = context.protocol == "HTTP/1.1";
-            monitor.state(id, crate::monitor::State::Queued);
-            if dispatcher
-                .submit(id, context, authorization, reply, control.clone())
-                .is_err()
-            {
+            monitor.state(id, crate::monitor::State::Admission);
+            let submitted = tokio::select! {
+                result = dispatcher.submit(id, context, authorization, reply, control.clone()) => result,
+                _ = disconnected(stream, pending) => { control.cancel(); return Ok(false); }
+            };
+            if submitted.is_err() {
                 break message(
                     "503 Service Unavailable",
-                    "KS queue full or dispatcher stopped",
+                    "KS dispatcher stopped",
                 );
             }
             match streaming::wait(

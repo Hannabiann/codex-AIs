@@ -79,7 +79,7 @@ pub struct Db4Engine {
     // At most 64 read-only handles, 64 MiB of MainKey nodes and 64 MiB of
     // index directories. Original and replacement servers must remain
     // mutually exclusive for this immutable snapshot.
-    readers: Mutex<BTreeMap<usize, (u64, mainkey::MainKey)>>,
+    readers: Mutex<BTreeMap<usize, (u64, u64, mainkey::MainKey)>>,
     write_epoch: std::sync::atomic::AtomicU64,
     // Immutable results, keyed by canonical volume path and generation rather
     // than an engine-local mount number. Request/KS state remains independent.
@@ -1167,13 +1167,17 @@ impl Db4Engine {
             if readers.len() >= 64 {
                 readers.clear();
             }
+            // Read the generation before opening: a concurrent publication may
+            // make it older than the opened image, but never newer. The next
+            // epoch check then safely discards this entry if necessary.
+            let generation = writer::generation(&self.volumes[v].path);
             let mut reader = mainkey::MainKey::open(&self.volumes[v].path)?;
             reader.cache_nodes();
             reader.cache_records(self.decoded.clone());
             let size = reader.snapshot_size();
-            readers.insert(v, (size, reader));
+            readers.insert(v, (generation, size, reader));
         }
-        let (size, index) = readers.get_mut(&v).unwrap();
+        let (_, size, index) = readers.get_mut(&v).unwrap();
         index.validate_size(*size)?;
         read(index)
     }
@@ -1187,7 +1191,9 @@ impl Db4Engine {
             self.readers
                 .lock()
                 .map_err(|_| "reader cache poisoned")?
-                .clear();
+                .retain(|v, (generation, _, _)| {
+                    *generation == writer::generation(&self.volumes[*v].path)
+                });
             self.write_epoch.store(current, Ordering::Release);
         }
         Ok(())
@@ -1202,6 +1208,18 @@ impl Db4Engine {
         };
         self.with_reader(v, |index| index.lookup_many(ids))
             .map(Some)
+    }
+    fn indexed_strings(
+        &self,
+        name: &str,
+        area: u16,
+        attribute: u16,
+        ids: &std::collections::BTreeSet<u32>,
+    ) -> Result<Option<std::collections::BTreeMap<u32, Vec<Vec<u8>>>>, String> {
+        let Some(v) = self.volume_id(name)? else { return Ok(None); };
+        // Use the same generation-aware reader and pinned view as predicates.
+        // Reopening here discarded its node cache on every numeric projection.
+        self.with_reader(v, |index| index.indexed_strings(area, attribute, ids)).map(Some)
     }
     pub fn record_revision(&self, oid: u32, preferred: &str) -> Result<Option<u16>, String> {
         let Some(v) = self.volume_id(preferred)? else {

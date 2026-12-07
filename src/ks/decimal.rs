@@ -1,5 +1,7 @@
 //! Decimal arithmetic for KS LongDouble report totals. No binary floating point
 //! is used for money. Values exceeding the supported precision fail explicitly.
+#[path = "decimal_field.rs"]
+mod field_format;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decimal {
     pub coefficient: i128,
@@ -227,8 +229,14 @@ impl Decimal {
         } else {
             (s.strip_prefix('+').unwrap_or(s), false)
         };
+        let (s, exponent) = if let Some(at) = s.find(['e', 'E']) {
+            let exponent = s[at + 1..].parse::<i32>().map_err(|_| "invalid LongDouble exponent")?;
+            (&s[..at], i64::from(exponent))
+        } else {
+            (s, 0)
+        };
         let mut coefficient = 0i128;
-        let mut scale = 0;
+        let mut scale = 0i64;
         let mut fraction = false;
         let mut digits = 0;
         for c in s.chars() {
@@ -246,12 +254,28 @@ impl Decimal {
             }
             digits += 1;
         }
-        if digits == 0 || scale > 28 {
+        if digits == 0 {
             return Err("invalid LongDouble precision".into());
         }
+        if coefficient == 0 {
+            return Ok(Self { coefficient: 0, scale: 0 });
+        }
+        scale -= exponent;
+        while scale > 0 && coefficient % 10 == 0 {
+            coefficient /= 10;
+            scale -= 1;
+        }
+        if scale < 0 {
+            let power = u32::try_from(-scale).ok()
+                .and_then(|n| 10i128.checked_pow(n))
+                .ok_or("LongDouble precision overflow")?;
+            coefficient = coefficient.checked_mul(power).ok_or("LongDouble precision overflow")?;
+            scale = 0;
+        }
+        if scale > 28 { return Err("invalid LongDouble precision".into()); }
         Ok(Self {
             coefficient: if negative { -coefficient } else { coefficient },
-            scale,
+            scale: scale as u32,
         }
         .normalize())
     }
@@ -404,5 +428,18 @@ impl Decimal {
     pub fn text(self) -> String {
         self.formatted(self.scale)
             .expect("existing decimal is representable")
+    }
+    /// Native Field string coercion has a short buffer; Field.Value does not.
+    pub fn native_field_text(bytes: &[u8; 34]) -> Result<String, String> {
+        field_format::text(bytes)
+    }
+    /// Default KS coercion/toString uses a signed decimal mantissa and exponent.
+    /// Fixed point output and storage conversion continue to use text/formatted.
+    pub fn ks_text(self) -> String {
+        if self.coefficient == 0 { return "0".into(); }
+        let digits = self.coefficient.unsigned_abs().to_string();
+        let exponent = digits.len() as i64 - i64::from(self.scale);
+        format!("{}0.{}e{:+}", if self.coefficient < 0 { "-" } else { "+" },
+            digits.trim_end_matches('0'), exponent)
     }
 }

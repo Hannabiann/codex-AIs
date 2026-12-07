@@ -374,8 +374,14 @@ impl Runtime<'_> {
         self.registration_write_allowed = !scheduled
             && request.user.is_some()
             && matches!(path, "/20a" | "/20a/")
-            && matches!(command, "regdelo" | "regdoc");
+            && (matches!(command, "regdelo" | "regdoc")
+                // The stock received-act form saves through AJAX GET. Its KS
+                // assigns the incoming number using the same registration counter.
+                || command.eq_ignore_ascii_case("regRegisterRecievedDocs")
+                    && matches!(request.method.as_str(), "GET" | "POST")
+                    && participant_mode == "3");
         self.attachment_write_allowed = self.registration_write_allowed
+                && matches!(command, "regdelo" | "regdoc")
             || !scheduled
                 && request.user.is_some()
                 && matches!(path, "/20a" | "/20a/")
@@ -415,6 +421,11 @@ impl Runtime<'_> {
                         // named column settings on opening. Its admin group
                         // check controls explicit edits and default creation.
                         || command.eq_ignore_ascii_case("infSystem")
+                        // The received-act form also removes a selected pending
+                        // act via AJAX. Opening/filtering it cannot publish writes.
+                        || command.eq_ignore_ascii_case("regRegisterRecievedDocs")
+                            && matches!(request.method.as_str(), "GET" | "POST")
+                            && participant_mode == "4"
                         || request.method == "POST" && command == "regletters"
                             && matches!(participant_mode.as_str(), "2" | "4" | "6")
                         || request.method == "POST" && command == "anshlag"
@@ -793,6 +804,7 @@ impl Runtime<'_> {
             *directory.borrow_mut() = properties;
         }
         self.request_parameters.clear();
+        self.scheduled_job = None;
         self.shared_globals.shadows.clear();
         self.profile = None;
         self.output_stream = None;
@@ -838,9 +850,14 @@ impl Runtime<'_> {
         let Some(Value::Object(queue)) = receiver else {
             return Ok(None);
         };
+        // Use the same lock as the native queue's synchronized claim. A heavy
+        // executor must not select the job while the owner joins it inline.
+        let claim = self.synchronized_lock()?;
+        shared_graph::refresh(queue)?;
         let Some(Value::Array(jobs)) = queue.borrow().get("aJobs").cloned() else {
             return Ok(None);
         };
+        shared_graph::refresh(&jobs)?;
         let id = args[0].number()?;
         let job = jobs.borrow().values().find_map(|value| {
             let Value::Object(job) = value else { return None };
@@ -851,6 +868,7 @@ impl Runtime<'_> {
                 .then(|| job.clone())
         });
         let Some(job) = job else { return Ok(None) };
+        shared_graph::refresh(&job)?;
         let pending = self.get("MP_AT_JOB_STATE_PENDING")?.number()?;
         if !matches!(job.borrow().get("nJobState"), Some(Value::Number(n)) if *n == pending) {
             return Ok(None);
@@ -869,6 +887,15 @@ impl Runtime<'_> {
             Some(Value::Object(directory)) => directory,
             _ => return Err("calendar job has no directory context".into()),
         };
+        let (now, _, _) = super::super::scheduler::clock()?;
+        if !self.scheduler.take_once(&format!("{}/~mp_at", self.path.trim_end_matches('/')), now) {
+            // Its At invocation has already left the timer table. Let the
+            // queued heavy executor finish it and use the native signal wait.
+            return Ok(None);
+        }
+        self.assign_member(Value::Object(job.clone()), "nJobState".into(), self.get("MP_AT_JOB_STATE_EXECUTES")?)?;
+        self.assign_member(Value::Object(job.clone()), "sJobStatus".into(), Value::String("выполняется".into()))?;
+        drop(claim);
         let saved_globals = self.scopes[0].borrow().clone();
         let saved_directory = directory.borrow().clone();
         if let Some((globals, _, properties)) = &self.request_baseline {
@@ -877,10 +904,6 @@ impl Runtime<'_> {
         }
         fields.insert("protocol".into(), Value::Null);
         fields.insert("method".into(), Value::Null);
-        let running = self.get("MP_AT_JOB_STATE_EXECUTES")?;
-        job.borrow_mut().insert("nJobState".into(), running);
-        job.borrow_mut()
-            .insert("sJobStatus".into(), Value::String("выполняется".into()));
         let mutable_request = Value::Object(Rc::new(RefCell::new(fields)));
         self.scopes[0]
             .borrow_mut()
@@ -895,14 +918,20 @@ impl Runtime<'_> {
             Some(Value::Object(job)),
             "_executeJob".into(),
         );
+        if let Err(error) = &result {
+            if let Err(status_error) = self.fail_scheduled_job(&error.to_string()) {
+                crate::runtime_logs::error("Joined At job", &status_error);
+            }
+        }
         self.scheduled_request = false;
         *self.scopes[0].borrow_mut() = saved_globals;
         *directory.borrow_mut() = saved_directory;
         result?;
         Ok(Some(Value::Bool(false)))
     }
-    /// Replica startup supplies functions and DB contexts, never another timer queue.
-    /// Stateful job-control routes are always dispatched to the catalog owner.
+    /// Replica startup supplies functions and DB contexts. Its temporary queue
+    /// is discarded before binding the owner's shared globals and timer table.
+    /// HTTP job-control routes remain on the owner; At execution uses the heavy pool.
     pub fn with_replica_startup(mut self, replica: bool) -> Self {
         self.http_replica = replica;
         self.replica_startup = replica;
@@ -924,12 +953,8 @@ impl Runtime<'_> {
     /// original queue's failed job visible instead of leaving it EXECUTES.
     /// Do not run arbitrary cleanup KS, retry, or report an export as successful.
     pub fn fail_scheduled_job(&mut self, message: &str) -> Result<(), String> {
-        let Ok(Value::Object(queue)) = self.get("mp_g_JobsQueue") else {
-            return Ok(());
-        };
-        let Some(Value::Array(jobs)) = queue.borrow().get("aJobs").cloned() else {
-            return Ok(());
-        };
+        let Some(job) = self.scheduled_job.take() else { return Ok(()); };
+        shared_graph::refresh(&job).map_err(|e| e.to_string())?;
         let running = self
             .get("MP_AT_JOB_STATE_EXECUTES")
             .map_err(|e| e.to_string())?
@@ -939,22 +964,20 @@ impl Runtime<'_> {
             .get("MP_AT_JOB_STATE_CRASHED")
             .map_err(|e| e.to_string())?;
         let ended = Value::Date(super::super::date::Date::now()?.handle());
-        for value in jobs.borrow().values() {
-            let Value::Object(job) = value else { continue };
-            let mut job = job.borrow_mut();
-            if !matches!(job.get("nJobState"), Some(Value::Number(state)) if *state == running) {
-                continue;
-            }
-            job.insert("nJobState".into(), crashed.clone());
-            job.insert("sJobException".into(), Value::String(message.into()));
-            job.insert(
-                "sJobStatus".into(),
-                Value::String(format!("ошибка исполнения ({message})").into()),
-            );
-            job.insert("dtJobEnded".into(), ended.clone());
-            if let Some(Value::Signal(signal)) = job.get("sigJobEnded") {
-                signal.switch(true)?;
-            }
+        if !matches!(job.borrow().get("nJobState"), Some(Value::Number(state)) if *state == running) {
+            return Ok(());
+        }
+        let mutation = shared_graph::Mutation::begin(Some(&job), None).map_err(|e| e.to_string())?;
+        {
+            let mut fields = job.borrow_mut();
+            fields.insert("nJobState".into(), crashed);
+            fields.insert("sJobException".into(), Value::String(message.into()));
+            fields.insert("sJobStatus".into(), Value::String(format!("ошибка исполнения ({message})").into()));
+            fields.insert("dtJobEnded".into(), ended);
+        }
+        mutation.finish(Ok(())).map_err(|e| e.to_string())?;
+        if let Some(Value::Signal(signal)) = job.borrow().get("sigJobEnded") {
+            signal.switch(true)?;
         }
         Ok(())
     }

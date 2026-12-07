@@ -10,8 +10,11 @@ mod html;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Headers,
+    HttpAdmission,
+    Admission,
     Queued,
     Running,
+    Retrying,
     Status,
     Writing,
     Done,
@@ -23,8 +26,11 @@ impl State {
     fn label(self) -> &'static str {
         match self {
             Self::Headers => "Чтение HTTP",
+            Self::HttpAdmission => "Ожидание допуска HTTP",
+            Self::Admission => "Ожидание места в очереди KS",
             Self::Queued => "Очередь",
             Self::Running => "Выполнение KS/DB",
+            Self::Retrying => "Ожидание повторной транзакции",
             Self::Status => "Монитор: проверка доступа",
             Self::Writing => "Отправка HTTP",
             Self::Done => "Завершено",
@@ -67,6 +73,7 @@ pub struct Monitor {
     settings: crate::settings::Settings,
     workers: crate::worker_config::Selection,
     admission: OnceLock<[Arc<tokio::sync::Semaphore>; 3]>,
+    http_admission: OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 impl Default for Monitor {
     fn default() -> Self {
@@ -139,6 +146,7 @@ impl Monitor {
             settings,
             workers,
             admission: OnceLock::new(),
+            http_admission: OnceLock::new(),
         }
     }
     pub fn start_resources(&self) {
@@ -146,6 +154,9 @@ impl Monitor {
     }
     pub fn bind_admission(&self, queues: [Arc<tokio::sync::Semaphore>; 3]) {
         let _ = self.admission.set(queues);
+    }
+    pub fn bind_http_admission(&self, slots: Arc<tokio::sync::Semaphore>) {
+        let _ = self.http_admission.set(slots);
     }
     pub fn active_users(&self) -> usize {
         self.inner
@@ -254,7 +265,21 @@ impl Monitor {
     }
     pub fn state(&self, id: u64, state: State) {
         if let Some(e) = self.inner.lock().unwrap().active.get_mut(&id) {
-            e.state = state;
+            e.state = if e.disconnected && matches!(state, State::Running | State::Retrying) {
+                State::Cancelling
+            } else {
+                state
+            };
+        }
+    }
+    pub fn retry(&self, id: u64, attempt: u32) {
+        if let Some(e) = self.inner.lock().unwrap().active.get_mut(&id) {
+            e.state = if e.disconnected {
+                State::Cancelling
+            } else {
+                State::Retrying
+            };
+            e.result = format!("Повтор {attempt} после конфликта записи");
         }
     }
     pub fn finish(&self, id: u64, result: &str, state: State) {
@@ -279,7 +304,7 @@ impl Monitor {
         let mut m = self.inner.lock().unwrap();
         if let Some(e) = m.active.get_mut(&id) {
             e.disconnected = true;
-            if matches!(e.state, State::Queued | State::Running | State::Cancelling) {
+            if matches!(e.state, State::Queued | State::Running | State::Retrying | State::Cancelling) {
                 e.state = State::Cancelling;
                 return;
             }

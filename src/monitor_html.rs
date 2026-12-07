@@ -1,7 +1,7 @@
 use super::{escape, Entry, Monitor, State};
 
 fn executing(e: &Entry) -> bool {
-    e.executor.is_some() && matches!(e.state, State::Running | State::Cancelling)
+    e.executor.is_some() && matches!(e.state, State::Running | State::Retrying | State::Cancelling)
 }
 fn capacity(id: &str, title: &str, used: usize, total: usize, note: &str) -> String {
     let level=crate::resource_monitor::load_level((total>0).then(||100.0*used as f32/total as f32));
@@ -36,8 +36,11 @@ impl Monitor {
             out.push_str(&format!("<section class=worker-group id='workers-{key}' data-busy='{busy}' data-total='{}'><div class=group-title><h3>{title}</h3><span class=group-count title='Занято / всего'>{busy} / {}</span></div><ul class=worker-list>",indices.len(),indices.len()));
             for i in indices {
                 let current = active.iter().find(|e|executing(e) && e.executor==Some(i+1));
-                let class = current.map(|e|if e.state==State::Cancelling {" cancelling"}else{" busy"}).unwrap_or("");
-                let state = current.map(|e|if e.state==State::Cancelling {"Отмена"}else{"Занят"}).unwrap_or("Свободен");
+                let (class, state) = current.map(|e| match e.state {
+                    State::Cancelling => (" cancelling", "Отмена"),
+                    State::Retrying => (" cancelling", "Ожидание"),
+                    _ => (" busy", "Занят"),
+                }).unwrap_or(("", "Свободен"));
                 let detail = current.map(|e|format!("{state}: {} · {}",e.group,e.url)).unwrap_or_else(||"Свободен".into());
                 out.push_str(&format!("<li class='worker{class}' id='worker-{}' title='{}' aria-label='№{} · {title} · {state}'><b>№{}</b><small>{state}</small></li>",i+1,escape(&detail),i+1,i+1));
             }
@@ -54,6 +57,9 @@ impl Monitor {
         let layout=crate::pool_layout::Layout::new(workers,self.settings.interface_workers).expect("validated pool layout");
         let busy=active.iter().filter(|e|executing(e)).filter_map(|e|e.executor).collect::<std::collections::BTreeSet<_>>();
         let queued=active.iter().filter(|e|!e.job && (e.state==State::Queued || e.state==State::Cancelling && e.executor.is_none())).count();
+        let admitting=active.iter().filter(|e|!e.job && e.state==State::Admission).count();
+        let http_waiting=active.iter().filter(|e|!e.job && e.state==State::HttpAdmission).count();
+        let http_active=self.http_admission.get().map(|s|self.settings.connections.saturating_sub(s.available_permits())).unwrap_or(connections);
         let reserves=workers.saturating_sub(1).min(2);
         let (common_used,reserve_used)=self.admission.get().map(|q| {
             let common=self.settings.queue.saturating_sub(q[0].available_permits());
@@ -61,11 +67,11 @@ impl Monitor {
             (common,reserved)
         }).unwrap_or((queued.min(self.settings.queue),queued.saturating_sub(self.settings.queue).min(reserves)));
         let mut out=String::from("<main id=monitor-data data-monitor-snapshot='1'>");
-        out.push_str(&format!("<details class=monitor-help id=monitor-help><summary>Как читать показатели</summary><p>KS/DB — исполнители, занятые запросами. Зелёный — свободен, красный — занят (это не ошибка), жёлтый — отмена; при отмене место освобождается после безопасного завершения. Шкала очереди включает резерв для Word и интерфейса. HTTP включает keep-alive и запрос монитора.</p><p>ЦП: 100% — все логические процессоры. Графики: последние две минуты; сплошная линия — codex-AIs, пунктир — вся система. Цвет нагрузки: до 50% — зелёный, 50–79% — жёлтый, от 80% — красный. Для ОЗУ процент считается от всей физической памяти. ОЗУ в МиБ или ГиБ (1024 МиБ); график ОЗУ — ГиБ. ОЗУ процесса — рабочий набор (RSS); ОЗУ системы — вся память минус доступная. На ВМ показаны ресурсы гостевой ОС. Недоступные значения: «—».</p><p>{}</p></details>",escape(&self.workers.explanation)));
+        out.push_str(&format!("<details class=monitor-help id=monitor-help><summary>Как читать показатели</summary><p>KS/DB — исполнители, занятые запросами. Зелёный — свободен, красный — занят (это не ошибка), жёлтый — ожидание повторной транзакции или отмена. При конфликте удаление ждёт паузы в записи и повторяется; Word и другие сохранения продолжают работать. При отмене место освобождается после безопасного завершения. Шкала очереди включает резерв для Word и интерфейса. HTTP включает keep-alive и запрос монитора.</p><p>ЦП: 100% — все логические процессоры. Графики: последние две минуты; сплошная линия — codex-AIs, пунктир — вся система. Цвет нагрузки: до 50% — зелёный, 50–79% — жёлтый, от 80% — красный. Для ОЗУ процент считается от всей физической памяти. ОЗУ в МиБ или ГиБ (1024 МиБ); график ОЗУ — ГиБ. ОЗУ процесса — рабочий набор (RSS); ОЗУ системы — вся память минус доступная. На ВМ показаны ресурсы гостевой ОС. Недоступные значения: «—».</p><p>{}</p></details>",escape(&self.workers.explanation)));
         out.push_str("<div class=capacity-grid id=capacity-grid>");
         out.push_str(&capacity("capacity-ks","Занято KS/DB",busy.len(),workers,&format!("Свободно: {}",workers.saturating_sub(busy.len()))));
-        out.push_str(&capacity("capacity-queue","Очередь KS",common_used+reserve_used,self.settings.queue+reserves,&format!("Общая: {common_used}/{} · резерв: {reserve_used}/{reserves}",self.settings.queue)));
-        out.push_str(&capacity("capacity-http","HTTP-соединения",connections,self.settings.connections,&format!("Свободно: {}",self.settings.connections.saturating_sub(connections))));
+        out.push_str(&capacity("capacity-queue","Очередь KS",common_used+reserve_used,self.settings.queue+reserves,&format!("Общая: {common_used}/{} · резерв: {reserve_used}/{reserves} · ждут места: {admitting}",self.settings.queue)));
+        out.push_str(&capacity("capacity-http","Допуск HTTP",http_active,self.settings.connections,&format!("Соединения: {connections}/{} · ждут допуска: {http_waiting}",self.settings.socket_limit())));
         out.push_str("</div>");
         out.push_str(&self.worker_groups(&active, layout));
         out.push_str(&self.resources.html());

@@ -14,7 +14,11 @@ pub(super) struct State {
     // can be rethrown. A plain fallback needs no formatted failure snapshot.
     pub discard_script_fault: Vec<bool>,
     profile: HashMap<String, (u64, u128, u64)>,
-
+    // Source text is immutable; locals and arguments are deliberately NOT
+    // cached. Repeated handled exceptions can share the expensive annotated
+    // script prefix without reusing any values from an earlier failure.
+    sources: HashMap<(usize, usize, usize, usize), (Arc<parser::Source>, Rc<String>)>,
+    source_bytes: usize,
 }
 pub(super) struct Frame {
     label: String,
@@ -180,7 +184,19 @@ impl Runtime<'_> {
         let started = self.profile_functions.then(std::time::Instant::now);
 
         let mut out = String::new();
-        if let Some(span) = &self.diagnostics.location { source(&mut out, span); }
+        if let Some(span) = &self.diagnostics.location {
+            let key = (Arc::as_ptr(&span.source) as usize, span.start, span.focus_end, span.end);
+            if let Some((_, text)) = self.diagnostics.sources.get(&key) {
+                out.push_str(text);
+            } else {
+                source(&mut out, span);
+                if self.diagnostics.sources.len() < 32
+                    && self.diagnostics.source_bytes + out.len() <= REPORT_LIMIT {
+                    self.diagnostics.source_bytes += out.len();
+                    self.diagnostics.sources.insert(key, (span.source.clone(), Rc::new(out.clone())));
+                }
+            }
+        }
         else { out.push_str("\nSource: no source position available (native/compiled operation)\n"); }
         out.push_str("\nStack call function (entry → failure):\n");
         for (i, frame) in self.diagnostics.frames.iter().enumerate() {

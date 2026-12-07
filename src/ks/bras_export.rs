@@ -7,6 +7,44 @@ use std::{
 const KEY: &str = "SOFTWARE\\Kodeks\\Web\\Настройки\\Обмен с БРАС";
 
 impl Runtime<'_> {
+    /// File handoff to the external BRAS connector, limited to directories
+    /// explicitly configured for this job. Database files are never targets.
+    pub(super) fn bras_file_path(&self, name: &str, file_write: bool) -> Result<Option<PathBuf>, Fault> {
+        if !self.bras_export_allowed { return Ok(None); }
+        let data = Path::new(self.data_root.as_deref().ok_or("Data root unavailable")?);
+        let requested = data.join(super::super::path::script_path(name));
+        if requested.components().any(|p| matches!(p, Component::ParentDir)) {
+            return Err("BRAS path contains parent traversal".into());
+        }
+        let reg = self.registry.as_ref().ok_or("Registry unavailable")?;
+        let Some(key) = reg.open(KEY)? else { return Ok(None); };
+        for setting in ["Каталог для сохранения xml", "Каталог для загрузки xml",
+            "Каталог для сохранения некорректных xml", "Каталог для хранения копии результатов выгрузки для сторонних ресурсов"] {
+            let Some(value) = reg.query(key, setting)?.filter(|v| !v.value.is_empty()) else { continue; };
+            let configured = data.join(super::super::path::script_path(&value.value));
+            if configured.components().any(|p| matches!(p, Component::ParentDir)) { continue; }
+            // createPath probes a directory before creating it. Only the exact
+            // configured directory may be created, not arbitrary ancestors.
+            if !file_write && requested == configured { return Ok(Some(configured)); }
+            let Ok(directory) = configured.canonicalize() else { continue; };
+            let Some(parent) = requested.parent() else { continue; };
+            if parent.canonicalize().ok().as_deref() != Some(directory.as_path()) { continue; }
+            let Some(leaf) = requested.file_name() else { continue; };
+            let leaf_text = leaf.to_string_lossy().to_ascii_lowercase();
+            if !leaf_text.ends_with(".xml") && !leaf_text.ends_with(".xml.gz") {
+                return Err("BRAS handoff requires .xml or .xml.gz files".into());
+            }
+            let path = directory.join(leaf);
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !meta.is_file() || meta.file_type().is_symlink()
+                    || path.canonicalize().map_err(|e| e.to_string())?.parent() != Some(directory.as_path()) {
+                    return Err("BRAS handoff target is not a regular file in its directory".into());
+                }
+            }
+            return Ok(Some(path));
+        }
+        Ok(None)
+    }
     pub(super) fn bras_job_principal(&self) -> bool {
         if !self.scheduled_request || self.path.trim_end_matches('/') != "/20a" {
             return false;
