@@ -59,6 +59,19 @@ pub(crate) fn postings(data: &[u8]) -> Result<Vec<(u32, u32)>, String> {
 }
 
 impl MainKey {
+    /// Read-only diagnostic: retain the stored frequencies, before search
+    /// ranking applies title and exact-match multipliers.
+    pub(crate) fn inspect_word_index(&mut self) -> Result<Vec<(Vec<u8>, u32, u32)>, String> {
+        let tree = self.writer_tree(65535, 2, None)?;
+        let mut out = Vec::new();
+        for item in tree.items {
+            let (word, _) = key(&item)?;
+            for (oid, frequency) in postings(&item)? {
+                out.push((word.to_vec(), oid, frequency));
+            }
+        }
+        Ok(out)
+    }
     pub fn word_candidates(
         &mut self,
         word: &[u8],

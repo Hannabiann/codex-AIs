@@ -12,6 +12,7 @@ use std::{
 const DIRECTORY: &str = "codex-AIs.transactions";
 const MAGIC: &[u8] = b"CAISTX01";
 const CONFLICT: &str = "CASCADE_CONFLICT: база изменилась во время подготовки операции";
+const EXTERNAL_CONFLICT: &str = "CASCADE_CONFLICT: файл изменён вне отслеживаемой записи";
 const MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static RECOVERY_REQUIRED: AtomicBool = AtomicBool::new(false);
@@ -70,6 +71,9 @@ pub(crate) fn image(path: &Path) -> Option<Arc<Vec<u8>>> {
 pub(crate) fn is_conflict(error: &str) -> bool {
     error.contains("CASCADE_CONFLICT:")
 }
+pub(crate) fn retryable_conflict(error: &str) -> bool {
+    error.contains(CONFLICT)
+}
 pub(crate) fn changed_since_begin() -> bool {
     CURRENT.with(|s| {
         s.borrow()
@@ -79,6 +83,36 @@ pub(crate) fn changed_since_begin() -> bool {
 }
 pub(crate) fn conflict_error() -> String {
     CONFLICT.into()
+}
+fn check_current() -> Result<(), String> {
+    crate::execution::check()?;
+    if changed_since_begin() {
+        Err(CONFLICT.into())
+    } else {
+        Ok(())
+    }
+}
+pub(crate) fn wait_for_retry(attempt: u32) -> Result<(), String> {
+    // The aborted private images and KOD files must be gone before waiting.
+    // Hold neither MUTATIONS nor PUBLICATION: Word/imports keep writing.
+    if active() {
+        return Err("Deletion transaction still active during retry wait".into());
+    }
+    let quiet = std::time::Duration::from_millis(250 << attempt.saturating_sub(1).min(4));
+    let mut epoch = EPOCH.load(Ordering::Acquire);
+    let mut since = std::time::Instant::now();
+    loop {
+        crate::execution::check()?;
+        let current = EPOCH.load(Ordering::Acquire);
+        if current != epoch {
+            epoch = current;
+            since = std::time::Instant::now();
+        }
+        if since.elapsed() >= quiet {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 pub(crate) fn check_recovery() -> Result<(), String> {
     if RECOVERY_REQUIRED.load(Ordering::Acquire) {
@@ -275,6 +309,7 @@ impl Drop for Transaction {
     }
 }
 pub(crate) fn stage(path: &Path, before: Arc<Vec<u8>>, after: Arc<Vec<u8>>) -> Result<(), String> {
+    check_current()?;
     if before.len() > 256 * 1024 * 1024 || after.len() > 256 * 1024 * 1024 {
         return Err("Transaction image exceeds 256 MiB".into());
     }
@@ -329,6 +364,7 @@ pub(crate) fn with_reader<T>(
     path: &Path,
     read: impl FnOnce(&mut super::super::mainkey::MainKey) -> Result<T, String>,
 ) -> Result<T, String> {
+    check_current()?;
     // Never put a private image in Db4Engine's cross-worker reader cache.
     let key = path_key(path);
     let cached = READERS.with(|s| s.borrow_mut().remove(&key));
@@ -485,6 +521,11 @@ impl Drop for PublicationPanicGuard {
     }
 }
 fn commit(s: &State) -> Result<(), String> {
+    // Avoid writing a doomed transaction journal after concurrent imports.
+    // The authoritative check remains under MUTATIONS below.
+    if EPOCH.load(Ordering::Acquire) != s.base_epoch {
+        return Err(CONFLICT.into());
+    }
     if s.images.is_empty() && s.archives.is_empty() {
         return Ok(());
     }
@@ -492,7 +533,7 @@ fn commit(s: &State) -> Result<(), String> {
     fault_point("prepared")?;
     let _mutation = crate::execution::lock(&MUTATIONS)?;
     // Also covers newly added links (phantoms) discovered by arbitrary native KS SQL.
-    // A bounded retry reruns the complete script against the new committed state.
+    // Retry reruns the complete script against the new committed state.
     if EPOCH.load(Ordering::Acquire) != s.base_epoch {
         return Err(CONFLICT.into());
     }
@@ -503,8 +544,8 @@ fn commit(s: &State) -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     for e in &entries {
         match &e.before {
-            Some(b) if !matches_image(&e.path, b)? => return Err(CONFLICT.into()),
-            None if e.path.exists() => return Err(CONFLICT.into()),
+            Some(b) if !matches_image(&e.path, b)? => return Err(EXTERNAL_CONFLICT.into()),
+            None if e.path.exists() => return Err(EXTERNAL_CONFLICT.into()),
             _ => {}
         }
     }

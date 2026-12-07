@@ -60,6 +60,10 @@ const FIELDS: [(&str, &str, usize, usize); 11] = [
     ("log_retention_days", "Хранить ZIP-архивы логов, дней (0 — бессрочно)", 0, 3650),
 ];
 impl Settings {
+    /// Active connections retain their configured limit. An additional bounded
+    /// window reads headers / waits for admission without buffering request bodies.
+    pub(crate) fn socket_limit(&self) -> usize { self.connections * 2 + 4 }
+
     fn values(&self) -> [String; 11] {
         [
             self.connections.to_string(),

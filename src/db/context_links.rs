@@ -28,42 +28,99 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
     pub(super) fn resolve_sql_links(
         &self, scope: u32, area: &super::super::schema::Area, predicate: &P,
     ) -> Result<(P, bool), String> {
+        let restriction = self.sql_link_restriction(scope, area, predicate)?;
+        self.resolve_sql_links_in(scope, area, predicate, restriction.as_deref())
+    }
+
+    // A section index can contain most of a court's cases. Do not resolve its
+    // complete historical membership before an independent exact lookup of a
+    // single case. Keep native LIKE/OR/NOT planning unchanged: its choice of
+    // index vs record comparison can depend on the number of candidates.
+    fn sql_link_restriction(
+        &self, scope: u32, area: &super::super::schema::Area, predicate: &P,
+    ) -> Result<Option<Vec<u32>>, String> {
+        fn terms<'a>(p: &'a P, out: &mut Vec<&'a P>) -> bool {
+            match p {
+                P::And(a, b) => terms(a, out) && terms(b, out),
+                P::Or(..) | P::Not(..) | P::Text { like: true, .. } => false,
+                _ => { out.push(p); true }
+            }
+        }
+        let mut parts = Vec::new();
+        if !terms(predicate, &mut parts) || !parts.iter().any(|p| historical_section(p, area)) {
+            return Ok(None);
+        }
+        let driver = parts.into_iter().filter(|p| match p {
+            P::Oid(_) | P::None => true,
+            P::Set { attribute: None, ids } => ids.len() <= 64,
+            P::OidRange { lower, upper } => upper.saturating_sub(*lower) <= 64,
+            P::Text { attribute, kind: 2, like: false, .. } =>
+                area.fields.get(attribute).is_some_and(|f| f.flags & 1 != 0),
+            _ => false,
+        }).min_by_key(|p| p.index_cost());
+        let Some(driver) = driver else { return Ok(None) };
+        let ids = if let Some(ids) = driver.oid_candidates() { ids }
+            else { match self.indexed_query(scope, area.id, driver, None) {
+                Ok(ids) => ids,
+                // Candidate discovery is optional. A broad independent term
+                // must not add a limit error to a narrow combined query.
+                Err(e) if e.contains("limit") => return Ok(None),
+                Err(e) => return Err(e),
+            } };
+        // Large selections use the existing complete, reusable membership cache.
+        Ok((ids.len() <= 64).then_some(ids))
+    }
+
+    fn resolve_sql_links_in(
+        &self, scope: u32, area: &super::super::schema::Area, predicate: &P,
+        restriction: Option<&[u32]>,
+    ) -> Result<(P, bool), String> {
         match predicate {
             P::And(a, b) | P::Or(a, b) => {
-                let (a, aa) = self.resolve_sql_links(scope, area, a)?;
-                let (b, bb) = self.resolve_sql_links(scope, area, b)?;
+                let (a, aa) = self.resolve_sql_links_in(scope, area, a, restriction)?;
+                let (b, bb) = self.resolve_sql_links_in(scope, area, b, restriction)?;
                 Ok((if matches!(predicate, P::And(..)) { P::And(Box::new(a), Box::new(b)) }
                     else { P::Or(Box::new(a), Box::new(b)) }, aa || bb))
             }
             // Native NOT/NOT IN are record predicates; double negation restores
             // the positive index path. Do not complement the historical set.
             P::Not(inner) => match inner.as_ref() {
-                P::Not(positive) => self.resolve_sql_links(scope, area, positive),
+                P::Not(positive) => self.resolve_sql_links_in(scope, area, positive, restriction),
                 _ => Ok((predicate.clone(), false)),
             },
             P::Link { attribute, .. } | P::Set { attribute: Some(attribute), .. }
                 // DB4's standard section field is attribute 2 referencing area
                 // 5. This is schema metadata, not a court/OID or form-name test.
                 // Other link fields mask older copies even when now empty.
-                if *attribute == 2 && area.fields.get(attribute)
-                    .is_some_and(|f| f.kind == 5 && f.reference == 5 && f.flags & 1 != 0) => {
-                let ids = self.sql_link_ids(scope, area.id, *attribute, predicate)?;
+                if historical_section(predicate, area) => {
+                let ids = self.sql_link_ids(scope, area.id, *attribute, predicate, restriction)?;
                 Ok((P::Set { attribute: None, ids }, true))
             }
             _ => Ok((predicate.clone(), false)),
         }
     }
 
-    fn sql_link_ids(&self, scope: u32, area: u16, attribute: u16, predicate: &P) -> Result<Arc<Vec<u32>>, String> {
+    fn sql_link_ids(&self, scope: u32, area: u16, attribute: u16, predicate: &P, restriction: Option<&[u32]>) -> Result<Arc<Vec<u32>>, String> {
         let key = (scope, area, format!("{predicate:?}"));
-        if let Some(ids) = self.sql_links.borrow().entries.get(&key) { return Ok(ids.clone()); }
+        if let Some(ids) = self.sql_links.borrow().entries.get(&key) {
+            return Ok(match restriction {
+                Some(selected) => Arc::new(selected.iter().copied().filter(|id| ids.binary_search(id).is_ok()).collect()),
+                None => ids.clone(),
+            });
+        }
+        if restriction.is_some_and(|ids| ids.is_empty()) { return Ok(Arc::new(Vec::new())); }
+        let restricted = restriction.map(|ids| P::And(
+            Box::new(P::Set { attribute: None, ids: Arc::new(ids.to_vec()) }),
+            Box::new(predicate.clone()),
+        ));
+        let lookup = restricted.as_ref().unwrap_or(predicate);
         let mut pending = BTreeSet::new();
         let mut by_mount = BTreeMap::new();
         for mount in self.mounts(scope)? {
             crate::execution::check()?;
-            let ids = match self.engine.indexed_volume(&mount.key, area, predicate)? {
+            let ids = match self.engine.indexed_volume(&mount.key, area, lookup)? {
                 Some(ids) => ids,
-                None => self.extra.indexed_volume(&mount.key, area, predicate)?.unwrap_or_default(),
+                None => self.extra.indexed_volume(&mount.key, area, lookup)?.unwrap_or_default(),
             };
             pending.extend(ids.iter().copied());
             by_mount.insert(mount.volume.id, ids);
@@ -107,7 +164,17 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         }
         matched.sort_unstable();
         let ids = Arc::new(matched);
-        self.sql_links.borrow_mut().insert(key, ids.clone());
+        // Partial membership must never poison a later unrestricted query.
+        if restriction.is_none() { self.sql_links.borrow_mut().insert(key, ids.clone()); }
         Ok(ids)
+    }
+}
+
+fn historical_section(predicate: &P, area: &super::super::schema::Area) -> bool {
+    match predicate {
+        P::Link { attribute, .. } | P::Set { attribute: Some(attribute), .. } =>
+            *attribute == 2 && area.fields.get(attribute)
+                .is_some_and(|f| f.kind == 5 && f.reference == 5 && f.flags & 1 != 0),
+        _ => false,
     }
 }

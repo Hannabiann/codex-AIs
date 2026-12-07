@@ -653,9 +653,13 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         {
             return Ok(None);
         }
+        let projection_profile = std::env::var_os("KODEKS_PROFILE").is_some_and(|v| v == "1")
+            .then(std::time::Instant::now);
+        let projection_elapsed = || projection_profile.map_or(0, |start| start.elapsed().as_micros());
         let descending = q.order[0].1;
         q.order.clear();
         let ids = self.query_select(scope, &q)?;
+        let filtered_us = projection_elapsed();
         let mut groups = BTreeMap::<u32, (std::collections::BTreeSet<u32>, &Mount)>::new();
         let mut pending = ids
             .iter()
@@ -684,6 +688,7 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
                 }
             }
         }
+        let grouped_us = projection_elapsed();
         let mut values = BTreeMap::<u32, Vec<String>>::new();
         for (_, (oids, mount)) in groups {
             if !mount
@@ -694,9 +699,11 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
             {
                 continue;
             }
-            let path = super::script_volume_path(&self.root, &mount.key);
-            let indexed =
-                super::mainkey::MainKey::open(&path)?.indexed_strings(area.id, field.id, &oids)?;
+            let indexed = match self.engine.indexed_strings(&mount.key, area.id, field.id, &oids)? {
+                Some(values) => values,
+                None => self.extra.indexed_strings(&mount.key, area.id, field.id, &oids)?
+                    .ok_or("projection mount missing")?,
+            };
             for (oid, raw) in indexed {
                 let data = if raw.len() > 1 {
                     // Index order differs from repeated field storage order.
@@ -716,27 +723,33 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
                 values.insert(oid, data);
             }
         }
+        let projected_us = projection_elapsed();
         // The generic ORDER BY groups numeric values before malformed text.
         // Fall back for such legacy data instead of mixing numeric and lexical
         // comparisons in a non-transitive comparator.
-        if values
-            .values()
-            .filter_map(|v| v.first())
-            .any(|v| crate::ks::sql::numeric_sort_key(v).is_none())
-        {
-            return Ok(None);
+        // Parse each key once. Looking up both OIDs in a BTreeMap and parsing
+        // their strings in every comparison dominated large ORDER BY queries.
+        // Stable sorting preserves source order for equal numeric keys; absent
+        // fields stay last in either direction. Cells retain their exact text.
+        let mut keyed = Vec::with_capacity(ids.len());
+        for (position, oid) in ids.into_iter().enumerate() {
+            if position % 1024 == 0 { crate::execution::check()?; }
+            let key = match values.get(&oid).and_then(|v| v.first()) {
+                Some(value) => match crate::ks::sql::numeric_sort_key(value) {
+                    Some(key) => Some(key),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
+            keyed.push((oid, key));
         }
-        let mut ids = ids;
-        ids.sort_by(|a, b| {
-            let av = values.get(a).and_then(|v| v.first());
-            let bv = values.get(b).and_then(|v| v.first());
-            match (av, bv) {
+        keyed.sort_by(|(_, a), (_, b)| {
+            match (a, b) {
                 (None, None) => std::cmp::Ordering::Equal,
                 (None, _) => std::cmp::Ordering::Greater,
                 (_, None) => std::cmp::Ordering::Less,
                 (Some(a), Some(b)) => {
-                    let c = crate::ks::sql::numeric_sort_key(a)
-                        .cmp(&crate::ks::sql::numeric_sort_key(b));
+                    let c = a.cmp(b);
                     if descending {
                         c.reverse()
                     } else {
@@ -745,10 +758,15 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
                 }
             }
         });
+        let ids: Vec<_> = keyed.into_iter().map(|(oid, _)| oid).collect();
+        let sorted_us = projection_elapsed();
         let cells = ids
             .iter()
             .map(|id| vec![ColumnValues::Strings(values.remove(id).unwrap_or_default())])
             .collect();
+        if projection_profile.is_some() {
+            eprintln!("SQL numeric projection: area={}, attr={}, rows={}, filter_us={filtered_us}, locate_us={}, project_us={}, sort_us={}, cells_us={}", area.id, field.id, ids.len(), grouped_us-filtered_us, projected_us-grouped_us, sorted_us-projected_us, projection_elapsed()-sorted_us);
+        }
         Ok(Some(QueryData {
             area: Some(area.id),
             oids: ids,

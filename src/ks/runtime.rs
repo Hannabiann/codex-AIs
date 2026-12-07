@@ -90,6 +90,8 @@ mod xml_ole;
 mod hashed_data;
 #[path = "bras_export.rs"]
 mod bras_export;
+#[path = "shell_stream.rs"]
+mod shell_stream;
 #[path = "xml_sax.rs"]
 pub(crate) mod xml_sax;
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
@@ -306,9 +308,9 @@ enum Value {
     RegistryMethod(u32, String),
     DirStat(super::file_list::Entry),
     File(Rc<file_access::ReadFile>),
-    // Original KS createPath walks existing parents above the configured root.
+    // KS probes parent paths and configured exchange directories outside the root.
     // This is only a directory probe, never a handle for listing or reading them.
-    AncestorDirectory(std::path::PathBuf),
+    DirectoryProbe(std::path::PathBuf),
     FileMethod(Rc<file_access::ReadFile>, String),
     FilePath(Arc<super::shared_cell::Cell<String>>),
     PathMethod(Arc<super::shared_cell::Cell<String>>, String),
@@ -406,7 +408,7 @@ impl Value {
             Self::DirStat(e) => e.name.clone(),
             Self::File(p) => p.path.to_string_lossy().into_owned(),
             Self::LogFile(p) => p.name.clone(),
-            Self::AncestorDirectory(p) => p.to_string_lossy().into_owned(),
+            Self::DirectoryProbe(p) => p.to_string_lossy().into_owned(),
             Self::FilePath(s) => super::path::file_path_text(&s.borrow()),
             Self::Null => "".into(),
             Self::Array(_) | Self::Arguments(_) => String::new(),
@@ -418,7 +420,10 @@ impl Value {
             Self::Bool(b) => if *b { "True" } else { "False" }.into(),
             Self::Number(Number::Integer(n)) => n.to_string(),
             Self::Number(Number::Real(n)) => native_number_text(*n),
-            Self::Decimal(n) => n.text(),
+            Self::Decimal(n) => n.ks_text(),
+            Self::ApiException(102, _) => "Unknown error".into(),
+            Self::ApiException(7010, _) => "Unknown method".into(),
+            Self::ApiException(7002, _) => "Type mismatch".into(),
             Self::ApiException(7075, s) => format!("OLE-automation error. {s}"),
             Self::String(s) => s.to_string(),
             Self::ScriptException(s) | Self::ApiException(_, s) => s.clone(),
@@ -566,6 +571,7 @@ pub struct Runtime<'a> {
     call_arguments: Vec<(Rc<Function>, Rc<CallArguments>)>,
     query: Option<Query<'a>>,
     pub scheduler: super::scheduler::Scheduler,
+    scheduled_job: Option<Object>,
     http_replica: bool,
     replica_startup: bool,
     replica_signals: HashMap<String, std::sync::Weak<super::signal::Signal>>,
@@ -654,6 +660,7 @@ impl<'a> Runtime<'a> {
             call_arguments: Vec::new(),
             query: None,
             scheduler: Default::default(),
+            scheduled_job: None,
             http_replica: false,
             replica_startup: false,
             replica_signals: HashMap::new(),
@@ -1342,6 +1349,12 @@ impl<'a> Runtime<'a> {
             _ => Err("invalid control flow in document".into()),
         }
     }
+    fn synchronized_lock(&self) -> Result<super::mutex::NamedMutex, Fault> {
+        let name = format!("codex-KS-synchronized:{}", self.data_root.as_deref().unwrap_or(""));
+        let lock = super::mutex::NamedMutex::new(&name)?;
+        lock.acquire(None)?;
+        Ok(lock)
+    }
     fn tick(&mut self) -> Result<(), Fault> {
         self.steps = self.steps.saturating_add(1);
         if self.steps & 255 == 0 {
@@ -1507,10 +1520,10 @@ impl<'a> Runtime<'a> {
             }
         }
         let value: Result<Value, Fault> = match n {
-            "Shell" => Ok(Value::Object(Rc::new(RefCell::new(HashMap::from([(
-                "Execute".into(),
-                Value::Native("attachment.shell".into()),
-            )]))))),
+            "Shell" => Ok(Value::Object(Rc::new(RefCell::new(HashMap::from([
+                ("Execute".into(), Value::Native("attachment.shell".into())),
+                ("ExecuteStart".into(), Value::Native("shell.stream".into())),
+            ]))))),
             "RegistryRoot" => Err(format!("{n}: host binding not configured").into()),
             "DriverManager" => Ok(Value::Host(super::host::Handle::Manager)),
             "null" | "undefined" => Ok(Value::Null),
@@ -1563,6 +1576,7 @@ impl<'a> Runtime<'a> {
             | "Boolean"
             | "InetConnection"
             | "toLog"
+            | "Sleep"
             | "MkDir"
             | "RmDir"
             | "Unlink"
@@ -1691,12 +1705,7 @@ impl<'a> Runtime<'a> {
                 // Several KS executors share the registry. In particular, the
                 // native incoming-number allocator protects a read/set pair
                 // with synchronized. A per-runtime lock would lose increments.
-                let name = format!(
-                    "codex-KS-synchronized:{}",
-                    self.data_root.as_deref().unwrap_or("")
-                );
-                let mut lock = super::mutex::NamedMutex::new(&name)?;
-                lock.acquire(None)?;
+                let _lock = self.synchronized_lock()?;
                 return self.stmt(inner);
             }
             Stmt::Empty | Stmt::Function(..) => {}
@@ -2371,11 +2380,11 @@ impl<'a> Runtime<'a> {
             )),
             (Value::File(p), "CharSet") => Ok(Value::String(p.charset()?.into())),
             (Value::File(p), _) => Ok(Value::FileMethod(p, key)),
-            (Value::AncestorDirectory(p), "isDirectory") => {
+            (Value::DirectoryProbe(p), "isDirectory") => {
                 Ok(Value::FileMethod(file_access::ReadFile::new(p), key))
             }
-            (Value::AncestorDirectory(_), _) => Err(format!(
-                "File.{key}: ancestor directory supports only existence and isDirectory probes"
+            (Value::DirectoryProbe(_), _) => Err(format!(
+                "File.{key}: directory probe supports only existence and isDirectory checks"
             )
             .into()),
             (Value::FilePath(p), _) => Ok(Value::PathMethod(p, key)),
@@ -2777,7 +2786,7 @@ impl<'a> Runtime<'a> {
     }
     fn member_for_call(&self, base: Value, key: String) -> Result<Value, Fault> {
         match &base {
-            Value::Array(o) if matches!(key.as_str(), "push" | "pop" | "join" | "sort" | "search" | "concat" | "Remove" | "Delete" | "toString") => return Ok(Value::ArrayMethod(o.clone(), key)),
+            Value::Array(o) if matches!(key.as_str(), "push" | "unshift" | "pop" | "join" | "sort" | "search" | "concat" | "Remove" | "Delete" | "toString") => return Ok(Value::ArrayMethod(o.clone(), key)),
             Value::Xml(v) => return xml_ole::member_for_call(v,&key),
             Value::List(v) if matches!(key.as_str(), "AddCondition" | "Add" | "Find" | "AddEmptyCondition" | "Delete" | "IsInArray" | "CRC" | "NumDocByOrder") => return Ok(Value::ListMethod(v.clone(),key)),
             Value::Css(v) if matches!(key.as_str(),"insertRule"|"deleteRule") => return Ok(Value::CssMethod(v.clone(),key)),
@@ -2831,8 +2840,8 @@ impl<'a> Runtime<'a> {
                 && !(op == "+"
                     && (matches!(x, Value::String(_)) || matches!(y, Value::String(_))))
             {
-                let a = decimal::Decimal::parse(&x.text())?;
-                let b = decimal::Decimal::parse(&y.text())?;
+                let a = match &x { Value::Decimal(d) => *d, _ => decimal::Decimal::parse(&x.text())? };
+                let b = match &y { Value::Decimal(d) => *d, _ => decimal::Decimal::parse(&y.text())? };
                 if ["<", ">", "<=", ">=", "==", "!="].contains(&op) {
                     let c = a.cmp(b)?;
                     return Ok(Value::Bool(match op {
@@ -3236,7 +3245,10 @@ impl<'a> Runtime<'a> {
                                     return Err("LongDouble expects one value".into());
                                 }
                                 let value = if let Some(arg) = args.first() {
-                                    self.eval(arg)?.text()
+                                    match self.eval(arg)? {
+                                        Value::Decimal(d) => return Ok(Value::Decimal(d)),
+                                        value => value.text(),
+                                    }
                                 } else {
                                     "0".into()
                                 };
@@ -3479,7 +3491,7 @@ impl<'a> Runtime<'a> {
                         }
                     }
                 }
-                match op.as_str(){"~"=>Ok(Value::integer(!v.arithmetic_number()?.integer().ok_or_else(||Fault::Script(Value::ScriptException("Integer operand required".into())))?)),"!"=>Ok(Value::Bool(!v.truth())),"-"=>Ok(Value::Number(v.arithmetic_number()?.neg())),"+"=>Ok(Value::Number(v.arithmetic_number()?)),"typeof"=>Ok(Value::String(match v{Value::EditDocument(_)|Value::TempDocument(_)=>"Document",Value::ReadStream(_)|Value::TextStream(_)|Value::RichStream(_)|Value::LogFile(_)|Value::File(_)|Value::HttpOutput=>"Stream",Value::Date(_)=>"Date",Value::Database(_)=>"DataBase",Value::Host(super::host::Handle::Rows(_))=>"JDBCResult",Value::Null=>"undefined",Value::ScriptException(_)|Value::ApiException(_,_)=>"Error",Value::FilePath(_)=>"FilePath",Value::String(_)=>"String",Value::Decimal(_)=>"LongDouble",Value::Number(_)=>"number",Value::Bool(_)=>"boolean",Value::Array(_)=>"Array",Value::Arguments(_)=>"Arguments",Value::Document(..)=>"Document",Value::Volume(_,_)=>"Volume",Value::Object(ref o) if matches!(&self.scopes[0].borrow()["this"],Value::Object(g) if Rc::ptr_eq(g,o))=>"BaseVirtualDir",Value::Object(_)=>"Object",Value::Function(..)=>"Function",_=>"Object"}.into())),_=>Err(format!("unsupported KS unary operator {op}").into())}
+                match op.as_str(){"~"=>Ok(Value::integer(!v.arithmetic_number()?.integer().ok_or_else(||Fault::Script(Value::ScriptException("Integer operand required".into())))?)),"!"=>Ok(Value::Bool(!v.truth())),"-"=>Ok(Value::Number(v.arithmetic_number()?.neg())),"+"=>Ok(Value::Number(v.arithmetic_number()?)),"typeof"=>Ok(Value::String(match v{Value::EditDocument(_)|Value::TempDocument(_)=>"Document",Value::WritableField(f)=>document_fields::field_type_name(f.kind()?),Value::StoredField(f)=>document_fields::field_type_name(f.data().wire_type),Value::RichField(_)|Value::TextField(_)=>"TextFld",Value::ReadStream(_)|Value::TextStream(_)|Value::RichStream(_)|Value::LogFile(_)|Value::File(_)|Value::HttpOutput=>"Stream",Value::Date(_)=>"Date",Value::Database(_)=>"DataBase",Value::Host(super::host::Handle::Rows(_))=>"JDBCResult",Value::Null=>"undefined",Value::ScriptException(_)|Value::ApiException(_,_)=>"Error",Value::FilePath(_)=>"FilePath",Value::String(_)=>"String",Value::Decimal(_)=>"LongDouble",Value::Number(_)=>"number",Value::Bool(_)=>"boolean",Value::Array(_)=>"Array",Value::Arguments(_)=>"Arguments",Value::Document(..)=>"Document",Value::Volume(_,_)=>"Volume",Value::Object(ref o) if matches!(&self.scopes[0].borrow()["this"],Value::Object(g) if Rc::ptr_eq(g,o))=>"BaseVirtualDir",Value::Object(_)=>"Object",Value::Function(..)=>"Function",_=>"Object"}.into())),_=>Err(format!("unsupported KS unary operator {op}").into())}
             }
             Expr::Binary(op, a, b) => {
                 if op == "=" || matches!(op.as_str(), "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | ">>>=") {
@@ -4335,6 +4347,35 @@ impl<'a> Runtime<'a> {
                 let len = map.get("length").unwrap().number()? as usize;
                 match name.as_str() {
                     "toString" if values.is_empty() => Ok(Value::Null),
+                    "unshift" => {
+                        let count = values.len();
+                        let next = len.checked_add(count)
+                            .filter(|n| *n <= u32::MAX as usize)
+                            .ok_or("KS array index overflow")?;
+                        if count != 0 {
+                            map.try_reserve(count)
+                                .map_err(|e| format!("Array.unshift allocation: {e}"))?;
+                            // Move only present indices, preserving holes and
+                            // avoiding a scan of a potentially sparse length.
+                            let mut indices = map.keys()
+                                .filter_map(|key| array_index(key, len))
+                                .collect::<Vec<_>>();
+                            indices.sort_unstable_by(|a, b| b.cmp(a));
+                            self.numeric_arrays.invalidate(&o);
+                            for index in indices {
+                                self.tick()?;
+                                let value = map.remove(&index.to_string()).unwrap();
+                                map.insert((index + count).to_string(), value);
+                            }
+                            // Native KS prepends arguments successively:
+                            // [3,4].unshift(1,2) produces [2,1,3,4].
+                            for (index, value) in values.iter().rev().cloned().enumerate() {
+                                map.insert(index.to_string(), value);
+                            }
+                            map.insert("length".into(), Value::numeric(next as f64));
+                        }
+                        Ok(Value::numeric(next as f64))
+                    }
                     "push" => {
                         let next = len
                             .checked_add(values.len())
@@ -4623,7 +4664,7 @@ impl<'a> Runtime<'a> {
             }
             Value::DecimalMethod(d, method) => {
                 let text = if method == "toString" && values.is_empty() {
-                    d.text()
+                    d.ks_text()
                 } else if method == "toFormattedString" && values.len() <= 4 {
                     // Native 006d3b10 -> 006d52c0: precision, explicit plus,
                     // buffer size, and decimal point even for precision zero.
@@ -5207,9 +5248,7 @@ impl<'a> Runtime<'a> {
                     let syntax=e.strip_prefix("CONTAINS syntax (").and_then(|s| s.split_once(')'))
                         .and_then(|(code, text)|code.parse::<u32>().ok().filter(|c|(720..=728).contains(c)).map(|c|(c,text.strip_prefix(':').unwrap_or(text))));
                     if let Some((code,text))=syntax {
-                        Fault::Script(Value::Object(Rc::new(RefCell::new(HashMap::from([
-                            ("Code".into(),Value::numeric(code as f64)),("errText".into(),Value::String(text.into())),
-                        ])))))
+                        Fault::api(code, text)
                     } else {Fault::Host(e)}
                 })?;
                 drop(database);
@@ -5587,6 +5626,22 @@ impl<'a> Runtime<'a> {
                 "__codex_ExchangeAck" => self.exchange_network_ack(&values),
                 "replaceBkmarkCharsInRTF" => self.replace_rtf_bookmarks(&values),
                 "attachment.shell" => self.attachment_shell(&values),
+                "shell.stream" => self.shell_stream(&values),
+                "Sleep" => {
+                    let [Value::Number(Number::Integer(seconds))] = values.as_slice() else {
+                        return Err(Fault::api(7002, "Type mismatch"));
+                    };
+                    let seconds = u64::try_from(*seconds).map_err(|_| Fault::api(7002, "Type mismatch"))?;
+                    let deadline = std::time::Instant::now().checked_add(std::time::Duration::from_secs(seconds))
+                        .ok_or_else(|| Fault::api(7002, "Type mismatch"))?;
+                    loop {
+                        crate::execution::check()?;
+                        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() { break; }
+                        std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+                    }
+                    Ok(Value::Null)
+                }
                 n if n.starts_with("report.collection.") => self.report_collection_call(n.trim_start_matches("report.collection."),receiver.ok_or("Report receiver missing")?,&values),
                 "report.text.set_fonts" => self.report_set_font_attributes(receiver, &values),
                 "MkDir" | "Unlink" | "RmDir" => self.log_path_operation(&n, &values),
@@ -5986,7 +6041,7 @@ impl<'a> Runtime<'a> {
                     if self.replica_startup {
                         return Ok(Value::Bool(true));
                     }
-                    if self.http_replica {
+                    if self.http_replica && !self.scheduled_request {
                         return Err("This KS action requires the catalog owner executor".into());
                     }
                     if values.is_empty() || values.len() > 2 {
@@ -6097,6 +6152,13 @@ impl<'a> Runtime<'a> {
         receiver: Option<Value>,
         _label: String,
     ) -> Result<Value, Fault> {
+        // Retain the exact native job for fatal-fault reporting, without
+        // changing another executor's explicitly joined job or its signals.
+        if self.scheduled_request && _label == "_executeJob" {
+            if let Some(Value::Object(job)) = &receiver {
+                self.scheduled_job = Some(job.clone());
+            }
+        }
         // Keep the caller's arguments available for error diagnostics without
         // cloning the vector on every call. Only registry argument rewriting
         // needs an owned vector before binding the function parameters.

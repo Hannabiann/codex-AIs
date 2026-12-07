@@ -72,6 +72,7 @@ pub struct Statement {
     closed: bool,
     result: Option<Arc<SnapshotCell<Rows>>>,
     bound_list: Option<BoundList>,
+    execution_error: Option<String>,
 }
 #[derive(Clone,Debug)]
 pub struct BoundList { pub scope:u32, pub area:u16, pub ids:std::sync::Arc<Vec<u32>> }
@@ -226,6 +227,18 @@ pub enum ColumnValues {
     Decimals(Vec<[u8; 34]>),
     StreamRef { oid: u32, field: u16, kind: u16, present: bool },
 }
+impl ColumnValues {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Strings(v) => v.is_empty(),
+            Self::Links(v) => v.is_empty(),
+            Self::Dates(v) | Self::Timestamps(v) => v.is_empty(),
+            Self::Decimals(v) => v.is_empty(),
+            Self::StreamRef { present, .. } => !present,
+            Self::Identity | Self::IdentityOid(_) => false,
+        }
+    }
+}
 pub type ScriptQuery = super::sql::Select;
 
 // Preserve catchable, verified native API errors without treating unknown
@@ -376,7 +389,7 @@ impl Handle {
                             [Arg::List(list)] if list.scope==c.borrow().scope=>Some(list.clone()),
                             _=>return Err("SQL list belongs to a different database or has invalid arguments".into()),
                         };
-                        script_query(sql)?;
+                        let execution_error = super::sql_errors::prepare(sql, database, c.borrow().scope)?;
                         return Ok(V::Handle(Self::Statement(Arc::new(SnapshotCell::new(
                             Statement {
                                 connection: c.clone(),
@@ -384,6 +397,7 @@ impl Handle {
                                 closed: false,
                                 result: None,
                                 bound_list,
+                                execution_error,
                             },
                         )))));
                     }
@@ -403,6 +417,7 @@ impl Handle {
                 }
                 match method {
                     "execute" | "executeQuery" => {
+                        if let Some(error) = &s.execution_error { return Err(error.clone()); }
                         let scope = s.connection.borrow().scope;
                         let lazy = if s.bound_list.is_none() {
                             database.map(|host| host.object_cursor(scope, &s.sql)).transpose()?.flatten()
@@ -414,7 +429,7 @@ impl Handle {
                             fulltext,
                         } = if let Some(cursor) = &lazy {
                             QueryData { area: Some(cursor.area), ..Default::default() }
-                        } else { query(scope, &s.sql)? };
+                        } else { query(scope, &s.sql).map_err(|e| super::sql_errors::execution_error(e, &s.sql))? };
                         let mut projection = script_query(&s.sql)?.projection;
                         if projection.0 == [Column::All] {
                             let host = database.ok_or("SELECT * requires a database schema")?;
@@ -461,6 +476,11 @@ impl Handle {
                 }
             }
             Self::Rows(r) => {
+                // Native JDBCResult has no getTimestamp method. Dates and
+                // timestamps are read with getDate; reject before touching rows.
+                if method == "getTimestamp" {
+                    return Err(api_error(7010, "Object doesn't have '' method"));
+                }
                 let mut r = r.borrow_mut();
                 let connection = r.connection.borrow();
                 // Native retains the result's positions and OIDs after a
@@ -563,37 +583,39 @@ impl Handle {
                             })
                             .unwrap_or(V::Null))
                     }
-                    "getDate" | "_getDate" | "getTimestamp" | "getLongDouble"
-                    | "_getLongDouble" => {
-                        let Some(col) = r.projection.index(args)? else {
-                            return Ok(V::Null);
-                        };
-                        if r.oid_at(r.position)?.is_none() {
-                            return Ok(V::Null);
+                    "getDate" | "_getDate" | "getLongDouble" | "_getLongDouble" => {
+                        let Some(col) = r.projection.index(args)? else { return Ok(V::Null); };
+                        let Some(oid) = r.oid_at(r.position)? else { return Ok(V::Null); };
+                        let array = method.starts_with('_');
+                        let date = method.ends_with("Date");
+                        let conversion = || super::sql_values::conversion(if date { "Date" } else { "Long double" });
+                        if !matches!(r.projection.0[col], Column::Field(_)) {
+                            if array { return Ok(V::Null); }
+                            let number = match r.projection.0[col] {
+                                Column::Oid if !date => match r.cell(col) {
+                                    Some(ColumnValues::IdentityOid(id)) => *id,
+                                    _ => oid,
+                                },
+                                Column::FreeTextRank if !date => r.fulltext.ranks.get(&oid).copied().unwrap_or(0),
+                                _ => return Err(conversion()),
+                            };
+                            return Ok(V::Decimal(super::sql_values::decimal(&number.to_string())?));
                         }
                         let cell = r.cell(col).ok_or("SQL typed column missing")?;
+                        if cell.is_empty() { return Ok(V::Null); }
                         Ok(match cell {
-                            ColumnValues::Dates(values) | ColumnValues::Timestamps(values)
-                                if method.contains("Date") || method == "getTimestamp" =>
-                            {
-                                if values.is_empty() {
-                                    V::Null
-                                } else if method.starts_with('_') {
-                                    V::DateArray(values.clone())
-                                } else {
-                                    V::Date(if method == "getDate" { *values.last().unwrap() } else { values[0] })
-                                }
+                            ColumnValues::Dates(v) | ColumnValues::Timestamps(v) if date => {
+                                if array { V::DateArray(v.clone()) } else { V::Date(*v.last().unwrap()) }
                             }
-                            ColumnValues::Decimals(values) if method.contains("LongDouble") => {
-                                if values.is_empty() {
-                                    V::Null
-                                } else if method.starts_with('_') {
-                                    V::DecimalArray(values.clone())
-                                } else {
-                                    V::Decimal(values[0])
-                                }
+                            ColumnValues::Decimals(v) if !date => {
+                                if array { V::DecimalArray(v.clone()) } else { V::Decimal(v[0]) }
                             }
-                            _ => return Err(format!("SQL {method} column type mismatch")),
+                            _ if array => V::Null,
+                            ColumnValues::Links(v) if !date =>
+                                V::Decimal(super::sql_values::decimal(&v.last().unwrap().to_string())?),
+                            ColumnValues::Strings(v) if !date =>
+                                V::Decimal(super::sql_values::decimal(v.last().unwrap())?),
+                            _ => return Err(conversion()),
                         })
                     }
                     "getString" | "_getString" => {
@@ -604,6 +626,7 @@ impl Handle {
                         let Some(col) = col else {
                             return Ok(V::Null);
                         };
+                        if r.oid_at(r.position)?.is_none() { return Ok(V::Null); }
                         if !matches!(r.projection.0[col], Column::Field(_)) {
                             if r.projection.0[col] == Column::Oid {
                                 let oid = r.oid_at(r.position)?.map(|oid| {
@@ -615,7 +638,8 @@ impl Handle {
                                     _ => V::Null,
                                 });
                             }
-                            return Err("getString requires a string field column".into());
+                            if method == "_getString" { return Ok(V::Null); }
+                            return Err(super::sql_values::conversion("String"));
                         }
                         if r.oid_at(r.position)?.is_none() {
                             return Ok(V::Null);
@@ -631,19 +655,19 @@ impl Handle {
                                 converted = v.iter().map(u32::to_string).collect::<Vec<_>>();
                                 &converted
                             }
-                            ColumnValues::Dates(v) | ColumnValues::Timestamps(v) => {
-                                let timestamp = matches!(cell, ColumnValues::Timestamps(_));
-                                if timestamp && method == "_getString" { return Ok(V::Null); }
+                            ColumnValues::Dates(v) => {
+                                if method == "_getString" || v.is_empty() { return Ok(V::Null); }
+                                return Err(api_error(668,
+                                    "Ошибка выполнения SQL 22018 \nНевозможное преобразование: String"));
+                            }
+                            ColumnValues::Timestamps(v) => {
+                                if method == "_getString" { return Ok(V::Null); }
                                 converted = v
                                     .iter()
                                     .map(|&millis| {
                                         let p = super::date::Date { millis }.parts();
-                                        if timestamp {
-                                            format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:02}",
-                                                p[0], p[1] + 1, p[2], p[3], p[4], p[5], p[6] / 10)
-                                        } else {
-                                            format!("{:02}.{:02}.{:04}", p[2], p[1] + 1, p[0])
-                                        }
+                                        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:02}",
+                                            p[0], p[1] + 1, p[2], p[3], p[4], p[5], p[6] / 10)
                                     })
                                     .collect::<Vec<_>>();
                                 &converted
@@ -704,83 +728,30 @@ impl Handle {
                         })
                     }
                     "getInt" | "_getInt" => {
-                        let Some(col) = r.projection.index(args)? else {
-                            return Err(format!(
-                                "projection has column 1..{} only",
-                                r.projection.0.len()
-                            ));
-                        };
-                        if matches!(method, "getInt" | "_getInt")
-                            && r.projection.0[col] == Column::Object
-                        {
-                            return Err(format!("{method} requires an OID projection"));
-                        }
-                        // Native 007d2a30 returns no array outside a row.
-                        if method == "_getInt"
-                            && (r.oid_at(r.position)?.is_none())
-                        {
-                            return Ok(V::Null);
-                        }
-                        if r.position < 0 {
-                            return Err("cursor before first row".into());
-                        }
-                        let mut oid = r.oid_at(r.position)?.ok_or("cursor not on a row")?;
-                        if let Some(ColumnValues::IdentityOid(joined)) = r.cell(col) {
-                            oid = *joined;
-                        }
+                        let Some(col) = r.projection.index(args)? else { return Ok(V::Null); };
+                        let Some(mut oid) = r.oid_at(r.position)? else { return Ok(V::Null); };
+                        if let Some(ColumnValues::IdentityOid(joined)) = r.cell(col) { oid = *joined; }
+                        let array = method == "_getInt";
+                        let conversion = || super::sql_values::conversion("Number");
                         if matches!(r.projection.0[col], Column::Field(_)) {
                             let cell = r.cell(col).ok_or("SQL result column data missing")?;
-                            let values = match cell {
-                                ColumnValues::Links(values) => values.clone(),
-                                ColumnValues::Strings(values) => values
-                                    .iter()
-                                    .map(|s| {
-                                        s.trim().parse::<i32>().map(|n| n as u32).map_err(|_| {
-                                            "SQL integer conversion failed".to_string()
-                                        })
-                                    })
-                                    .collect::<Result<Vec<_>, _>>()?,
-                                _ => {
-                                    return Err(format!(
-                                        "{method} requires an OID or convertible field"
-                                    ))
-                                }
-                            };
-                            return Ok(if method == "_getInt" {
-                                if values.is_empty() {
-                                    V::Null
-                                } else {
-                                    V::IntArray(values.iter().map(|n| *n as i32).collect())
-                                }
-                            } else {
-                                // Scalar access uses the final stored occurrence,
-                                // like getString. _getInt preserves every value in
-                                // storage order. Native bankruptcy reports rely on
-                                // this when an act has several "Основание" links.
-                                values
-                                    .last()
-                                    .map(|n| V::Number(*n as f64))
-                                    .unwrap_or(V::Null)
+                            if cell.is_empty() { return Ok(V::Null); }
+                            return Ok(match cell {
+                                ColumnValues::Links(v) if array => V::IntArray(v.iter().map(|n| *n as i32).collect()),
+                                ColumnValues::Links(v) => V::Number(*v.last().unwrap() as f64),
+                                _ if array => V::Null,
+                                ColumnValues::Strings(v) => V::Number(super::sql_values::integer(v.last().unwrap()) as f64),
+                                _ => return Err(conversion()),
                             });
                         }
-                        if method == "_getInt" {
-                            // Native 007bfc60 / 007bcff9: array of signed ints.
-                            // SELECT OID has one value per row. General field
-                            // projections/multivalued SQL are not implemented.
-                            return Ok(V::IntArray(vec![oid as i32]));
+                        if r.projection.0[col] == Column::Oid {
+                            return Ok(if array { V::IntArray(vec![oid as i32]) } else { V::Number(oid as f64) });
                         }
-                        Ok(match &r.projection.0[col] {
-                            Column::Object => V::Object(oid, r.connection.borrow().scope),
-                            Column::Oid => V::Number(oid as f64),
-                            Column::FreeTextRank => {
-                                V::Number(r.fulltext.ranks.get(&oid).copied().unwrap_or(0) as f64)
-                            }
-                            Column::Field(_) | Column::Annotation | Column::All => {
-                                return Err(
-                                    "getObject for field projections is not implemented".into()
-                                )
-                            }
-                        })
+                        if array { return Ok(V::Null); }
+                        if r.projection.0[col] == Column::FreeTextRank {
+                            return Ok(V::Number(r.fulltext.ranks.get(&oid).copied().unwrap_or(0) as f64));
+                        }
+                        Err(conversion())
                     }
                     "_getEstimatedSize" if args.is_empty() => Ok(V::Number(
                         r.lazy.as_ref().map_or(r.oids.len(), |c| c.estimated) as f64,

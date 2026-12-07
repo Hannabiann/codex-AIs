@@ -302,6 +302,15 @@ impl Runtime<'_> {
 
     pub(super) fn open_file(&self, name: &str, create: bool) -> Result<Value, Fault> {
         let root = self.file_root()?;
+        if let Some(path) = self.bras_file_path(name, create)? {
+            if create {
+                let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
+                    .open(&path).map_err(|e| script_io("BRAS", &path, e))?;
+                return Ok(Value::LogFile(WriteFile::new(name, file)));
+            }
+            std::fs::metadata(&path).map_err(|e| script_io("BRAS", &path, e))?;
+            return Ok(Value::File(ReadFile::new(path)));
+        }
         if let Some(path) = self.exchange_path(name, create)? {
             if create {
                 let file=std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
@@ -383,8 +392,12 @@ impl Runtime<'_> {
             .canonicalize()
             .map_err(|e| script_io("File", &path, e))?;
         if !path.starts_with(&root) {
-            if root.starts_with(&path) && path.is_dir() {
-                return Ok(Value::AncestorDirectory(path));
+            // Settings forms probe existing exchange directories before a
+            // transfer has acquired its file-access scope. A metadata-only
+            // handle allows existence/isDirectory checks, but cannot list,
+            // read or write anything in that directory.
+            if path.is_dir() {
+                return Ok(Value::DirectoryProbe(path));
             }
             return Err(Fault::Script(Value::String(format!(
                 "File outside data root: resolved={}, root={}",
@@ -408,6 +421,13 @@ impl Runtime<'_> {
         }
         let name = value.text();
         let root = self.file_root()?;
+        if let Some(path) = self.bras_file_path(&name, operation == "Unlink")? {
+            return match operation {
+                "MkDir" => Ok(Value::Bool(std::fs::create_dir(&path).is_ok())),
+                "Unlink" => Ok(Value::Bool(std::fs::remove_file(&path).is_ok())),
+                _ => Err("BRAS handoff does not remove directories".into()),
+            };
+        }
         if let Some(path) = self.exchange_path(&name, operation == "Unlink")? {
             let result=match operation {
                 "MkDir"=>std::fs::create_dir(&path),

@@ -152,6 +152,10 @@ pub(super) struct WritableField {
     pub index: usize,
 }
 impl WritableField {
+    pub fn kind(&self) -> Result<u16, Fault> {
+        let held = self.doc.borrow();
+        Ok(self.state(&held)?.field(self.index)?.wire_type)
+    }
     fn state<'a>(&self,d:&'a DraftState)->Result<&'a DraftState,Fault> {
         if std::sync::Arc::ptr_eq(&self.epoch,&d.epoch) { return Ok(d); }
         d.retired.get(&(std::sync::Arc::as_ptr(&self.epoch) as usize)).map(|(_,state)|&**state).ok_or_else(||"Document field generation was released".into())
@@ -171,7 +175,7 @@ impl WritableField {
         let display = match &field.value {
             Data::String(b) => crate::db::decode(b),
             Data::Binary { file: Some(file), .. } => crate::db::decode(&file.name),
-            Data::Decimal(d) => super::decimal::Decimal::from_native(d)?.text(),
+            Data::Decimal(d) => super::decimal::Decimal::native_field_text(d)?,
             Data::Integer(n) => d.link_annotations.get(&self.index)
                 .filter(|(oid, _)| oid == n).map(|(_, text)| text.clone())
                 .unwrap_or_else(|| n.to_string()),
@@ -224,7 +228,10 @@ fn scalar(kind: u16, value: &Value) -> Result<Data, Fault> {
             }
             Data::Integer(n as i64 as u32)
         }
-        13 => Data::Decimal(super::decimal::Decimal::parse(&value.text())?.to_native()),
+        13 => Data::Decimal(match value {
+            Value::Decimal(d) => d.to_native(),
+            _ => super::decimal::Decimal::parse(&value.text())?.to_native(),
+        }),
         1 | 12 => {
             let date = match value {
                 Value::Date(d) => d.borrow().clone(),
@@ -687,11 +694,13 @@ impl Runtime<'_> {
             if method == "Compile" { doc.borrow().check_lock()?; }
             let id = {
                 let d = doc.borrow();
-                match self.field_definition(d.scope, d.area, &args[0])? {
+                if matches!(args[0], Value::Number(_)) {
+                    integer(&args[0], u16::MAX as u32)? as u16
+                } else { match self.field_definition(d.scope, d.area, &args[0])? {
                     Some((id, _)) => id,
                     None if method == "Compile" => return Ok(Value::Bool(false)),
                     None => return Err("temporary script field missing".into()),
-                }
+                } }
             };
             if method == "Execute" {
                 let (oid, scope, changed) = {
@@ -744,16 +753,10 @@ impl Runtime<'_> {
             if d.fields.len() >= u16::MAX as usize {
                 return Err("Document field limit".into());
             }
-            let (id, mut kind) = self
-                .field_definition(d.scope, d.area, &args[0])?
-                .ok_or_else(|| {
-                    Fault::Script(Value::ScriptException(format!(
-                        "Unknown field '{}' in area {}",
-                        args[0].text(),
-                        d.area
-                    )))
-                })?;
-            if id == 1024 {
+            let (id, mut kind) = self.new_field_definition(d.scope, d.area, args)?;
+            // Detached report containers can hold the identity attribute as
+            // data. Keep the existing guard on every path that can publish it.
+            if id == 1024 && (self.document_write_allowed || d.oid != 0) {
                 return Err("Document identity is immutable".into());
             }
             if let Some(explicit)=args.get(2).filter(|v|!matches!(v,Value::Null)) {
@@ -763,7 +766,19 @@ impl Runtime<'_> {
             let scope = d.scope;
             drop(d);
             let value = if let Some(v) = args.get(1).filter(|v| !matches!(v,Value::Null)) {
-                scalar(kind, v)?
+                if kind == 5 && !matches!(v, Value::Number(_)) {
+                    // Native NewField accepts a Document as a reference value,
+                    // e.g. the assigning user and judge in Raspred_Del_Auto.
+                    // Store its current identity, not its display text. Keep
+                    // rejecting arbitrary strings and unrelated host objects.
+                    if let Some((_, oid)) = v.document_identity() {
+                        Data::Integer(oid)
+                    } else {
+                        return Err(Fault::api(7002, ""));
+                    }
+                } else {
+                    scalar(kind, v)?
+                }
             } else {
                 match kind {
                     2 | 3 => Data::String(vec![]),

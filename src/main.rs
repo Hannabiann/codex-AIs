@@ -69,6 +69,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if command == "inspect-word-index" {
+        let path = args.get(2).ok_or("usage: inspect-word-index VOLUME [OID]")?;
+        let oid = args.get(3).map(|s| s.parse::<u32>()).transpose()?;
+        let mut index = db::mainkey::MainKey::open(std::path::Path::new(path))?;
+        for (word, id, frequency) in index.inspect_word_index()? {
+            if oid.is_none_or(|oid| oid == id) {
+                let hex = word.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                println!("{id}\t{frequency}\t{hex}\t{}", db::decode(&word));
+            }
+        }
+        return Ok(());
+    }
     if command == "inspect-sql" {
         use ks::database::DatabaseHost;
         if !(6..=7).contains(&args.len()) {

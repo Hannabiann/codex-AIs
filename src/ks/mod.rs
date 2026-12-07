@@ -20,4 +20,6 @@ pub mod database;
 pub mod mutex;
 pub mod signal;
 pub mod sql;
+pub(crate) mod sql_errors;
+mod sql_values;
 pub(crate) mod sql_join;

@@ -1,4 +1,4 @@
-//! Login and executable-title postings. Full-text document writes remain guarded.
+//! Login and executable-source postings. Other full-text writes remain guarded.
 
 use super::*;
 use crate::db::{
@@ -6,6 +6,8 @@ use crate::db::{
     schema::Schema,
 };
 use std::collections::BTreeSet;
+#[path = "writer_ks_words.rs"]
+mod ks_words;
 
 // Native string indexing uses field 1 as a title (weight 0x600). The hard
 // boundaries differ from punctuation: all contiguous punctuation-separated
@@ -58,9 +60,8 @@ fn title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> 
         .areas
         .get(&record.area)
         .ok_or("UserBase area missing")?;
-    // KS source/code fields with no full-text flag do not contribute body
-    // frequencies. Validate existing title postings below before changing them;
-    // arbitrary document schemas and indexed script bodies remain excluded.
+    // Executable text is indexed by the native writer independently of flag 32.
+    // Arbitrary document schemas and indexed scalar fields remain excluded.
     let scalar_user = area.name == "Пользователи"
         && area.fields.values().any(|f| f.kind == 2 && f.name == "Пароль")
         && record.fields.iter().all(|f| matches!(f.wire_type, 1 | 2 | 3 | 5 | 12 | 13));
@@ -70,7 +71,7 @@ fn title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> 
             .fields
             .get(&1)
             .is_some_and(|f| f.kind == 2 && (executable || matches!(f.name.as_str(), "UserID" | "Наименование")))
-        || area.fields.values().any(|f| f.id != 1 && f.flags & 32 != 0)
+        || area.fields.values().any(|f| f.id != 1 && f.flags & 32 != 0 && !(executable && f.kind == 4))
     {
         return Err(
             "DB40 global word index write requires a supported title-only schema".into(),
@@ -89,6 +90,11 @@ fn title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> 
         })
         .flat_map(|s| words(s))
         .collect())
+}
+fn profile(record: &Record, schema: &Schema) -> Result<BTreeMap<Vec<u8>, u32>, String> {
+    let title = title(record, schema)?;
+    Ok(if super::kod::executable(record.area) { ks_words::profile(record) }
+        else { title.into_iter().map(|w| (w, 0x600)).collect() })
 }
 fn legacy_title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> {
     // The 6.12 image writer has only been verified against scalar UserBase.
@@ -135,19 +141,19 @@ pub(super) fn update(
 ) -> Result<(), String> {
     let old = before
         .iter()
-        .map(|(&id, r)| Ok((id, title(r, schema)?)))
+        .map(|(&id, r)| Ok((id, profile(r, schema)?)))
         .collect::<Result<BTreeMap<_, _>, String>>()?;
     let new = after
         .iter()
-        .map(|(&id, r)| Ok((id, title(r, schema)?)))
+        .map(|(&id, r)| Ok((id, profile(r, schema)?)))
         .collect::<Result<BTreeMap<_, _>, String>>()?;
     // Password, name and group changes do not alter login postings.
-    if old == new {
+    if old == new && !after.values().any(|r| super::kod::executable(r.area)) {
         return Ok(());
     }
     let tree = index.writer_tree(65535, 2, None)?;
     let mut entries = BTreeMap::<Vec<u8>, BTreeMap<u32, u32>>::new();
-    let mut observed = BTreeMap::<u32, BTreeSet<Vec<u8>>>::new();
+    let mut observed = BTreeMap::<u32, BTreeMap<Vec<u8>, u32>>::new();
     let mut previous = None;
     for item in &tree.items {
         let (word, first) = word_index::key(item)?;
@@ -161,10 +167,7 @@ pub(super) fn update(
         let postings = entries.entry(word.to_vec()).or_default();
         for (oid, weight) in word_index::postings(item)? {
             if affected.contains(&oid) {
-                if weight != 0x600 {
-                    return Err("unsupported UserBase word weighting".into());
-                }
-                observed.entry(oid).or_default().insert(word.to_vec());
+                observed.entry(oid).or_default().insert(word.to_vec(), weight);
             }
             if postings.insert(oid, weight).is_some() {
                 return Err("overlapping UserBase word postings".into());
@@ -172,18 +175,30 @@ pub(super) fn update(
         }
     }
     for &oid in affected {
-        if old.get(&oid).cloned().unwrap_or_default() != observed.remove(&oid).unwrap_or_default() {
-            return Err(
-                "UserBase login word index differs from the supported native profile".into(),
-            );
+        let observed = observed.remove(&oid).unwrap_or_default();
+        if old.get(&oid).cloned().unwrap_or_default() != observed {
+            // Old short S nodes could lose postings when subsequently edited
+            // by kodweb. Repair missing postings when every surviving word
+            // still has its expected weight. Do not accept foreign words or
+            // unexplained weights as a matching source profile.
+            let missing_only = before.get(&oid).is_some_and(|r| super::kod::executable(r.area))
+                && observed.iter().all(|(word, weight)| old.get(&oid).and_then(|p| p.get(word)) == Some(weight));
+            // Earlier Codex-AIs imports indexed only the title, including
+            // title words which also occur in the body or stop-word table.
+            let prior_title_only = before.get(&oid).filter(|r| super::kod::executable(r.area))
+                .map(|r| title(r, schema).map(|words| words.into_iter().map(|w| (w, 0x600)).collect::<BTreeMap<_, _>>()))
+                .transpose()?;
+            if !missing_only && prior_title_only.as_ref() != Some(&observed) {
+                return Err(format!("DB40 word index differs from the record profile (OID {oid})"));
+            }
         }
     }
     for postings in entries.values_mut() {
         postings.retain(|oid, _| !affected.contains(oid));
     }
     for (oid, words) in new {
-        for word in words {
-            entries.entry(word).or_default().insert(oid, 0x600);
+        for (word, weight) in words {
+            entries.entry(word).or_default().insert(oid, weight);
         }
     }
     let mut items = Vec::new();

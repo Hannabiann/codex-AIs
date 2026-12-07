@@ -34,6 +34,8 @@ enum Stored {
     FilePath(Arc<super::super::shared_cell::Cell<String>>),
     Sql(super::super::host::Handle),
     ScriptMutex(Arc<super::super::mutex::NamedMutex>),
+    RegistryKey(u32),
+    RegistryMethod(u32, String),
     WriteFile(Arc<file_access::WriteFile>),
     Database(u32, Option<super::super::database::ScopeHandle>),
     Volume(u32, super::super::database::Volume, Option<super::super::database::ScopeHandle>),
@@ -262,6 +264,9 @@ impl Local {
                 | Value::Native(_)
                 | Value::Signal(_)
                 | Value::Date(_) => true,
+                // Key IDs belong to the common config.db4, not to a Runtime.
+                // Each executor resolves them through its current registry view.
+                Value::RegistryKey(_) | Value::RegistryMethod(_, _) => true,
                 Value::Xml(_) | Value::HashedData(_) | Value::FilePath(_) | Value::Mutex(_) | Value::LogFile(_) => true,
                 Value::TextField(_) | Value::TextStream(_) | Value::RichStream(_) | Value::StoredField(_) => true,
                 Value::List(v) => local.scope(v.borrow().scope).is_ok(),
@@ -484,6 +489,8 @@ impl Local {
             Value::HashedData(v) => Stored::HashedData(v.clone()),
             Value::FilePath(v) => Stored::FilePath(v.clone()),
             Value::Mutex(v) => Stored::ScriptMutex(v.clone()),
+            Value::RegistryKey(id) => Stored::RegistryKey(*id),
+            Value::RegistryMethod(id, method) => Stored::RegistryMethod(*id, method.clone()),
             Value::LogFile(v) => Stored::WriteFile(v.clone()),
             Value::Database(o) => {
                 let scope = Runtime::db_scope(o)?;
@@ -628,6 +635,8 @@ impl Local {
                 if let Some(context)=context { self.remember_scope(context)?; }
                 Value::List(Rc::new(super::super::shared_cell::LocalCell::from_shared(v.clone())))
             }
+            Stored::RegistryKey(id) => Value::RegistryKey(*id),
+            Stored::RegistryMethod(id, method) => Value::RegistryMethod(*id, method.clone()),
             Stored::Css(v) => Value::Css(Rc::new(super::super::shared_cell::LocalCell::from_shared(v.clone()))),
             Stored::CssRules(identity,v) => Value::CssRules(identity.clone(),Rc::new(super::super::shared_cell::LocalCell::from_shared(v.clone()))),
             Stored::Date(v) => {

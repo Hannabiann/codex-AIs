@@ -15,5 +15,5 @@ pub(super) fn adapt(source: &str) -> Cow<'_, str> {
         .replacen("for(var i in arr){", "for(var i in arr){ if (i == 0) continue;", 1)
         // Some configs contain a numeric zero for the default output format.
         // Native split() then fails while printing a nonempty search result.
-        .replacen("if (\"\" + sISSetts != '')", "if (typeof(sISSetts) == 'string' && sISSetts != '')", 1))
+        .replacen("if (\"\" + sISSetts != '')", "if (typeof(sISSetts) == 'String' && sISSetts != '')", 1))
 }

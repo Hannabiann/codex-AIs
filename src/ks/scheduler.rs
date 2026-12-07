@@ -1,14 +1,40 @@
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone)]
 struct Daily {
     minute: u16,
     last_day: i64,
 }
 #[derive(Debug, Default, Clone)]
-pub struct Scheduler {
+struct Schedule {
     daily: BTreeMap<String, Daily>,
     once: Vec<(u64, String)>,
 }
+#[derive(Debug, Clone)]
+struct Change {
+    path: String,
+    when: When,
+    now: u64,
+    day: i64,
+    minute: u16,
+}
+/// One timer table per virtual directory. Only the owner drains due timers;
+/// scheduled work on another executor may add or reschedule them.
+#[derive(Debug, Default)]
+pub struct Scheduler {
+    state: Arc<Mutex<Schedule>>,
+    staged: Option<Vec<Change>>,
+}
+// Settings need an isolated proposal, not a second handle to the live timers.
+impl Clone for Scheduler {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(self.state.lock().unwrap().clone())),
+            staged: Some(Vec::new()),
+        }
+    }
+}
+#[derive(Debug, Clone)]
 pub enum When {
     Delay(u32),
     Daily(u16),
@@ -33,11 +59,36 @@ pub fn parse_time(s: &str) -> Option<When> {
     Some(When::Daily(h * 60 + m))
 }
 impl Scheduler {
+    pub(crate) fn shared(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            staged: None,
+        }
+    }
+    pub(crate) fn publish(&self, proposal: Self) -> Result<(), String> {
+        // Replay only the settings' edits. Replacing the whole table would lose
+        // timers added by an active background job while SaveState was running.
+        let mut current = self.state.lock().unwrap();
+        let mut next = current.clone();
+        for change in proposal.staged.unwrap_or_default() {
+            next.schedule(
+                change.path,
+                change.when,
+                change.now,
+                change.day,
+                change.minute,
+            )?;
+        }
+        *current = next;
+        Ok(())
+    }
     pub fn daily_time(&self, path: &str) -> Option<u16> {
-        self.daily.get(path).map(|d| d.minute)
+        self.state.lock().unwrap().daily.get(path).map(|d| d.minute)
     }
     pub fn snapshot(&self) -> Vec<String> {
-        self.daily
+        let state = self.state.lock().unwrap();
+        state
+            .daily
             .iter()
             .map(|(p, d)| {
                 format!(
@@ -48,13 +99,50 @@ impl Scheduler {
                 )
             })
             .chain(
-                self.once
+                state
+                    .once
                     .iter()
                     .map(|(t, p)| format!("{} — Unix UTC {t}", crate::monitor::safe_url(p))),
             )
             .collect()
     }
     pub fn schedule(
+        &mut self,
+        path: String,
+        when: When,
+        now: u64,
+        day: i64,
+        minute: u16,
+    ) -> Result<(), String> {
+        self.state
+            .lock()
+            .unwrap()
+            .schedule(path.clone(), when.clone(), now, day, minute)?;
+        if let Some(staged) = &mut self.staged {
+            staged.push(Change {
+                path,
+                when,
+                now,
+                day,
+                minute,
+            });
+        }
+        Ok(())
+    }
+    pub fn due(&mut self, now: u64, day: i64, minute: u16) -> Vec<String> {
+        self.state.lock().unwrap().due(now, day, minute)
+    }
+    /// An explicit synchronous join may execute its own freshly posted job.
+    /// Consume its wakeup too, so ~mp_at cannot execute a different future job.
+    pub(crate) fn take_once(&self, path: &str, now: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(index) = state.once.iter().position(|(time, p)| *time <= now && p == path) else { return false; };
+        state.once.remove(index);
+        true
+    }
+}
+impl Schedule {
+    fn schedule(
         &mut self,
         path: String,
         when: When,

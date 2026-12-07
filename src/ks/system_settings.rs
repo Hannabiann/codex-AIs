@@ -390,7 +390,7 @@ impl Runtime<'_> {
             return Err("Настройки не сохранены: штатный обработчик не завершил SaveState".into());
         }
         self.settings_revision = edit.transaction.commit()?;
-        self.scheduler = edit.scheduler;
+        self.scheduler.publish(edit.scheduler)?;
         Ok(())
     }
     pub(super) fn settings_at(

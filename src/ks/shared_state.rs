@@ -6,6 +6,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct Globals {
     graph: Arc<shared_graph::Graph>,
+    scheduler: super::super::scheduler::Scheduler,
 }
 #[derive(Default)]
 pub(super) struct Binding {
@@ -57,7 +58,11 @@ impl Runtime<'_> {
         globals: Option<Arc<Globals>>,
     ) -> Result<Arc<Globals>, String> {
         let seed = globals.is_none();
-        let globals = globals.unwrap_or_default();
+        let globals = globals.unwrap_or_else(|| Arc::new(Globals {
+            graph: Default::default(),
+            scheduler: self.scheduler.shared(),
+        }));
+        self.scheduler = globals.scheduler.shared();
         let Value::Object(directory) = self.scopes[0]
             .borrow()
             .get("this")
