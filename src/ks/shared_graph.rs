@@ -22,6 +22,7 @@ enum Stored {
     Null,
     Bool(bool),
     Number(Number),
+    Scalar(Arc<boxed_scalar::Scalar>),
     Decimal(decimal::Decimal),
     Text(Arc<str>),
     Object(Id, Kind),
@@ -259,6 +260,7 @@ impl Local {
                 Value::Null
                 | Value::Bool(_)
                 | Value::Number(_)
+                | Value::Scalar(_)
                 | Value::Decimal(_)
                 | Value::String(_)
                 | Value::Native(_)
@@ -445,6 +447,7 @@ impl Local {
             Value::Null => Stored::Null,
             Value::Bool(v) => Stored::Bool(*v),
             Value::Number(v) => Stored::Number(*v),
+            Value::Scalar(v) => Stored::Scalar(v.clone()),
             Value::Decimal(v) => Stored::Decimal(*v),
             Value::String(v) => {
                 let key = Rc::as_ptr(v) as *const () as usize;
@@ -574,6 +577,7 @@ impl Local {
             Stored::Null => Value::Null,
             Stored::Bool(v) => Value::Bool(*v),
             Stored::Number(v) => Value::Number(*v),
+            Stored::Scalar(v) => Value::Scalar(v.clone()),
             Stored::Decimal(v) => Value::Decimal(*v),
             Stored::Native(v) => Value::Native(v.clone()),
             Stored::Signal(v) => Value::Signal(v.clone()),
@@ -993,6 +997,7 @@ impl Mutation {
 }
 fn identical(a: &Value, b: &Value) -> bool {
     match (a, b) {
+        (Value::Scalar(a), Value::Scalar(b)) => Arc::ptr_eq(a,b),
         (Value::Null, Value::Null) => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Number(a), Value::Number(b)) => {

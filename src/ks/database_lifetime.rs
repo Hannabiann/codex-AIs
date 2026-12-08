@@ -87,6 +87,7 @@ impl Reachable {
                 Value::Null
                 | Value::Bool(_)
                 | Value::Number(_)
+                | Value::Scalar(_)
                 | Value::Decimal(_)
                 | Value::DecimalMethod(_, _)
                 | Value::String(_)

@@ -8,7 +8,9 @@ enum Cell<'p> {
     // invocation's operand stack. Reusing them avoids an allocation for every
     // name instruction, including every iteration of a KS loop.
     Name(&'p str),
-    Member(Value, String),
+    // Preserve the delete-specific type check before converting a subscript
+    // to a property name. Reads of that same subscript can still be valid.
+    Member(Value, String, bool),
     Enumerator(Enumeration),
 }
 impl Cell<'_> {
@@ -17,7 +19,7 @@ impl Cell<'_> {
             Self::Value(v) => Ok(v),
             Self::Enumerator(_) => Err("compiled iterator used as a value".into()),
             Self::Name(n) => runtime.get(n),
-            Self::Member(v, k) => runtime.member(v, k),
+            Self::Member(v, k, _) => runtime.member(v, k),
         }
     }
     fn value(&self, runtime: &Runtime<'_>) -> Result<Value, Fault> {
@@ -25,7 +27,7 @@ impl Cell<'_> {
             Self::Value(v) => Ok(v.clone()),
             Self::Enumerator(_) => Err("compiled iterator used as a value".into()),
             Self::Name(n) => runtime.get(n),
-            Self::Member(v, k) => runtime.member(v.clone(), k.clone()),
+            Self::Member(v, k, _) => runtime.member(v.clone(), k.clone()),
         }
     }
     fn set(&self, runtime: &mut Runtime<'_>, value: Value, declare: bool) -> Result<(), Fault> {
@@ -35,14 +37,14 @@ impl Cell<'_> {
                 Ok(())
             }
             Self::Name(n) => runtime.set(n, value),
-            Self::Member(v, k) => runtime.assign_member(v.clone(), k.clone(), value),
+            Self::Member(v, k, _) => runtime.assign_member(v.clone(), k.clone(), value),
             _ => Err("compiled KS assignment requires a reference".into()),
         }
     }
     fn label(&self) -> String {
         match self {
             Self::Name(n) => (*n).to_owned(),
-            Self::Member(_, n) => n.clone(),
+            Self::Member(_, n, _) => n.clone(),
             _ => "expression".into(),
         }
     }
@@ -262,7 +264,7 @@ impl Runtime<'_> {
                             )?
                         } else {
                             let mut receiver = match &target {
-                                Cell::Member(v, _) => Some(v.clone()),
+                                Cell::Member(v, _, _) => Some(v.clone()),
                                 _ => None,
                             };
                             let callable = match &target {
@@ -271,7 +273,7 @@ impl Runtime<'_> {
                                     receiver = context;
                                     value
                                 }
-                                Cell::Member(base, key) => self.member_for_call(base.clone(), key.clone())?,
+                                Cell::Member(base, key, _) => self.member_for_call(base.clone(), key.clone())?,
                                 _ => target.value(self)?,
                             };
                             if matches!(&callable, Value::Function(_)) && matches!(&receiver,
@@ -311,8 +313,9 @@ impl Runtime<'_> {
                             key.value(self)?
                         };
                         let base = pop(&mut stack)?.into_value(self)?;
+                        let invalid_delete = Self::invalid_array_delete(&base, &key);
                         let key = Self::property_key(&base, key);
-                        stack.push(Cell::Member(base, key));
+                        stack.push(Cell::Member(base, key, invalid_delete));
                     }
                     0x32 => {
                         let object = pop(&mut stack)?.into_value(self)?;
@@ -333,8 +336,10 @@ impl Runtime<'_> {
                     0x41 => {
                         push = Some(match pop(&mut stack)? {
                             Cell::Name(name) => self.eval(&Expr::Unary("delete".into(), Box::new(Expr::Name(name.to_owned()))))?,
-                            Cell::Member(base, key) => self.compiled_expression(vec![base], Expr::Unary("delete".into(),
-                                Box::new(Expr::Member(arg(0), Box::new(Expr::String(key))))))?,
+                            Cell::Member(base, key, invalid) => {
+                                if invalid { return Err(boxed_scalar::mismatch()); }
+                                self.delete_member(base, key)?
+                            },
                             _ => return Err("compiled delete requires a reference".into()),
                         });
                     }
