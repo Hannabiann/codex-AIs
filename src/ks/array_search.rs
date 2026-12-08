@@ -22,6 +22,13 @@ fn integer_value(v: &Value) -> Option<i64> {
         _ => None,
     }
 }
+fn search_scalar(v: &Value) -> bool {
+    // The document's lifecycle does not change its native string conversion.
+    // New/draft documents must participate just like mounted documents.
+    matches!(v, Value::Number(_) | Value::Scalar(_) | Value::String(_) | Value::Date(_)
+        | Value::Null | Value::Bool(_) | Value::StoredField(_) | Value::WritableField(_) | Value::Decimal(_)
+        | Value::Document(..) | Value::TempDocument(_) | Value::EditDocument(_))
+}
 impl NumericSearchCache {
     pub(super) fn indexed_values(&self) -> usize {
         self.keys
@@ -120,11 +127,8 @@ impl Runtime<'_> {
         // payload; other needles compare string representations. Extra
         // arguments are ignored by the native one-argument operation.
         let integer = integer_value(needle).is_some();
-        match needle {
-            Value::Number(_) => {}
-            Value::String(_) => {}
-            Value::Date(_) | Value::Null | Value::Bool(_) | Value::StoredField(_) | Value::Decimal(_) | Value::Document(..) => {}
-            _ => return Err("Array.search supports signed integers, strings and dates; other native conversions are not implemented".into()),
+        if !search_scalar(needle) {
+            return Err("Array.search conversion of this value is not implemented".into());
         }
         let map = array.borrow();
         let len = map.get("length").ok_or("array length missing")?.number()? as usize;
@@ -163,24 +167,7 @@ impl Runtime<'_> {
                     (Value::Number(a), Value::Bool(b)) if integer => *a == u8::from(*b) as f64,
                     (Value::Number(a), Value::Null) if integer => *a == 0.0,
                     (Value::Number(_), _) if integer => false,
-                    (
-                        Value::String(_)
-                        | Value::Number(_)
-                        | Value::Date(_)
-                        | Value::Null
-                        | Value::Bool(_)
-                        | Value::StoredField(_)
-                        | Value::Decimal(_)
-                        | Value::Document(..),
-                        Value::Number(_)
-                        | Value::String(_)
-                        | Value::Bool(_)
-                        | Value::Null
-                        | Value::Date(_)
-                        | Value::StoredField(_)
-                        | Value::Decimal(_)
-                        | Value::Document(..),
-                    ) => needle.text() == item.text(),
+                    (_, _) if search_scalar(item) => needle.text() == item.text(),
                     _ => return Err(
                         "Array.search string conversion of host/object values is not implemented"
                             .into(),

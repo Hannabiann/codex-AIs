@@ -7,6 +7,12 @@ mod call_arguments;
 use call_arguments::CallArguments;
 #[path = "array_search.rs"]
 mod array_search;
+#[path = "array_mutation.rs"]
+mod array_mutation;
+#[path = "math.rs"]
+mod math;
+#[path = "boxed_scalar.rs"]
+mod boxed_scalar;
 #[path = "base64.rs"]
 mod base64;
 #[path = "compiled_runtime.rs"]
@@ -334,6 +340,7 @@ enum Value {
     Null,
     Bool(bool),
     Number(Number),
+    Scalar(Arc<boxed_scalar::Scalar>),
     Decimal(decimal::Decimal),
     DecimalMethod(decimal::Decimal, String),
     // Native `===` tests string identity; `==` compares its text. Cloning a
@@ -358,6 +365,8 @@ enum Value {
 }
 // Native 006e2a00 requests %.20g; its legacy CRT emits 17 significant digits.
 fn native_number_text(n: f64) -> String {
+    if n.is_nan() { return "-1.#IND".into(); }
+    if n.is_infinite() { return if n.is_sign_negative() { "-1.#INF" } else { "1.#INF" }.into(); }
     if !n.is_finite() || n == 0.0 {
         return n.to_string();
     }
@@ -388,6 +397,7 @@ impl Value {
         if let Some((_, oid)) = self.document_identity() { return Ok(Number::Integer(oid as i64)); }
         match self {
             Self::Number(n) => Ok(*n),
+            Self::Scalar(n) => n.integer(),
             Self::Null => Ok(Number::Integer(0)),
             Self::StoredField(f) => f.value()?.arithmetic_number(),
             Self::WritableField(f) => f.value()?.arithmetic_number(),
@@ -420,6 +430,7 @@ impl Value {
             Self::Bool(b) => if *b { "True" } else { "False" }.into(),
             Self::Number(Number::Integer(n)) => n.to_string(),
             Self::Number(Number::Real(n)) => native_number_text(*n),
+            Self::Scalar(n) => n.text(),
             Self::Decimal(n) => n.ks_text(),
             Self::ApiException(102, _) => "Unknown error".into(),
             Self::ApiException(7010, _) => "Unknown method".into(),
@@ -448,6 +459,7 @@ impl Value {
             Self::Null => false,
             Self::Bool(b) => *b,
             Self::Number(n) => *n != 0.0 && !n.is_nan(),
+            Self::Scalar(n) => n.truth(),
             // Native LongDouble is an object: a stored zero still exists.
             // Treating it as numeric false blanks money inputs on round-trip.
             Self::Decimal(_) => true,
@@ -463,6 +475,7 @@ impl Value {
             Self::StoredField(field) => field.value().map_err(|e| e.to_string())?.number(),
             Self::Date(d) => Ok(d.borrow().millis),
             Self::Number(n) => Ok(n.as_f64()),
+            Self::Scalar(n) => Ok(n.number()),
             Self::Decimal(n) => n.text().parse().map_err(|_| "invalid decimal".into()),
             Self::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
             Self::Null => Ok(0.0),
@@ -1054,7 +1067,7 @@ impl<'a> Runtime<'a> {
         // K5 accepts property assignment on boxed scalar values without
         // changing the scalar. The participant form submits case as a number,
         // while its KS normalizes case.oid before accepting either form.
-        if matches!(obj, Value::Number(_) | Value::String(_) | Value::Bool(_)) {
+        if matches!(obj, Value::Number(_) | Value::String(_) | Value::Bool(_) | Value::Scalar(_)) {
             return Ok(());
         }
         if let Value::Function(f) = &obj {
@@ -1557,7 +1570,6 @@ impl<'a> Runtime<'a> {
             | "eval"
             | "parseInt"
             | "parseFloat"
-            | "isNaN"
             | "FromBase64"
             | "ToBase64"
             | "pPath"
@@ -2122,7 +2134,23 @@ impl<'a> Runtime<'a> {
         }
         Ok(keys.into_iter().collect())
     }
+    fn invalid_array_delete(base: &Value, key: &Value) -> bool {
+        if !matches!(base, Value::Array(_)) { return false; }
+        match key {
+            Value::Bool(_) => true,
+            Value::Scalar(s) => !matches!(**s, boxed_scalar::Scalar::Number(_)),
+            Value::String(s) => !s.is_empty() && !s.chars().next().unwrap().is_alphabetic()
+                && !s.bytes().all(|b| b.is_ascii_digit()),
+            Value::Number(Number::Real(n)) => !n.is_finite() || n.fract() != 0.0,
+            _ => false,
+        }
+    }
     fn property_key(base: &Value, key: Value) -> String {
+        let key = match key {
+            Value::Scalar(ref n) if matches!(**n, boxed_scalar::Scalar::Number(_)) =>
+                Value::Number(n.integer().expect("Number conversion")),
+            v => v,
+        };
         if let Value::Arguments(object) = base {
             if let Value::Number(Number::Integer(index)) = key {
                 return if index == 2001 { "length".into() } else { index.to_string() };
@@ -2140,11 +2168,10 @@ impl<'a> Runtime<'a> {
             map.insert("length".into(), Value::integer(index as i64 + 1));
             return index.to_string();
         }
-        // K5 String has a numeric property slot, not character indexing.
-        // Keep the index's type until dispatch: Integer(1) and true select
-        // length, Real(1.0) and "1" do not. "01" is its native string alias.
+        // String's integer property slot 1 is length; real, Boolean and
+        // string keys keep their distinct native property lookup semantics.
         if matches!(base, Value::String(_)) && matches!(&key,
-            Value::Number(Number::Integer(1)) | Value::Bool(true)) {
+            Value::Number(Number::Integer(1))) {
             return "length".into();
         }
         let key = key.text();
@@ -2161,7 +2188,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
-        if matches!(base, Value::String(_)) && key == "01" { "length".into() } else { key }
+        key
     }
     fn member(&self, base: Value, key: String) -> Result<Value, Fault> {
         match &base {
@@ -2198,6 +2225,7 @@ impl<'a> Runtime<'a> {
             }
         }
         match (base, key.as_str()) {
+            (Value::Scalar(_), _) => Ok(Value::Null),
             (Value::Native(n), _) if n == "String" && key.parse::<i64>().is_ok() => Ok(Value::Null),
             (Value::Native(n), "styles") if n=="KodeksFormatRTFWriter" => {
                 Ok(self.rtf_styles.borrow_mut().get_or_insert_with(report_rtf::styles).clone())
@@ -2222,13 +2250,7 @@ impl<'a> Runtime<'a> {
             (Value::Native(n), "stringify" | "parse") if n == "KJSON" => {
                 Ok(Value::Native(format!("KJSON.{key}")))
             }
-            (Value::Native(n), _) if n == "Math" => match key.as_str() {
-                "random" | "floor" | "ceil" | "round" | "abs" | "sqrt" | "min" | "max" | "pow" => {
-                    Ok(Value::Native(format!("Math.{key}")))
-                }
-                "PI" => Ok(Value::real(std::f64::consts::PI)),
-                _ => Err(format!("Math.{key} not implemented").into()),
-            },
+            (Value::Native(n), _) if n == "Math" => Ok(math::property(&key)),
             (Value::StoredField(f), _) if key.parse::<usize>().is_ok() =>
                 f.text_object(key.parse::<usize>().unwrap()),
             (Value::RichField(text), "InsertText" | "InsertTable" | "Insert" | "TextLength" | "InsertList" | "MarkContext") => {
@@ -2298,6 +2320,7 @@ impl<'a> Runtime<'a> {
             (Value::StoredField(f), "Stream") if matches!(f.data().wire_type, 8 | 14) => f.value(),
             (Value::StoredField(f), "FileName" | "FileDate" | "CharSet" | "Mime") if matches!(f.data().wire_type, 8 | 14) => document_fields::binary_property(f.data(),&key),
             (Value::StoredField(f), "Link") if f.data().wire_type == 5 => f.value(),
+            (Value::StoredField(_), _) => Ok(Value::Null),
             (Value::ReadStream(stream), _) => {
                 let s = stream.borrow();
                 if s.closed {
@@ -2699,6 +2722,16 @@ impl<'a> Runtime<'a> {
                 }
             }
             (Value::Object(o), _) => {
+                // Plain native Object reserves these class/method properties,
+                // including on KJSON results and after attempted assignments.
+                // User-defined instances retain their explicit prototype chain.
+                if matches!(key.as_str(), "constructor" | "prototype" | "valueOf") {
+                    let fields = o.borrow();
+                    if !fields.contains_key("\0constructor") && !fields.contains_key("\0prototype")
+                        && !fields.contains_key("\0typename") && !fields.contains_key("\0packing") {
+                        return Ok(Value::Native(if key == "valueOf" { "Object.valueOf" } else { "Object" }.into()));
+                    }
+                }
                 if let Some(value) = Self::property(&o, &key)? {
                     return Ok(value);
                 }
@@ -2785,8 +2818,14 @@ impl<'a> Runtime<'a> {
         mutation.finish(Ok(Value::Bool(true)))
     }
     fn member_for_call(&self, base: Value, key: String) -> Result<Value, Fault> {
+        if let Value::Scalar(scalar) = &base {
+            return if key == "toString" && !matches!(**scalar, boxed_scalar::Scalar::NotANumber) {
+                Ok(Value::Native("scalar.toString".into()))
+            } else { Err(Fault::api(7010, "Unknown method")) };
+        }
         match &base {
-            Value::Array(o) if matches!(key.as_str(), "push" | "unshift" | "pop" | "join" | "sort" | "search" | "concat" | "Remove" | "Delete" | "toString") => return Ok(Value::ArrayMethod(o.clone(), key)),
+            Value::Native(n) if n == "Math" => return Ok(Value::Native(format!("Math.{key}"))),
+            Value::Array(o) if matches!(key.as_str(), "push" | "unshift" | "pop" | "join" | "sort" | "search" | "concat" | "Remove" | "Delete" | "toString" | "splice" | "slice" | "shift" | "reverse") => return Ok(Value::ArrayMethod(o.clone(), key)),
             Value::Xml(v) => return xml_ole::member_for_call(v,&key),
             Value::List(v) if matches!(key.as_str(), "AddCondition" | "Add" | "Find" | "AddEmptyCondition" | "Delete" | "IsInArray" | "CRC" | "NumDocByOrder") => return Ok(Value::ListMethod(v.clone(),key)),
             Value::Css(v) if matches!(key.as_str(),"insertRule"|"deleteRule") => return Ok(Value::CssMethod(v.clone(),key)),
@@ -2818,6 +2857,10 @@ impl<'a> Runtime<'a> {
         self.member(base, key)
     }
     fn binary_values(&mut self, op: &str, x: Value, y: Value) -> Result<Value, Fault> {
+        // Keep ordinary integer/OID arithmetic on the existing fast path.
+        if matches!(x, Value::Scalar(_)) || matches!(y, Value::Scalar(_)) {
+            if let Some(result) = boxed_scalar::binary(op, &x, &y) { return result; }
+        }
         if matches!(op, "<" | ">" | "<=" | ">=" | "==" | "!=") && comparison::has_field(&x, &y) {
             if matches!(op, "==" | "!=") && (matches!(x, Value::Null) || matches!(y, Value::Null)) {
                 // A present field is not null, even when its annotation is empty.
@@ -2886,7 +2929,7 @@ impl<'a> Runtime<'a> {
                     return match name.as_str() {
                         "Object" => Ok(Value::Bool(matches!(&x, Value::Object(o)
                             if !o.borrow().contains_key("\0prototype")))),
-                        "Array" | "Date" | "Number" | "String" => Ok(Value::Bool(false)),
+                        "Array" | "Date" | "Number" | "String" | "Boolean" => Ok(Value::Bool(false)),
                         _ => Err("instanceof requires a constructor".into()),
                     };
                 }
@@ -2957,6 +3000,12 @@ impl<'a> Runtime<'a> {
             },
             "," | "&&" | "||" => Ok(y),
             "+" if matches!(x, Value::String(_) | Value::Bool(_)) || matches!(y, Value::String(_) | Value::Bool(_)) => {
+                // Native concatenation rejects non-finite scalar numbers;
+                // explicit String construction/toString uses CRT spellings.
+                if matches!(&x, Value::Number(n) if !n.is_finite())
+                    || matches!(&y, Value::Number(n) if !n.is_finite()) {
+                    return Err(Fault::api(102, ""));
+                }
                 let text = x.text() + &y.text();
                 if text.len() > 4 * 1024 * 1024 {
                     return Err("KS string limit".into());
@@ -3030,11 +3079,6 @@ impl<'a> Runtime<'a> {
                     };
                     if let Expr::Name(n) = f.as_ref() {
                         match n.as_str() {
-                            "Number" => {
-                                if args.len() > 1 { return Err("Number accepts at most one argument".into()); }
-                                let value = if let Some(arg) = args.first() { self.eval(arg)? } else { Value::integer(0) };
-                                return self.call_host(Value::Native("parseInt".into()), vec![value], None, "parseInt".into());
-                            }
                             "OLEobject" | "SynchronousOLEobject" => {
                                 let values = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>, _>>()?;
                                 return xml_ole::construct(&values);
@@ -3106,16 +3150,6 @@ impl<'a> Runtime<'a> {
                                     }
                                 };
                                 return Ok(Value::Date(d.handle()));
-                            }
-                            "String" => {
-                                if args.len() > 1 {
-                                    return Err("String accepts at most one argument".into());
-                                }
-                                return Ok(Value::String(if let Some(a) = args.first() {
-                                    self.eval(a)?.text().into()
-                                } else {
-                                    String::new().into()
-                                }));
                             }
                             "Signal" => {
                                 if args.len() != 1 {
@@ -3367,7 +3401,24 @@ impl<'a> Runtime<'a> {
                             _ => {}
                         }
                     }
-                    if let Value::Function(f) = self.eval(f)? {
+                    let constructor = self.eval(f)?;
+                    if let Value::Native(name) = &constructor {
+                        if matches!(name.as_str(), "Number" | "Boolean") {
+                            let values = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>, _>>()?;
+                            return boxed_scalar::construct(name, &values);
+                        }
+                    }
+                    if matches!(&constructor, Value::Native(name) if name == "String") {
+                        // Native String is a class, including when referenced
+                        // through a variable. Evaluate every argument before
+                        // construction; only the first supplies the text.
+                        let values = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>, _>>()?;
+                        if matches!(values.first(), Some(Value::Array(_) | Value::Object(_))) {
+                            return Err(Fault::api(7002, "Type mismatch"));
+                        }
+                        return Ok(Value::String(values.first().map(Value::text).unwrap_or_default().into()));
+                    }
+                    if let Value::Function(f) = constructor {
                         let mut values = Vec::new();
                         for a in args {
                             values.push(self.eval(a)?);
@@ -3438,7 +3489,9 @@ impl<'a> Runtime<'a> {
                         return Err("delete requires a property".into());
                     };
                     let base = self.eval(base)?;
-                    let key = self.eval(key)?.text();
+                    let key = self.eval(key)?;
+                    if Self::invalid_array_delete(&base, &key) { return Err(boxed_scalar::mismatch()); }
+                    let key = Self::property_key(&base, key);
                     return self.delete_member(base, key);
                 }
                 if op == "void" {
@@ -3476,7 +3529,20 @@ impl<'a> Runtime<'a> {
                     });
                 }
                 let v = self.eval(e)?;
+                if let Value::Scalar(scalar) = &v {
+                    if op == "+" { return Ok(v); }
+                    if op == "typeof" { return Ok(Value::String(scalar.kind().into())); }
+                }
                 if op == "typeof" {
+                    if let Value::Native(name) = &v {
+                        let kind = match name.as_str() {
+                            "String" | "Number" | "Boolean" | "Array" | "Object" => Some("Class"),
+                            "Math" => Some("Math"),
+                            "parseInt" | "parseFloat" => Some("undefined"),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind { return Ok(Value::String(kind.into())); }
+                    }
                     if matches!(v, Value::List(_)) { return Ok(Value::String("List".into())); }
                     if matches!(v, Value::HashedData(_)) { return Ok(Value::String("SynchronousOLEobject".into())); }
                     if matches!(v, Value::Xml(_)) { return Ok(Value::String("SynchronousOLEobject".into())); }
@@ -4235,6 +4301,7 @@ impl<'a> Runtime<'a> {
                 })
             }
             Value::ArrayMethod(o, name) if name == "search" => self.array_search(o, values.clone()),
+            Value::ArrayMethod(o, name) if matches!(name.as_str(), "splice" | "slice" | "shift" | "reverse") => self.array_mutation(o, &name, &values),
             Value::ArrayMethod(o, name) if name == "concat" => {
                 let mut items = Vec::new();
                 for value in std::iter::once(Value::Array(o)).chain(values.iter().cloned()) {
@@ -4460,11 +4527,9 @@ impl<'a> Runtime<'a> {
             }
             Value::StringMethod(s, name) => {
                 let chars: Vec<_> = s.chars().collect();
-                let num = |i: usize, default: usize| -> Result<usize, String> {
-                    match values.get(i) {
-                        None => Ok(default),
-                        Some(v) => Ok(v.number()?.max(0.0) as usize),
-                    }
+                let num = |i: usize, default: usize| -> Result<usize, Fault> {
+                    values.get(i).map(boxed_scalar::host_integer).transpose()
+                        .map(|n| n.map_or(default, |n| n as u32 as usize))
                 };
                 match name.as_str() {
                     "toString" => {
@@ -4613,15 +4678,8 @@ impl<'a> Runtime<'a> {
                         // KS uses integer DWORD positions, not JavaScript's
                         // clamped/sorted indices. Negative values wrap, and an
                         // end before the start produces an empty string.
-                        let index = |i: usize, default: usize| -> Result<usize, Fault> {
-                            match values.get(i) {
-                                None => Ok(default),
-                                Some(Value::Number(Number::Integer(n))) => Ok(*n as u32 as usize),
-                                _ => Err(Fault::api(7002, "substring expects integer positions")),
-                            }
-                        };
-                        let a = index(0, 0)?.min(chars.len());
-                        let b = index(1, chars.len())?.min(chars.len());
+                        let a = num(0, 0)?.min(chars.len());
+                        let b = num(1, chars.len())?.min(chars.len());
                         Ok(Value::String(chars[a..b.max(a)].iter().collect::<String>().into()))
                     }
                     "isDigit" => {
@@ -4646,18 +4704,23 @@ impl<'a> Runtime<'a> {
                         }))
                     }
                     "indexOf" | "lastIndexOf" => {
-                        if values.len() != 1 {
-                            return Err("string search requires one argument".into());
-                        }
-                        let needle = values[0].text();
-                        let at = if name == "indexOf" {
-                            s.find(&needle)
-                        } else {
-                            s.rfind(&needle)
+                        let needle = values.first().map(Value::text).unwrap_or_default();
+                        let reverse = name == "lastIndexOf";
+                        let position = num(1, if reverse { chars.len() } else { 0 })?;
+                        let offset = if reverse { 0 } else { position.min(chars.len()) };
+                        let limit = if reverse { position.min(chars.len()) } else { chars.len() };
+                        let byte_at = |n: usize| {
+                            if n == 0 { 0 } else if n == chars.len() { s.len() }
+                            else { s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len()) }
                         };
-                        Ok(Value::numeric(
-                            at.map(|i| s[..i].chars().count() as f64).unwrap_or(-1.0),
-                        ))
+                        let part = &s[byte_at(offset)..byte_at(limit)];
+                        let at = if needle.is_empty() {
+                            if !reverse || limit == chars.len() { Some(chars.len()) } else { None }
+                        } else {
+                            let found = if reverse { part.rfind(&needle) } else { part.find(&needle) };
+                            found.map(|i| offset + part[..i].chars().count())
+                        };
+                        Ok(Value::integer(at.map(|i| i as i64).unwrap_or(-1)))
                     }
                     _ => Err(format!("unsupported string method {name}").into()),
                 }
@@ -5692,9 +5755,6 @@ impl<'a> Runtime<'a> {
                     self.report_xml_call(&name[11..], receiver, values.clone())
                 }
                 "Math.random" => {
-                    if !values.is_empty() {
-                        return Err("Math.random expects no arguments".into());
-                    }
                     let bits = std::hash::BuildHasher::hash_one(
                         &std::collections::hash_map::RandomState::new(),
                         std::time::SystemTime::now(),
@@ -5702,27 +5762,7 @@ impl<'a> Runtime<'a> {
                     Ok(Value::real((bits >> 11) as f64 / 9007199254740992.0))
                 }
                 name if name.starts_with("Math.") => {
-                    let numbers = values.iter().map(Value::arithmetic_number).collect::<Result<Vec<_>, _>>()?;
-                    if name == "Math.abs" {
-                        let [n] = numbers.as_slice() else { return Err(Fault::Script(Value::ScriptException("Math.abs argument count".into()))); };
-                        return Ok(Value::Number(match *n { Number::Integer(n) => Number::Integer(n.wrapping_abs()), Number::Real(n) => Number::Real(n.abs()) }));
-                    }
-                    if matches!(name, "Math.min" | "Math.max") {
-                        let [a,b] = numbers.as_slice() else { return Err(Fault::Script(Value::ScriptException("Math.min/max require two arguments".into()))); };
-                        if a.is_nan() || b.is_nan() { return Ok(Value::real(f64::NAN)); }
-                        let n = if (name == "Math.min") == a.compare(*b).is_some_and(|c| c.is_lt()) { *a } else { *b };
-                        return Ok(Value::Number(if matches!((a,b),(Number::Integer(_),Number::Integer(_))) { n } else { Number::Real(n.as_f64()) }));
-                    }
-                    let v = numbers.iter().map(|n| n.as_f64()).collect::<Vec<_>>();
-                    let result = match (name, v.as_slice()) {
-                        ("Math.floor", [x]) => x.floor(),
-                        ("Math.ceil", [x]) => x.ceil(),
-                        ("Math.round", [x]) => (x + 0.5).floor(),
-                        ("Math.sqrt", [x]) => x.sqrt(),
-                        ("Math.pow", [x,y]) => x.powf(*y),
-                        _ => return Err(Fault::Script(Value::ScriptException(format!("{name} argument count")))),
-                    };
-                    Ok(Value::real(result))
+                    math::call(name, &values)
                 }
                 "GetFindObjects" => self.get_find_objects(&values),
                 "FindObjects.AddObject" => self.add_find_object(values.clone()),
@@ -5861,9 +5901,7 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 "parseFloat" => {
-                    if values.len() != 1 {
-                        return Err("parseFloat expects one argument".into());
-                    }
+                    if values.is_empty() { return Ok(boxed_scalar::Scalar::NotANumber.value()); }
                     let input = values[0].text();
                     let text = input.trim_start();
                     let b = text.as_bytes();
@@ -5951,16 +5989,17 @@ impl<'a> Runtime<'a> {
                         base64::encode(&values[0].text())?.into()
                     }))
                 }
-                "isNaN" => {
-                    if values.len() != 1 {
-                        return Err("isNaN expects one argument".into());
-                    }
-                    Ok(Value::Bool(values[0].number().unwrap_or(f64::NAN).is_nan()))
-                }
                 "parseInt" => {
-                    if values.is_empty() || values.len() > 2 {
-                        return Err("parseInt expects text[, radix]".into());
-                    }
+                    if values.is_empty() { return Ok(Value::integer(0)); }
+                    // An explicit radix differs from the omitted automatic
+                    // base. Native accepts integers and Number objects only.
+                    let explicit_radix = match values.get(1) {
+                        None => None,
+                        Some(Value::Number(Number::Integer(n))) => Some(*n as i32),
+                        Some(Value::Scalar(n)) if matches!(**n, boxed_scalar::Scalar::Number(_)) => Some(n.integer()?.integer().unwrap() as i32),
+                        _ => return Err(boxed_scalar::mismatch()),
+                    };
+                    if explicit_radix.is_some_and(|n| !(2..=36).contains(&n)) { return Err(boxed_scalar::mismatch()); }
                     let text = values[0].text();
                     let mut text = text.trim_start();
                     // Native KS maps an empty/null mode to array index zero;
@@ -5977,15 +6016,7 @@ impl<'a> Runtime<'a> {
                         }
                         1i64
                     };
-                    let mut radix = values
-                        .get(1)
-                        .map(Value::number)
-                        .transpose()?
-                        .map(to_i32)
-                        .unwrap_or(0);
-                    if radix != 0 && !(2..=36).contains(&radix) {
-                        return Err("parseInt radix outside 2..36".into());
-                    }
+                    let mut radix = explicit_radix.unwrap_or(0);
                     if (radix == 0 || radix == 16)
                         && (text.starts_with("0x") || text.starts_with("0X"))
                     {
@@ -6009,34 +6040,20 @@ impl<'a> Runtime<'a> {
                     Ok(Value::integer(if count == 0 { 0 } else { n.wrapping_mul(sign) }))
                 }
                 "char" => {
-                    if values.len() != 1 {
-                        return Err("char requires one byte code".into());
-                    }
-                    let n = values[0].number()?;
-                    if !n.is_finite() || n < 0.0 || n > 255.0 || n.fract() != 0.0 {
-                        return Err("char byte code outside 0..255".into());
-                    }
-                    Ok(Value::String(crate::db::decode(&[n as u8]).into()))
+                    let n = boxed_scalar::host_integer(values.first().ok_or_else(boxed_scalar::mismatch)?)? as u8;
+                    Ok(Value::String(if n == 0 { String::new() } else { crate::db::decode(&[n]) }.into()))
                 }
                 "KJSON.parse" => {
-                    let [Value::String(source)] = values.as_slice() else {
-                        return Err("KJSON.parse expects one string".into());
-                    };
-                    kjson::parse(source).map_err(|e| Fault::Script(Value::String(e.into())))
+                    // Native converts the first argument to KS text, ignores
+                    // later arguments and returns null for malformed JSON.
+                    if matches!(values.first(), Some(Value::Object(_) | Value::Array(_))) { return Ok(Value::Null); }
+                    let source = values.first().map(Value::text).unwrap_or_default();
+                    kjson::parse(&source).map_err(Fault::from)
                 }
-                "KJSON.stringify" => {
-                    let [value] = values.as_slice() else {
-                        return Err("KJSON.stringify expects one value".into());
-                    };
-                    kjson::stringify(value)
-                        .map(|s| Value::String(s.into()))
-                        .map_err(Fault::from)
-                }
-                "String" => Ok(Value::String(
-                    values.first().map(Value::text).unwrap_or_default().into(),
-                )),
-                "Number" => Err(Fault::Script(Value::ScriptException("Number requires new".into()))),
-                "Boolean" => Ok(Value::Bool(values.first().is_some_and(Value::truth))),
+                "KJSON.stringify" => kjson::stringify(&values).map(|s| Value::String(s.into())),
+                "Object.valueOf" => Err(Fault::api(7010, "Unknown method")),
+                "String" | "Number" | "Boolean" => Err(Fault::api(7010, "Unknown method")),
+                "scalar.toString" => Ok(Value::String(receiver.as_ref().ok_or("missing scalar receiver")?.text().into())),
                 "At" => {
                     if self.replica_startup {
                         return Ok(Value::Bool(true));
@@ -6110,6 +6127,12 @@ impl<'a> Runtime<'a> {
                 Ok(Value::ReadOnlyObject(o))
             }
             Value::Function(f) => self.invoke_values(f, &values, receiver, label.clone()),
+            // These JavaScript functions are absent from native KS. Their
+            // names read as undefined, but a call is a catchable KS error.
+            // A lexical binding or a with receiver still takes precedence.
+            Value::Null if receiver.is_none() && matches!(label.as_str(), "isNaN" | "isFinite") => {
+                Err(Fault::api(7010, "Unknown method"))
+            }
             Value::Null if matches!(&receiver, Some(Value::Object(o)|Value::Array(o)|Value::ReadOnlyObject(o)|Value::Application(o)) if o.borrow().contains_key(&label)) => Err(Fault::api(7010,"")),
             Value::Null if receiver.is_none()
                 && self.scopes.iter().any(|scope| scope.borrow().contains_key(&label)) => {
@@ -6370,13 +6393,6 @@ fn array_index(key: &str, len: usize) -> Option<usize> {
     }
     key.parse::<usize>().ok().filter(|&i| i < len)
 }
-fn to_i32(n: f64) -> i32 {
-    if !n.is_finite() || n == 0.0 {
-        0
-    } else {
-        n.trunc().rem_euclid(4294967296.0) as u32 as i32
-    }
-}
 // KS distinguishes absent data from numeric zero. Keep this separate from
 // number(): explicit conversions and LongDouble operations have other rules.
 fn null_arithmetic(op: &str, left: &Value, right: &Value) -> Option<Result<Value, Fault>> {
@@ -6444,6 +6460,7 @@ fn field_equal(a: &Value, b: &Value) -> bool {
 }
 fn equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
+        (Value::Scalar(a), Value::Scalar(b)) => !matches!(**a, boxed_scalar::Scalar::NotANumber) && Arc::ptr_eq(a, b),
         (Value::List(a),Value::List(b))=>a.same(b),
         (Value::Css(a),Value::Css(b))=>a.same(b),
         (Value::CssRules(a,_),Value::CssRules(b,_))=>Arc::ptr_eq(a,b),

@@ -75,6 +75,7 @@ fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'stati
         Value::Null => ("NULL", "NULL".into()),
         Value::Bool(v) => ("boolean", v.to_string()),
         Value::Number(_) => ("number", v.text()),
+        Value::Scalar(v) => (v.kind(), v.text()),
         Value::Decimal(v) => ("LongDouble", v.text()),
         Value::String(s) => ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
             "[hidden]".into()
