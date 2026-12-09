@@ -71,22 +71,20 @@ fn append(target: &Value, value: Value) -> Result<(), Fault> {
     }
     Ok(())
 }
-fn text_object(ordered: bool) -> Value {
+pub(super) fn text_object() -> Value {
     object(HashMap::from([
+        ("\0text_object".into(), Value::Bool(true)),
         ("Type".into(), Value::numeric(1.0)),
         ("Format".into(), Value::numeric(0x3000 as f64)),
         (
             "Text".into(),
-            if ordered {
-                InputStream::value(&[])
-            } else {
-                Value::RichStream(Arc::new(super::super::shared_cell::Cell::new(String::new())))
-            },
+            InputStream::value(&[]),
         ),
         (
             "SetFontAttributes".into(),
             Value::Native("report.text.set_fonts".into()),
         ),
+        ("GetFontAttrArray".into(), Value::Native("report.text.fonts".into())),
     ]))
 }
 pub(super) fn text_value(value: &Value) -> Result<String, Fault> {
@@ -108,7 +106,7 @@ fn clone_part(value: &Value, depth: usize) -> Result<Value, Fault> {
         .number()? as u32
     {
         1 => {
-            let out = text_object(true);
+            let out = text_object();
             let m = map(&out)?;
             let mut m = m.borrow_mut();
             m.insert(
@@ -129,6 +127,7 @@ fn clone_part(value: &Value, depth: usize) -> Result<Value, Fault> {
             };
             m.insert("Text".into(), text);
             if let Some(fonts) = source.get("\0fonts") {
+                m.insert("\0fonts".into(), fonts.clone());
                 let mut start = 0.0;
                 let mut ranges = Vec::new();
                 for run in elements(fonts)? {
@@ -373,10 +372,7 @@ impl Runtime<'_> {
         match method {
             "InsertText" | "InsertTable" | "Insert" => {
                 let part = match (method, args) {
-                    ("InsertText", []) => text_object(match &target {
-                        Value::RichField(f) => f.borrow().report,
-                        _ => true,
-                    }),
+                    ("InsertText", []) => text_object(),
                     ("InsertTable", []) => object(HashMap::from([
                         ("Type".into(), Value::numeric(7.0)),
                         ("Rows".into(), collection("rows", vec![])),

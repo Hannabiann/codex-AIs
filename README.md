@@ -1,6 +1,6 @@
 # codex-AIs
 
-Текущий выпуск — **0.41**: [совместимость KS и замена адаптеров](docs/KS_ADAPTER_REVIEW.md), [чтение и запись RegistryRoot](docs/KS_REGISTRY.md).
+Текущий выпуск — **0.42**: [генерация реестров через общий текстовый API KS и совместимый перебор схемы базы](docs/KS_ADAPTER_REVIEW.md), [исправления импорта KS и словарного индекса](docs/KS_IMPORT_0.39.md#совместимость-windows-1251--042), отображение атрибутов в Firefox.
 
 Названия объектов, ролей и примеры поисковых запросов в описании условны. Результаты замеров относятся к исходным данным и запросам. Для выбора формы используйте её код и адрес.
 
@@ -118,7 +118,7 @@ codex-AIs сохраняет существующие данные и формы
 
 ## Быстрый запуск на Windows
 
-Готовая сборка для **Windows x64**: [скачать codex-AIs.exe версии 0.41](https://github.com/Hannabiann/codex-AIs/releases/download/v0.41/codex-AIs.exe). Также доступны [ZIP-архив](https://github.com/Hannabiann/codex-AIs/releases/download/v0.41/codex-AIs-0.41-windows-x86_64.zip) и [страница Releases](https://github.com/Hannabiann/codex-AIs/releases). Rust и средства сборки для запуска не нужны.
+Готовая сборка для **Windows x64**: [скачать codex-AIs.exe версии 0.42](https://github.com/Hannabiann/codex-AIs/releases/download/v0.42/codex-AIs.exe). Также доступны [ZIP-архив](https://github.com/Hannabiann/codex-AIs/releases/download/v0.42/codex-AIs-0.42-windows-x86_64.zip) и [страница Releases](https://github.com/Hannabiann/codex-AIs/releases). Rust и средства сборки для запуска не нужны.
 
 1. Сделайте независимую копию полного комплекта КОДЕКС, например `C:\kodeks-test`. Скопируйте `codex-AIs.exe` в её корень, рядом с `config.db4` и оригинальными EXE.
 2. Остановите другой сервер, работающий с этим комплектом, дождитесь завершения процесса и освобождения порта 8070. Откройте PowerShell и выполните команды ниже, заменив путь к копии на свой.

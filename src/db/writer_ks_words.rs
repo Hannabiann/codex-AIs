@@ -17,14 +17,19 @@ fn nonlexical(word: &[u8]) -> bool {
     word.iter()
         .any(|b| b.is_ascii_digit() || b"/\\-".contains(b))
 }
-fn tokens(bytes: &[u8], title: bool, mut add: impl FnMut(Vec<u8>)) {
+fn tokens(bytes: &[u8], title: bool, legacy_unicode: bool, mut add: impl FnMut(Vec<u8>)) {
     let cleaned = bytes
         .iter()
         .copied()
         .filter(|b| !matches!(b, 0 | 1 | 4 | 5))
         .collect::<Vec<_>>();
     for token in cleaned.split(|b| b"_\t\n\r \x07\xa0".contains(b)) {
-        let token = text_key(&token[..token.len().min(31)]);
+        let token = &token[..token.len().min(31)];
+        let token = if legacy_unicode {
+            // Recognize only the exact profile emitted before the CP1251
+            // uppercase fix, so a repeat import can repair that old index.
+            encoding_rs::WINDOWS_1251.encode(&crate::db::decode(token).to_uppercase()).0.into_owned()
+        } else { text_key(token) };
         let start = token
             .iter()
             .position(|b| !punctuation(*b))
@@ -68,15 +73,21 @@ fn tokens(bytes: &[u8], title: bool, mut add: impl FnMut(Vec<u8>)) {
     }
 }
 pub(super) fn profile(record: &Record) -> BTreeMap<Vec<u8>, u32> {
+    build_profile(record, false)
+}
+pub(super) fn legacy_unicode_profile(record: &Record) -> BTreeMap<Vec<u8>, u32> {
+    build_profile(record, true)
+}
+fn build_profile(record: &Record, legacy_unicode: bool) -> BTreeMap<Vec<u8>, u32> {
     let mut titles = BTreeMap::<Vec<u8>, u64>::new();
     let mut body = BTreeMap::<Vec<u8>, u64>::new();
     for field in record.fields.iter() {
         match &field.value {
             Value::String(s) if field.id == 1 && field.wire_type == 2 => {
-                tokens(s, true, |w| *titles.entry(w).or_default() += 1)
+                tokens(s, true, legacy_unicode, |w| *titles.entry(w).or_default() += 1)
             }
             Value::Text(s) | Value::TextWithMetadata { data: s, .. } if field.wire_type == 4 => {
-                tokens(s, false, |w| *body.entry(w).or_default() += 1)
+                tokens(s, false, legacy_unicode, |w| *body.entry(w).or_default() += 1)
             }
             _ => {}
         }
@@ -86,6 +97,11 @@ pub(super) fn profile(record: &Record) -> BTreeMap<Vec<u8>, u32> {
         .map(|(w, n)| n + titles.get(w).copied().unwrap_or(0))
         .max()
         .unwrap_or(1);
+    // Native normalization also counts words occurring only in the title.
+    // Keep the former denominator when recognizing a legacy profile.
+    let maximum = if legacy_unicode { maximum } else {
+        maximum.max(titles.values().copied().max().unwrap_or(1))
+    };
     let mut out = BTreeMap::new();
     for (word, count) in body {
         let title = titles.get(&word).copied().unwrap_or(0);

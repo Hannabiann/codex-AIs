@@ -47,7 +47,7 @@ enum Stored {
     WritableField(Arc<()>, Arc<()>, SharedDraft, usize),
     Temporary(Id, Arc<super::super::shared_cell::Cell<TempState>>),
     TextBuffer(u8, Arc<super::super::shared_cell::Cell<String>>),
-    InputStream(Id, Arc<()>, Arc<super::super::shared_cell::Cell<StreamData>>),
+    InputStream(Id, Arc<()>, Arc<super::super::shared_cell::Cell<StreamData>>, Option<Arc<super::super::shared_cell::Cell<TextCursor>>>),
     ReadFile(Id, std::path::PathBuf),
     RichText(Id, bool),
     List(Arc<super::super::shared_cell::Cell<record_list::RecordList>>, Option<super::super::database::ScopeHandle>),
@@ -63,7 +63,7 @@ struct SharedDraft {
 impl Stored {
     fn object_id(&self)->Option<Id> {
         match self {
-            Self::Object(id, _) | Self::Function(id) | Self::Document(_, _, id, _) | Self::Temporary(id, _) | Self::InputStream(id, _, _) | Self::ReadFile(id, _) | Self::RichText(id, _) => Some(*id),
+            Self::Object(id, _) | Self::Function(id) | Self::Document(_, _, id, _) | Self::Temporary(id, _) | Self::InputStream(id, _, _, _) | Self::ReadFile(id, _) | Self::RichText(id, _) => Some(*id),
             Self::Draft(d) | Self::WritableField(_, _, d, _) => Some(d.properties),
             _ => None,
         }
@@ -475,7 +475,7 @@ impl Local {
             Value::Object(o) => Stored::Object(self.export_object(o)?, Kind::Object),
             Value::Array(o) => Stored::Object(self.export_object(o)?, Kind::Array),
             Value::ReadOnlyObject(o) => Stored::Object(self.export_object(o)?, Kind::ReadOnly),
-            Value::ReadStream(s) => Stored::InputStream(self.export_object(&s.properties)?,s.identity.clone(),s.core.clone()),
+            Value::ReadStream(s) => Stored::InputStream(self.export_object(&s.properties)?,s.identity.clone(),s.core.clone(),s.text_cursor.clone()),
             Value::File(f) => Stored::ReadFile(self.export_object(&f.properties)?,f.path.clone()),
             Value::RichField(f) => {
                 let (parts,report)={let mut f=f.borrow_mut();(f.share(),f.report)};
@@ -621,10 +621,10 @@ impl Local {
             Stored::TextBuffer(kind, text) => match kind {
                 0 => Value::TextField(text.clone()), 1 => Value::TextStream(text.clone()), _ => Value::RichStream(text.clone()),
             },
-            Stored::InputStream(id,identity,core) => {
+            Stored::InputStream(id,identity,core,text_cursor) => {
                 let properties=self.object(*id)?;
                 self.refresh(*id,&properties)?;
-                Value::ReadStream(Rc::new(InputStream {properties,identity:identity.clone(),core:core.clone()}))
+                Value::ReadStream(Rc::new(InputStream {properties,identity:identity.clone(),core:core.clone(),text_cursor:text_cursor.clone()}))
             }
             Stored::ReadFile(id,path) => {
                 let properties=self.object(*id)?;

@@ -314,7 +314,7 @@ impl Runtime<'_> {
                         };
                         let base = pop(&mut stack)?.into_value(self)?;
                         let invalid_delete = Self::invalid_array_delete(&base, &key);
-                        let key = Self::property_key(&base, key);
+                        let key = Self::checked_property_key(&base, key)?;
                         stack.push(Cell::Member(base, key, invalid_delete));
                     }
                     0x32 => {
