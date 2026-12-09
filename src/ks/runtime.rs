@@ -248,6 +248,26 @@ struct InputStream {
     identity: Arc<()>,
     core: Arc<super::shared_cell::Cell<StreamData>>,
     properties: Object,
+    text_cursor: Option<Arc<super::shared_cell::Cell<TextCursor>>>,
+}
+#[derive(Debug, Default, Clone, Copy)]
+struct TextCursor { position: usize, copied_write_end: Option<usize>, closed: bool }
+struct StreamGuard<'a> {
+    core: std::sync::MutexGuard<'a, StreamData>,
+    cursor: Option<std::sync::MutexGuard<'a, TextCursor>>,
+    saved: TextCursor,
+}
+impl std::ops::Deref for StreamGuard<'_> { type Target=StreamData; fn deref(&self)->&StreamData { &self.core } }
+impl std::ops::DerefMut for StreamGuard<'_> { fn deref_mut(&mut self)->&mut StreamData { &mut self.core } }
+impl Drop for StreamGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(cursor) = &mut self.cursor {
+            **cursor = TextCursor { position:self.core.position, copied_write_end:self.core.copied_write_end, closed:self.core.closed };
+            self.core.position = self.saved.position;
+            self.core.copied_write_end = self.saved.copied_write_end;
+            self.core.closed = self.saved.closed;
+        }
+    }
 }
 impl InputStream {
     fn copy_to(source:&Self,target:&Self)->Result<(),Fault> {
@@ -270,8 +290,23 @@ impl InputStream {
             let mut a=source.borrow_mut();let mut b=target.borrow_mut();copy(&mut a,&mut b,file)
         } else {let mut b=target.borrow_mut();let mut a=source.borrow_mut();copy(&mut a,&mut b,file)}
     }
-    fn borrow(&self)->std::sync::MutexGuard<'_,StreamData> { self.core.borrow() }
-    fn borrow_mut(&self)->std::sync::MutexGuard<'_,StreamData> { self.core.borrow_mut() }
+    fn borrow(&self)->StreamGuard<'_> {
+        let cursor = self.text_cursor.as_ref().map(|cursor| cursor.borrow());
+        let mut core = self.core.borrow();
+        let saved = TextCursor { position:core.position, copied_write_end:core.copied_write_end, closed:core.closed };
+        if let Some(cursor) = &cursor {
+            core.position = cursor.position.min(core.data.len());
+            core.copied_write_end = cursor.copied_write_end;
+            core.closed = cursor.closed;
+        }
+        StreamGuard {core,cursor,saved}
+    }
+    fn borrow_mut(&self)->StreamGuard<'_> { self.borrow() }
+    fn text_view(&self)->Value {
+        let Value::ReadStream(mut view) = Self::from_core(self.core.clone()) else {unreachable!()};
+        Rc::get_mut(&mut view).unwrap().text_cursor = Some(Arc::new(super::shared_cell::Cell::new(TextCursor::default())));
+        Value::ReadStream(view)
+    }
     fn value(data:&[u8])->Value {
         Self::from_core(Arc::new(super::shared_cell::Cell::new(StreamData {
             native_memory:false,virtual_text:false,data:data.to_vec(),encoded_extra:0,position:0,copied_write_end:None,
@@ -279,7 +314,7 @@ impl InputStream {
         })))
     }
     fn from_core(core:Arc<super::shared_cell::Cell<StreamData>>)->Value {
-        Value::ReadStream(Rc::new(Self {identity:Arc::new(()),core,properties:Rc::new(RefCell::new(HashMap::from([
+        Value::ReadStream(Rc::new(Self {identity:Arc::new(()),core,text_cursor:None,properties:Rc::new(RefCell::new(HashMap::from([
             ("Escape".into(),Value::Null),
             ("escapeStr".into(),Value::String("".into())),
             ("CharSet".into(),Value::Null),
@@ -769,19 +804,22 @@ impl<'a> Runtime<'a> {
     fn database(schema: &crate::db::schema::Schema, scope: u32) -> Value {
         let mut areas = HashMap::new();
         areas.insert("\0enumerate_numeric".into(), Value::Bool(true));
+        areas.insert("\0typename".into(), Value::String("DefAreas".into()));
         for a in schema.areas.values() {
             let mut fields = HashMap::new();
             fields.insert("\0enumerate_numeric".into(), Value::Bool(true));
+            fields.insert("\0typename".into(), Value::String("DefArea".into()));
             fields.insert("Name".into(), Value::String(a.name.clone().into()));
             fields.insert("Area".into(), Value::numeric(a.id as f64));
             fields.insert("Tag".into(), Value::numeric(a.flags as f64));
             for f in a.fields.values() {
                 let obj = Value::ReadOnlyObject(Rc::new(RefCell::new(HashMap::from([
+                    ("\0typename".into(), Value::String("DefField".into())),
                     ("Name".into(), Value::String(f.name.clone().into())),
                     ("Attr".into(), Value::numeric(f.id as f64)),
                     ("Type".into(), Value::numeric(f.kind as f64)),
                     ("Tag".into(), Value::numeric(f.flags as f64)),
-                    ("Link".into(), Value::numeric(f.reference as f64)),
+                    ("Link".into(), if f.kind == 5 { Value::numeric(f.reference as f64) } else { Value::Null }),
                 ]))));
                 fields.insert(f.id.to_string(), obj.clone());
                 fields.insert(f.name.clone(), obj);
@@ -1503,9 +1541,9 @@ impl<'a> Runtime<'a> {
         for (at, ch) in text.char_indices() {
             if chars.contains(ch) {
                 self.write(&text[start..at])?;
-                self.invoke(
+                self.invoke_bound_values(
                     filter.clone(),
-                    vec![Value::String(ch.to_string().into())],
+                    &[Value::String(ch.to_string().into())],
                     Some(Value::HttpOutput),
                     "Output.Escape".into(),
                 )?;
@@ -2004,8 +2042,16 @@ impl<'a> Runtime<'a> {
         if let Value::Array(o) | Value::Object(o) = &value {shared_graph::refresh(o)?;}
         let numeric_keys = matches!(
             &value,
-            Value::Array(_) | Value::Arguments(_) | Value::List(_) | Value::StoredField(_) | Value::Database(_)
-        );
+            Value::Array(_) | Value::Arguments(_) | Value::List(_) | Value::StoredField(_)
+                | Value::RichField(_) | Value::Database(_)
+        ) || matches!(&value, Value::Object(o)
+            if o.borrow().contains_key("\0report_collection"))
+            // Native schema collections enumerate area/attribute numbers, not
+            // their string aliases or metadata properties. Other read-only
+            // objects retain their own enumeration contract.
+            || matches!(&value, Value::ReadOnlyObject(o)
+                if matches!(o.borrow().get("\0typename"), Some(Value::String(kind))
+                    if matches!(kind.as_ref(), "DefAreas" | "DefArea")));
         let mut keys = match value {
             Value::RichField(f) => (0..f.borrow().len()?).map(|i|i.to_string()).collect(),
             Value::StoredField(f) => (0..f.text_object_count()?)
@@ -2206,6 +2252,16 @@ impl<'a> Runtime<'a> {
             Value::Number(Number::Real(n)) => !n.is_finite() || n.fract() != 0.0,
             _ => false,
         }
+    }
+    fn checked_property_key(base: &Value, key: Value) -> Result<String, Fault> {
+        // Native undefined values distinguish numeric indexing (7002) from
+        // named member lookup (7010). Check before converting the key to text.
+        if matches!(base, Value::Null)
+            && (!matches!(&key, Value::String(_)) || key.text().parse::<f64>().is_ok())
+        {
+            return Err(Fault::api(7002, "Type mismatch"));
+        }
+        Ok(Self::property_key(base, key))
     }
     fn property_key(base: &Value, key: Value) -> String {
         let key = match key {
@@ -2788,6 +2844,13 @@ impl<'a> Runtime<'a> {
                 }
             }
             (Value::Object(o), _) => {
+                if key == "Text" && o.borrow().get("\0text_object").is_some_and(Value::truth) {
+                    if let Some(Value::ReadStream(stream)) = o.borrow().get(&key) {
+                        // Every Text getter opens an independent cursor over the
+                        // same bytes. Reading a cell must not consume its render.
+                        return Ok(stream.text_view());
+                    }
+                }
                 if key == "prototype" {
                     if let Some(value) = o.borrow().get("\0constructor").cloned() { return Ok(value); }
                 }
@@ -3492,6 +3555,7 @@ impl<'a> Runtime<'a> {
                                     return Err("FontAttribute expects no arguments".into());
                                 }
                                 let mut o = HashMap::new();
+                                o.insert("\0font_attribute".into(), Value::Bool(true));
                                 for name in ["bold", "italic", "underline", "strikeout"] {
                                     o.insert(name.into(), Value::Bool(false));
                                 }
@@ -3732,7 +3796,7 @@ impl<'a> Runtime<'a> {
                 let key = self.eval(key)?;
 
                 let base = self.eval(base)?;
-                let key = Self::property_key(&base, key);
+                let key = Self::checked_property_key(&base, key)?;
                 self.member(base, key)
             }
             Expr::Call(f, args) => {
@@ -4838,8 +4902,10 @@ impl<'a> Runtime<'a> {
                     "close" if values.is_empty() => {
                         s.closed = true;
                         s.copied_write_end = None;
-                        s.data.clear();
-                        s.encoded_extra = 0;
+                        if stream.text_cursor.is_none() {
+                            s.data.clear();
+                            s.encoded_extra = 0;
+                        }
                         Ok(Value::Null)
                     }
                     _ => Err("unsupported input stream method/arguments".into()),
@@ -5388,14 +5454,8 @@ impl<'a> Runtime<'a> {
                     m.insert("SetWhereObj".into(), Value::Native("formList.SetWhereObj".into()));
                 }
                 if method == "InsertText" {
-                    m.insert(
-                        "SetFontAttributes".into(),
-                        Value::Native("report.text.set_fonts".into()),
-                    );
-                    m.insert(
-                        "Text".into(),
-                        Value::RichStream(Arc::new(super::shared_cell::Cell::new(String::new()))),
-                    );
+                    let text = report_document::map(&report_document::text_object())?;
+                    m.extend(text.borrow().clone());
                 }
                 let object = Rc::new(RefCell::new(m));
                 form_doc::RichText::push(&field, object.clone())?;
@@ -6069,6 +6129,17 @@ impl<'a> Runtime<'a> {
         _label: String,
     ) -> Result<Value, Fault> {
         let receiver = receiver.filter(|value| !class::receiver(value));
+        self.invoke_bound_values(f, values, receiver, _label)
+    }
+    // Host callbacks (e.g. Stream.Escape) bind the host object explicitly.
+    // Unlike ordinary Class extension calls, they must retain that receiver.
+    fn invoke_bound_values(
+        &mut self,
+        f: Rc<Function>,
+        values: &[Value],
+        receiver: Option<Value>,
+        _label: String,
+    ) -> Result<Value, Fault> {
         // Retain the exact native job for fatal-fault reporting, without
         // changing another executor's explicitly joined job or its signals.
         if self.scheduled_request && _label == "_executeJob" {
@@ -6076,10 +6147,6 @@ impl<'a> Runtime<'a> {
                 self.scheduled_job = Some(job.clone());
             }
         }
-        // Keep the caller's arguments available for error diagnostics without
-        // cloning the vector on every call. Only registry argument rewriting
-        // needs an owned vector before binding the function parameters.
-        let mut values = std::borrow::Cow::Borrowed(values);
         shared_graph::refresh(&f.properties)?;
         if _label == "waitForJobEnd"
             && matches!(f.properties.borrow().get("\0name"), Some(Value::String(name)) if **name == *"mp_at_CJobsQueue_waitForJobEnd")
@@ -6093,15 +6160,6 @@ impl<'a> Runtime<'a> {
             if self.registry_is_filter_only(&owner)? {
                 return Ok(Value::Null);
             }
-        }
-        let registry_cell = if _label == "fullCell" {
-            self.registry_cell_target(values.to_mut())?
-        } else {
-            None
-        };
-        if _label == "CRegGenerator_getArrayCells" && self.get("bword")?.text() != "1" {
-            let owner = receiver.clone().unwrap_or(self.get("this")?);
-            self.assign_member(owner, "isDirectHTML".into(), Value::Bool(true))?;
         }
         if _label == "jc_expandXPathExcelCells"
             || f.name.as_deref() == Some("jc_expandXPathExcelCells")
@@ -6180,27 +6238,12 @@ impl<'a> Runtime<'a> {
             other => other,
         })?;
         match r {
-            Flow::Return(v) => {
-                if let Some(field) = registry_cell {
-                    let html = self.rich_html(&field)?;
-                    if !html.is_empty() {
-                        return Ok(Value::String((html + &v.text()).into()));
-                    }
-                }
-                Ok(v)
-            }
-            Flow::Next => {
-                if let Some(field) = registry_cell {
-                    let html = self.rich_html(&field)?;
-                    if !html.is_empty() {
-                        return Ok(Value::String(html.into()));
-                    }
-                }
-                Ok(Value::Null)
-            }
+            Flow::Return(v) => Ok(v),
+            Flow::Next => Ok(Value::Null),
             _ => Err("break/continue escaped function".into()),
         }
     }
+
     pub fn enable_report_stream(&mut self, sender: crate::server::streaming::Sender, preview: bool) {
         if preview || self.get("mode").is_ok_and(|v| v.text() == "1") {
             self.http_stream = Some(crate::server::streaming::Producer::new(sender));

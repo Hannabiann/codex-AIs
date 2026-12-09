@@ -114,7 +114,7 @@ fn number(out: &mut Vec<u8>, mut n: u32) {
     }
     out.extend_from_slice(&buf[at..]);
 }
-pub(super) fn encode(word: &[u8], postings: &[(u32, u32)]) -> Vec<u8> {
+fn encode(word: &[u8], postings: &[(u32, u32)]) -> Vec<u8> {
     let uniform = postings.iter().all(|(_, weight)| *weight == 255);
     let mut out = vec![word.len() as u8 | if uniform { 128 } else { 0 }];
     out.extend(word);
@@ -127,6 +127,40 @@ pub(super) fn encode(word: &[u8], postings: &[(u32, u32)]) -> Vec<u8> {
         for (_, weight) in postings {
             number(&mut out, *weight);
         }
+    }
+    out
+}
+pub(super) fn encoded_entries(word: &[u8], postings: &[(u32, u32)]) -> Vec<Vec<u8>> {
+    // kodweb's word-key workspace is 256 bytes (0081fc14). A count-only
+    // split can produce keys over 700 bytes: readable, but unsafe for native
+    // updates. Bound the encoded bytes as well, leaving room for native edits.
+    fn number_len(n: u32) -> usize {
+        ((32 - n.leading_zeros()).max(1) as usize).div_ceil(7)
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < postings.len() {
+        let mut end = start;
+        let mut deltas = 0;
+        let mut weights = 0;
+        let mut uniform = true;
+        while end < postings.len() && end - start < 250 {
+            let next_deltas = deltas + if end == start { 0 }
+                else { number_len(postings[end].0 - postings[end - 1].0) };
+            let next_weights = weights + number_len(postings[end].1);
+            let next_uniform = uniform && postings[end].1 == 255;
+            let bytes = word.len() + 6 + next_deltas
+                + if next_uniform { 0 } else { next_weights };
+            if bytes > 250 { break; }
+            deltas = next_deltas;
+            weights = next_weights;
+            uniform = next_uniform;
+            end += 1;
+        }
+        // A single posting has at most 43 bytes, even with a 32-byte word.
+        debug_assert!(end > start);
+        out.push(encode(word, &postings[start..end]));
+        start = end;
     }
     out
 }
@@ -188,7 +222,13 @@ pub(super) fn update(
             let prior_title_only = before.get(&oid).filter(|r| super::kod::executable(r.area))
                 .map(|r| title(r, schema).map(|words| words.into_iter().map(|w| (w, 0x600)).collect::<BTreeMap<_, _>>()))
                 .transpose()?;
-            if !missing_only && prior_title_only.as_ref() != Some(&observed) {
+            // Recognize the exact older Unicode-to-CP1251 profile, not an
+            // arbitrary mismatch. Replacement below removes all postings of
+            // this OID and installs the native single-byte profile.
+            let prior_unicode = !missing_only && prior_title_only.as_ref() != Some(&observed)
+                && before.get(&oid).filter(|r| super::kod::executable(r.area))
+                    .is_some_and(|r| ks_words::legacy_unicode_profile(r) == observed);
+            if !missing_only && prior_title_only.as_ref() != Some(&observed) && !prior_unicode {
                 return Err(format!("DB40 word index differs from the record profile (OID {oid})"));
             }
         }
@@ -204,9 +244,7 @@ pub(super) fn update(
     let mut items = Vec::new();
     for (word, postings) in entries {
         let postings = postings.into_iter().collect::<Vec<_>>();
-        for chunk in postings.chunks(250) {
-            items.push(encode(&word, chunk));
-        }
+        items.extend(encoded_entries(&word, &postings));
     }
     for block in tree.blocks {
         image.release_frame(block, b'L')?;

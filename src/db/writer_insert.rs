@@ -121,7 +121,7 @@ pub(in crate::db::writer) fn registry_words(index:&mut MainKey,image:&mut Image,
         for oid in add {postings.insert(oid,0x600);}
         for k in keys {let (next,removed)=tree.remove(root,&k)?;if !removed{return Err("registry word key disappeared".into());}root=next;}
         let postings=postings.into_iter().collect::<Vec<_>>();
-        for chunk in postings.chunks(250){root=tree.upsert(root,super::super::user_index::encode(&word,chunk))?;}
+        for entry in super::super::user_index::encoded_entries(&word,&postings){root=tree.upsert(root,entry)?;}
     }
     Ok(root)
 }

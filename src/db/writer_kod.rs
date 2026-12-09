@@ -294,7 +294,9 @@ pub(crate) fn import_by_oid(path: &Path, record: &Record) -> Result<(), String> 
             _ => None,
         }
     };
-    if current.as_ref() == Some(record) {
+    // An identical KS record may still have an older word-index profile.
+    // Run its checked index update on explicit reimport as native Write does.
+    if current.as_ref() == Some(record) && !executable(record.area) {
         return Ok(());
     }
     commit(path, record, current.as_ref())

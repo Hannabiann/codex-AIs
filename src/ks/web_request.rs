@@ -484,6 +484,10 @@ impl Runtime<'_> {
             );
         }
         let directory = Rc::new(RefCell::new(directory.borrow().clone()));
+        // Base belongs to BaseVirtualDir, not to the HTTP Connection. Keep it
+        // on Request.PathObject; copying it here also exposes an unintended
+        // global Base to scripts which did not declare one.
+        directory.borrow_mut().remove("Base");
         directory
             .borrow_mut()
             .insert("\0typename".into(), Value::String("Connection".into()));

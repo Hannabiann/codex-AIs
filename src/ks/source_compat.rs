@@ -44,14 +44,6 @@ const DELETE_OBJECT_ID: (usize, [u8; 32]) = (
 const DELETE_LINK_SCAN: &str = "    for (var i in struct) {  \n        var areanum = struct[i];  \n        for (var j in areanum) {  \n            var field = areanum[j];  \n            if ( field.Type == 5 && (flong == 1 || field.Link == area) ) {  \n";
 const SELECTED_DELETE_LINKS: &str = "    var __codex_fields = __codex_LinkFields(struct, area, flong == 1);\n    for (var i = 0; i < __codex_fields.length; i++) {\n        var areanum = __codex_fields[i][0];\n        {\n            var field = __codex_fields[i][1];\n            if (true) {\n";
 
-const REGISTRY_LIBRARY_ID: (usize, [u8; 32]) = (
-    74065,
-    [
-        170, 124, 26, 255, 64, 134, 92, 242, 93, 22, 200, 248, 150, 164, 250, 191, 151, 43, 102,
-        58, 105, 33, 248, 216, 95, 193, 9, 115, 166, 108, 168, 117,
-    ],
-);
-
 const USER_REGISTRATION_ID: (usize, [u8; 32]) = (
     104945,
     [
@@ -138,18 +130,9 @@ pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
 
 
 
-pub fn document_source(oid: u32, attribute: u16, source: &str) -> Cow<'_, str> {
+pub fn document_source(_oid: u32, attribute: u16, source: &str) -> Cow<'_, str> {
     if attribute == 3 {
         if let Some(source) = exchange::library(source) { return Cow::Owned(source); }
-    }
-    // Direct HTML is our portable output path; an empty header has no first
-    // cell whose width could be normalized. Keep all nested registry work.
-    if oid == 730099386 && attribute == 3 && matches_source(source, REGISTRY_LIBRARY_ID) {
-        return Cow::Owned(source.replacen(
-            "if (g_mode.isDirectHTML && (this.widthabsolute",
-            "if (g_mode.isDirectHTML && this.arrayCells.length > 0 && (this.widthabsolute",
-            1,
-        ));
     }
     Cow::Borrowed(source)
 }

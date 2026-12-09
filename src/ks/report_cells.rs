@@ -1,5 +1,4 @@
-//! Transient formatted cells for native registry callbacks in HTML output.
-//! Stored documents remain read-only; these objects exist for one cell only.
+//! Font ranges of transient text objects, and registry filter-only detection.
 use super::*;
 
 impl Runtime<'_> {
@@ -29,32 +28,6 @@ impl Runtime<'_> {
         }
         Ok(true)
     }
-    pub(super) fn registry_cell_target(
-        &self,
-        values: &mut Vec<Value>,
-    ) -> Result<Option<Value>, Fault> {
-        if values.get(2).is_some_and(|v| !matches!(v, Value::Null)) {
-            return Ok(None);
-        }
-        let mode = self.get("g_mode")?;
-        if matches!(mode, Value::Null) || !self.member(mode, "isDirectHTML".into())?.truth() {
-            return Ok(None);
-        }
-        let Some(cell) = values.first() else {
-            return Ok(None);
-        };
-        if matches!(
-            self.member(cell.clone(), "getFunctionValue".into())?,
-            Value::Null
-        ) {
-            return Ok(None);
-        }
-        let field = Value::RichField(Rc::new(RefCell::new(form_doc::RichText::default())));
-        values.resize(3, Value::Null);
-        values[2] = field.clone();
-        Ok(Some(field))
-    }
-
     pub(super) fn report_set_font_attributes(&self,receiver:Option<Value>,values:&[Value])->Result<Value,Fault> {
         let object=match &receiver {Some(Value::Object(o))=>Some(o.clone()),_=>None};
         let change=shared_graph::Mutation::begin(object.as_ref(),None)?;
@@ -69,19 +42,15 @@ impl Runtime<'_> {
         let Some(Value::Object(object)) = receiver else {
             return Err("text font receiver missing".into());
         };
-        if let [Value::Object(attributes)] = values {
-            object.borrow_mut().insert(
-                "\0font_default".into(),
-                Value::Object(Rc::new(RefCell::new(attributes.borrow().clone()))),
-            );
-            return Ok(Value::Null);
-        }
-        if !(2..=3).contains(&values.len()) {
+        if !(1..=3).contains(&values.len()) {
             return Err("SetFontAttributes expects attributes, start[, count]".into());
         }
-        let Value::Object(attributes) = &values[0] else {
-            return Err("font attributes expected".into());
+        let (Value::Object(attributes) | Value::ReadOnlyObject(attributes)) = &values[0] else {
+            return Err(Fault::api(7002, "Type mismatch"));
         };
+        if !attributes.borrow().get("\0font_attribute").is_some_and(Value::truth) {
+            return Err(Fault::api(7002, "Type mismatch"));
+        }
         let length = match object.borrow().get("Text") {
             Some(Value::ReadStream(text)) => text.borrow().data.len(),
             Some(Value::TextStream(text) | Value::RichStream(text)) => {
@@ -89,52 +58,78 @@ impl Runtime<'_> {
             }
             _ => return Err("text stream missing".into()),
         };
-        let start = values[1].number()?;
+        let old = object.borrow().get("\0font_ranges").cloned();
+        let mut ranges = if let Some(old) = old {
+            report_document::elements(&old)?.into_iter().map(|range| {
+                let range = report_document::map(&range)?;
+                let start = report_document::number(&range, "start", 0.0)? as usize;
+                let count = report_document::number(&range, "count", 0.0)? as usize;
+                let attrs = range.borrow().clone();
+                Ok((start, count, attrs))
+            }).collect::<Result<Vec<_>, Fault>>()?
+        } else { Vec::new() };
+        let encoded_length = length + 2 * ranges.len();
+        let start = values.get(1).map(Value::number).transpose()?.unwrap_or(0.0);
         let count = values
             .get(2)
             .map(Value::number)
             .transpose()?
-            .unwrap_or(length as f64 - start);
+            .unwrap_or(encoded_length as f64 - start);
         if !start.is_finite()
             || !count.is_finite()
             || start < 0.0
             || count < 0.0
             || start.fract() != 0.0
             || count.fract() != 0.0
-            || start + count > length as f64
+            || start + count > encoded_length as f64
         {
             return Err("font range outside text".into());
         }
-        let mut run = attributes.borrow().clone();
-        run.insert("start".into(), Value::numeric(start));
-        run.insert("count".into(), Value::numeric(count));
-        let mut object = object.borrow_mut();
-        let runs = object.entry("\0font_ranges".into()).or_insert_with(|| {
-            Value::Array(Rc::new(RefCell::new(HashMap::from([(
-                "length".into(),
-                Value::numeric(0.0),
-            )]))))
-        });
-        let Value::Array(runs) = runs else {
-            return Err("invalid font ranges".into());
+        // Positions count native opening/closing font markers. Keep plain
+        // ranges for renderers and translate only at the public API boundary.
+        let plain_position = |encoded: usize| {
+            let mut extra = 0;
+            for (index, (start, count, _)) in ranges.iter().enumerate() {
+                let open = start + 2 * index;
+                let close = open + count + 1;
+                if open < encoded { extra += 1; }
+                if close < encoded { extra += 1; }
+            }
+            encoded.saturating_sub(extra).min(length)
         };
-        let runs=runs.clone();
-        drop(object);
-        let change=shared_graph::Mutation::begin(Some(&runs),None)?;
-        let mut runs = runs.borrow_mut();
-        let n = runs["length"].number()? as usize;
-        if n >= 1000 {
-            return Err("text font range limit".into());
+        let from = plain_position(start as usize);
+        let to = plain_position((start + count) as usize);
+        if from >= to { return Ok(Value::Null); }
+        let mut updated = Vec::new();
+        for (start, count, attrs) in ranges.drain(..) {
+            let end = start + count;
+            if end <= from || start >= to {
+                updated.push((start, count, attrs));
+            } else {
+                if start < from { updated.push((start, from - start, attrs.clone())); }
+                if end > to { updated.push((to, end - to, attrs)); }
+            }
         }
-        runs.insert(n.to_string(), Value::Object(Rc::new(RefCell::new(run))));
-        runs.insert("length".into(), Value::numeric(n as f64 + 1.0));
-        drop(runs);
-        change.finish(Ok(Value::Null))
+        updated.push((from, to - from, attributes.borrow().clone()));
+        updated.sort_by_key(|r| r.0);
+        let extra = updated.len() * 2;
+        let runs = updated.into_iter().map(|(start, count, mut attrs)| {
+            attrs.insert("start".into(), Value::integer(start as i64));
+            attrs.insert("count".into(), Value::integer(count as i64));
+            report_document::object(attrs)
+        }).collect();
+        let mut object = object.borrow_mut();
+        object.insert("\0font_ranges".into(), report_document::collection("font-ranges", runs));
+        object.remove("\0fonts");
+        if let Some(Value::ReadStream(stream)) = object.get("Text") {
+            stream.borrow_mut().encoded_extra = extra;
+        }
+        Ok(Value::Null)
     }
 }
 
 pub(super) fn formatted_text(text: &str, ranges: Option<&Value>) -> Result<String, Fault> {
-    let Some(Value::Array(ranges)) = ranges else {
+    let Some(Value::Array(ranges) | Value::Object(ranges)) = ranges else {
         return Ok(escape_text(text));
     };
     let chars = text.chars().collect::<Vec<_>>();

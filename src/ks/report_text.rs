@@ -63,10 +63,11 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8], scope: u32) -> R
             // the closing one. Link/section markers do not create font spans.
             spans.sort_unstable_by_key(|&(pos, _, _)| pos);
             let runs = spans.into_iter().map(|(pos, count, flags)| {
-                let attrs = ["bold", "italic", "underline", "strikeout"]
+                let mut attrs: HashMap<String, Value> = ["bold", "italic", "underline", "strikeout"]
                     .iter().enumerate()
                     .map(|(i, name)| (name.to_string(), Value::Bool(flags & (1 << i) != 0)))
                     .collect();
+                attrs.insert("\0font_attribute".into(), Value::Bool(true));
                 object(HashMap::from([
                     ("pos".into(), Value::integer(pos as i64)),
                     ("count".into(), Value::integer(count as i64)),
@@ -160,7 +161,7 @@ fn item_value(value: &crate::rich_text::Item, bytes: &[u8], scope: u32) -> Resul
 }
 
 pub(super) fn font_attributes(receiver: Option<Value>, args: &[Value]) -> Result<Value, Fault> {
-    let Some(Value::ReadOnlyObject(o)) = receiver else {
+    let Some(Value::ReadOnlyObject(o) | Value::Object(o)) = receiver else {
         return Err("text font receiver missing".into());
     };
     let integer = |index: usize, default: i64| match args.get(index) {
@@ -170,7 +171,25 @@ pub(super) fn font_attributes(receiver: Option<Value>, args: &[Value]) -> Result
     };
     let start = integer(0, 0)?;
     let end = start + integer(1, i32::MAX as i64)?;
-    let fonts = o.borrow().get("\0fonts").cloned();
+    let fonts = if let Some(fonts) = o.borrow().get("\0fonts").cloned() {
+        Some(fonts)
+    } else if o.borrow().contains_key("\0font_ranges") {
+        let ranges = o.borrow().get("\0font_ranges").cloned().unwrap();
+        let mut spans = Vec::new();
+        for (i, range) in report_document::elements(&ranges)?.into_iter().enumerate() {
+            let attrs = report_document::map(&range)?;
+            let mut attrs = attrs.borrow().clone();
+            let start = attrs.remove("start").ok_or("font start missing")?.number()? as i64;
+            let count = attrs.remove("count").ok_or("font count missing")?.number()? as i64;
+            attrs.insert("\0font_attribute".into(), Value::Bool(true));
+            spans.push(object(HashMap::from([
+                ("pos".into(), Value::integer(start + 2 * i as i64)),
+                ("count".into(), Value::integer(count + 1)),
+                ("attributes".into(), object(attrs)),
+            ])));
+        }
+        Some(array(spans))
+    } else { None };
     let mut runs = Vec::new();
     if let Some(Value::Array(fonts)) = fonts {
         let fonts = fonts.borrow();
