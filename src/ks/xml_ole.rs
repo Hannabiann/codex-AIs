@@ -27,7 +27,7 @@ fn file_encoding(source: &str) -> Result<&'static encoding_rs::Encoding, String>
     encoding_rs::Encoding::for_label(name.as_bytes())
         .ok_or_else(|| format!("Unknown XML encoding {name}"))
 }
-fn decode_file(bytes: &[u8]) -> Result<String, String> {
+pub(super) fn decode_file(bytes: &[u8]) -> Result<String, String> {
     let (encoding, skip) = if bytes.starts_with(&[0xff, 0xfe]) {
         (encoding_rs::UTF_16LE, 2)
     } else if bytes.starts_with(&[0xfe, 0xff]) {

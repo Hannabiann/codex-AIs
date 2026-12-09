@@ -5,14 +5,8 @@ use crate::{
     ks::runtime::Runtime,
     server::RequestContext,
 };
-#[path = "distribution_blocking.rs"]
-mod blocking;
-
-const MENU: &str = "<nav aria-label='Распределение судебных дел' class='distribution-menu'>\
-<a class='mp_button' href='/20a?change_difficult_katsp'>Изменение сложности</a>\
-<a class='mp_button' href='/20a?raspredkategory'>Установка категорий</a>\
-<a class='mp_button' href='/20a?RaspredSettingsBlockedInnForJudges'>Настройка блокирования</a>\
-<a class='mp_button' href='/20a?restorekp'>Восстановить КП судей</a></nav>";
+#[path = "distribution_file.rs"]
+pub(super) mod blocking;
 
 const SETTING_NAMES: &[&str] = &[
     "AutoRaspred",
@@ -55,13 +49,6 @@ const SETTING_NAMES: &[&str] = &[
     "Raspred_UseBlockInnForJudges",
 ];
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
 fn branch(engine: &Db4Engine, dir: &VirtualDir) -> Result<u32, String> {
     let r = &engine.registry;
     let mut found = None;
@@ -200,58 +187,4 @@ pub(super) fn guard_child(
     // The native child script loads libassign and checks its additional password.
     // Loading it here as well would register the same KS module twice.
     Ok(None)
-}
-pub(super) fn page(
-    engine: &Db4Engine,
-    _dir: &VirtualDir,
-    runtime: &mut Runtime,
-    request: &RequestContext,
-) -> Result<Reply, String> {
-    if !matches!(request.method.as_str(), "GET" | "POST" | "HEAD") {
-        return Ok(reply(405, "Требуется GET или POST".into()));
-    }
-    let admin = engine
-        .resolve_virtual_dir("/admin/")
-        .ok_or("Каталог администратора отсутствует")?;
-    let auth::Access::Authenticated(user) =
-        auth::check(engine, admin, request.authorization.as_deref())?
-    else {
-        return Ok(reply(403, "Требуются права администратора".into()));
-    };
-    let command = "RaspredSettingsBlockedInnForJudges";
-    let ast = runtime.parse_cached(
-        &r#"mp_loadLibs("libassign");
-        if (!mp_CMode_isAdmin()) return;
-        if (la__isPassRequired() && (CheckSession == null || !la_isSecureAccessGranted())) {
-            la_passRequest("$COMMAND",inst); return;
-        }
-        {/CODEX_DISTRIBUTION_GRANTED/}"#
-            .replace("$COMMAND", command),
-    )?;
-    let guard = runtime.render(&ast)?;
-    if guard.trim() != "CODEX_DISTRIBUTION_GRANTED" {
-        return Ok(reply(if guard.is_empty() { 403 } else { 200 }, guard));
-    }
-    let path = &engine.volumes.first().ok_or("Отсутствует config.db4")?.path;
-    static TOKENS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, String>>> =
-        std::sync::OnceLock::new();
-    let token = {
-        let mut map = TOKENS
-            .get_or_init(Default::default)
-            .lock()
-            .map_err(|_| "Таблица сеансов недоступна")?;
-        if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(user.oid) {
-            slot.insert(crate::settings::nonce().map_err(|e| e.to_string())?);
-        }
-        map[&user.oid].clone()
-    };
-    if request.method == "POST" && form(request, "token") != Some(token.as_str()) {
-        return Ok(reply(403, "Откройте форму заново".into()));
-    }
-    blocking::page(
-        path.parent().ok_or("Нет корня базы")?,
-        runtime,
-        request,
-        &token,
-    )
 }

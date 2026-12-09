@@ -47,17 +47,6 @@ pub fn guard(
                 return Ok(Some(reply(405, "Для сохранения требуется POST")));
             }
         }
-        // Some native forms instantiate their registry-backed sections during
-        // GET. Permit only empty-key initialization after the same admin check
-        // used for saving; SetValue/SaveState still require the guarded POST.
-        if request.method == "GET" {
-            if let Some(admin) = engine.resolve_virtual_dir("/admin/") {
-                if matches!(crate::auth::check(engine, admin, request.authorization.as_deref())?,
-                    crate::auth::Access::Authenticated(_)) {
-                    runtime.allow_settings_key_initialization();
-                }
-            }
-        }
         return Ok(None);
     }
     if field("mode") != Some("2") {

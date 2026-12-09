@@ -346,14 +346,15 @@ impl Runtime<'_> {
         self.end_request();
         self.refresh_system_settings()?;
         self.scheduled_request = scheduled;
+        // The scheduler invokes stored jobs; ordinary requests must already
+        // have passed the HTTP authentication layer. KS decides business access.
+        self.registry_write_allowed = scheduled || request.user.is_some();
         let (path, query) = request
             .target
             .split_once('?')
             .unwrap_or((&request.target, ""));
         let command = query.split('&').next().unwrap_or("");
         let command = command.strip_suffix('=').unwrap_or(command);
-        self.statistics_cache_allowed = statistics_cache::request_allowed(
-            path, command, &request.method, request.user.is_some(), scheduled);
         let mut participant_mode = String::new();
         for (key, value) in query.split('&').filter_map(|p| p.split_once('=')) {
             if crate::server::percent_decode(key)?.eq_ignore_ascii_case("mode") {
@@ -737,6 +738,8 @@ impl Runtime<'_> {
         ]);
         // mp_jobs changes URI and User while dispatching a queued job. HTTP
         // request metadata stays read-only and cannot impersonate this context.
+        let mut fields = fields;
+        fields.insert("\0typename".into(), Value::String("Request".into()));
         let value = if scheduled {
             Value::Object(Rc::new(RefCell::new(fields)))
         } else {
@@ -749,9 +752,12 @@ impl Runtime<'_> {
         Ok(())
     }
     pub fn end_request(&mut self) {
-        self.settings_key_initialization = false;
+        self.registry_write_allowed = false;
+        if let Some((before, _)) = self.registry_overlay.take() {
+            self.registry = Some(before);
+            self.settings_generation = u64::MAX;
+        }
         self.clear_error_diagnostic();
-        self.abort_statistics_cache();
         self.abort_system_settings();
         // Fatal cancellation bypasses KS finally; do not strand a named lock.
         self.mutex_handles.retain(|handle| {
@@ -798,6 +804,7 @@ impl Runtime<'_> {
         self.context_marks.clear();
         self.rich_context_marks.clear();
         self.rtf_styles.borrow_mut().take();
+        self.classes.end_request();
         if let Some(graph) = &self.shared_graph { graph.end_request(); }
         if let Some((globals, directory, properties)) = self.request_baseline.take() {
             *self.scopes[0].borrow_mut() = globals;

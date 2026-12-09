@@ -13,39 +13,6 @@ fn escaped(s: &str, attribute: bool) -> String {
     }
 }
 impl Runtime<'_> {
-    pub(super) fn report_xml_document(&mut self, values: &[Value]) -> Result<Value, Fault> {
-        let source = match values.first() {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::ReadStream(s)) => {
-                let s = s.borrow();
-                if s.closed {
-                    return Err("XML stream closed".into());
-                }
-                let bytes = &s.data[s.position..];
-                if bytes.starts_with(b"\xef\xbb\xbf")
-                    || s.charset == "utf-8"
-                    || bytes
-                        .windows(5)
-                        .take(128)
-                        .any(|w| w.eq_ignore_ascii_case(b"utf-8"))
-                {
-                    String::from_utf8(bytes.to_vec()).map_err(|_| "invalid XML UTF-8")?
-                } else {
-                    crate::db::decode(bytes)
-                }
-            }
-            Some(Value::String(s)) if s.trim_start().starts_with('<') => s.to_string(),
-            Some(Value::String(path)) => self.xml_file_text(path)?,
-            _ => return Err("XML report source must be XML text or an in-memory stream".into()),
-        };
-        let validate_on_parse = match values.get(1) {
-            Some(Value::Object(o) | Value::ReadOnlyObject(o)) => {
-                !matches!(o.borrow().get("validate"), Some(Value::Bool(false)))
-            }
-            _ => true,
-        };
-        xml_ole::from_source(source, validate_on_parse)
-    }
     pub(super) fn report_xml_writer(&self, name: &str, values: Vec<Value>) -> Result<Value, Fault> {
         let mut o = HashMap::new();
         if name == "XMLBaseTagWriter" {
@@ -209,7 +176,13 @@ impl Runtime<'_> {
         let Value::ReadStream(xml) = &values[1] else {
             return Err("XLS data must be an XML stream".into());
         };
-        let source = self.report_xml_document(&values[1..2])?;
+        // The portable XLS backend consumes XML bytes directly. This is not
+        // an implementation of the KS library function mp_xml_createDocument.
+        let source = {
+            let input = xml.borrow();
+            if input.closed { return Err("XLS data stream closed".into()); }
+            xml_ole::from_source(xml_ole::decode_file(&input.data[input.position..])?, true)?
+        };
         let text = self.member(source, "xml".into())?.text();
         let mut paths = std::collections::BTreeMap::new();
         let mut stack = Vec::new();

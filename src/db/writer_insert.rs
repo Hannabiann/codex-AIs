@@ -96,7 +96,23 @@ pub(in crate::db::writer) fn registry_words(index:&mut MainKey,image:&mut Image,
     }
     let mut root=root;
     for (word,(remove,add)) in words {
-        let mut keys=Vec::new();collect(&mut tree,root,&word,0,&mut keys).map_err(|e|format!("registry word {}: {e}",crate::db::decode(&word)))?;
+        let mut keys=Vec::new();
+        if let Err(e) = collect(&mut tree,root,&word,0,&mut keys) {
+            // Registry queries use the name/parent/value indexes, not the
+            // document full-text dictionary. Historical config.db4 files can
+            // retain an unreadable compressed dictionary page. Native writes
+            // still persist these settings while leaving that page unchanged.
+            // Collection is read-only: no part of this word's update has been
+            // staged. Preserve the page and report the defect; never accept
+            // unchecked bytes or apply this policy to document indexes.
+            if e == "invalid compressed index sizes" {
+                crate::runtime_logs::error("registry word index", &format!(
+                    "config.db4: {}: {e}; retained existing dictionary page; registry field indexes are updated separately",
+                    crate::db::decode(&word)));
+                continue;
+            }
+            return Err(format!("registry word {}: {e}",crate::db::decode(&word)));
+        }
         let mut postings=BTreeMap::new();
         for k in &keys {
             for (oid,weight) in word_index::postings(k)? {if postings.insert(oid,weight).is_some(){return Err("overlapping registry word postings".into());}}

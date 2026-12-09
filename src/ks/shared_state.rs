@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct Globals {
+    classes_revision: Arc<std::sync::atomic::AtomicU64>,
     graph: Arc<shared_graph::Graph>,
     scheduler: super::super::scheduler::Scheduler,
 }
@@ -59,6 +60,7 @@ impl Runtime<'_> {
     ) -> Result<Arc<Globals>, String> {
         let seed = globals.is_none();
         let globals = globals.unwrap_or_else(|| Arc::new(Globals {
+            classes_revision: self.classes.revision.clone(),
             graph: Default::default(),
             scheduler: self.scheduler.shared(),
         }));
@@ -86,6 +88,8 @@ impl Runtime<'_> {
         self.shared_globals.globals = Some(globals.clone());
         self.shared_globals.local = Some(local.clone());
         self.shared_graph = Some(local);
+        let classes = self.shared_globals.get(class::ROOT).map_err(|e| e.to_string())?.ok_or("KS Class registry missing")?;
+        self.classes.bind(classes, globals.classes_revision.clone()).map_err(|e| e.to_string())?;
         Ok(globals)
     }
     pub(super) fn global_is_shared(&self, name: &str) -> bool {

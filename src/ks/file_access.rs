@@ -13,6 +13,14 @@ pub(super) struct WriteFile {
 
 
 impl WriteFile {
+    pub(super) fn skip_count(values: &[Value]) -> Result<u64, Fault> {
+        // File.skip takes an unsigned 32-bit count. Native negative integers
+        // wrap and therefore reach EOF; non-integer arguments are type errors.
+        match values {
+            [Value::Number(Number::Integer(n))] => Ok(*n as u32 as u64),
+            _ => Err(Fault::api(7002, "Type mismatch")),
+        }
+    }
     pub(super) fn read(file:&mut std::fs::File,method:&str,args:&[Value],utf8:bool)->Result<Value,Fault> {
         use std::io::{BufRead,Read,Seek,SeekFrom};
         let mut bytes=Vec::new();
@@ -168,6 +176,43 @@ fn log_relative(root: &Path, name: &str) -> Option<PathBuf> {
 }
 
 impl Runtime<'_> {
+    pub(super) fn copy_writable_file(&mut self, source: &Arc<WriteFile>, values: &[Value]) -> Result<Value, Fault> {
+        use std::io::{Read, Seek};
+        if !matches!(values, [Value::LogFile(_) | Value::ReadStream(_) | Value::HttpOutput]) {
+            return Err("copyTo expects a stream or Output".into());
+        }
+        if matches!(values, [Value::LogFile(target)] if Arc::ptr_eq(source,target)) {
+            return Err("cannot copy a stream into itself".into());
+        }
+        let mut remaining = {
+            let mut handle = source.file.borrow_mut();
+            let file = handle.as_mut().ok_or("file closed")?;
+            file.metadata().map_err(|e|e.to_string())?.len().saturating_sub(file.stream_position().map_err(|e|e.to_string())?)
+        };
+        if remaining > crate::http_form::MAX_UPLOAD_BODY as u64 { return Err("file stream size/type limit".into()); }
+        let mut buffer = vec![0;64*1024];
+        while remaining > 0 {
+            crate::execution::check()?;
+            let count = {
+                let _log = source.lock_log()?;
+                let mut handle = source.file.borrow_mut();
+                handle.as_mut().ok_or("file closed")?.read(&mut buffer[..remaining.min(64*1024) as usize]).map_err(|e|e.to_string())?
+            };
+            if count == 0 { break; }
+            if let [Value::ReadStream(target)] = values {
+                // A File writes at the memory stream's current position,
+                // unlike VirtualText.copyTo's append/read-cursor contract.
+                let mut target = target.borrow_mut();
+                if target.closed { return Err("stream closed".into()); }
+                target.insert_text(&buffer[..count])?;
+            } else {
+                let Value::ReadStream(input) = InputStream::value(&buffer[..count]) else { unreachable!() };
+                self.call_host(Value::ReadStreamMethod(input,"copyTo".into()),values.to_vec(),None,"File.copyTo".into())?;
+            }
+            remaining -= count as u64;
+        }
+        Ok(Value::Null)
+    }
     // The vendor deletion form saves .kod recovery files in this one subtree.
     // Validate each existing ancestor, including junctions, before creating it.
     fn deletion_destination(&self, root: &Path, name: &str) -> Result<Option<PathBuf>, Fault> {
@@ -302,6 +347,15 @@ impl Runtime<'_> {
 
     pub(super) fn open_file(&self, name: &str, create: bool) -> Result<Value, Fault> {
         let root = self.file_root()?;
+        if let Some((path, writable)) = request_file::resolve(&root, name, create)? {
+            if writable {
+                let file = std::fs::OpenOptions::new().read(true).write(true).truncate(create)
+                    .open(&path).map_err(|e| script_io("Settings file", &path, e))?;
+                return Ok(Value::LogFile(WriteFile::new(name, file)));
+            }
+            std::fs::metadata(&path).map_err(|e| script_io("Settings file", &path, e))?;
+            return Ok(Value::File(ReadFile::new(path)));
+        }
         if let Some(path) = self.bras_file_path(name, create)? {
             if create {
                 let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
@@ -330,7 +384,9 @@ impl Runtime<'_> {
         }
         if let Some(path) = self.attachment_destination(name)? {
             if create {
-                if !self.attachment_write_allowed { return Err("attachment writes require authenticated registration".into()); }
+                if !self.attachment_write_allowed && !self.is_script_temp_file(&path) {
+                    return Err("attachment writes require authenticated registration".into());
+                }
                 let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
                     .open(&path).map_err(|e| script_io("Attachment",&path,e))?;
                 return Ok(Value::LogFile(WriteFile::new(name, file)));
@@ -443,7 +499,9 @@ impl Runtime<'_> {
             }
         }
         if let Some(path) = self.attachment_destination(&name)? {
-            if !self.attachment_write_allowed { return Err("attachment changes require authenticated registration".into()); }
+            if !self.attachment_write_allowed && !self.is_script_temp_file(&path) {
+                return Err("attachment changes require authenticated registration".into());
+            }
             let result = match operation {
                 "MkDir" => std::fs::create_dir(&path),
                 "Unlink" => std::fs::remove_file(&path),
