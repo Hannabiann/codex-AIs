@@ -112,6 +112,7 @@ impl Reachable {
                 | Value::Mutex(_)
                 | Value::MutexMethod(_, _)
                 | Value::RegistryKey(_)
+                | Value::RegistryValue(_)
                 | Value::RegistryMethod(_, _)
                 | Value::DirStat(_)
                 | Value::File(_)

@@ -330,7 +330,7 @@ pub(super) fn stringify(values: &[Value]) -> Result<String, Fault> {
                     }
                     self.parents.pop();
                 }
-                Value::StoredField(_) => return Err(boxed_scalar::mismatch()),
+                Value::StoredField(_) | Value::RegistryKey(_) | Value::RegistryValue(_) => return Err(boxed_scalar::mismatch()),
                 Value::Native(name) if matches!(name.as_str(), "Math" | "KJSON") => return Err(boxed_scalar::mismatch()),
                 _ => return Err("KJSON.stringify unsupported value type".into()),
             }

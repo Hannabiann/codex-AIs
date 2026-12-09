@@ -19,6 +19,44 @@ fn resolved(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 impl Runtime<'_> {
+    // A KS temporary file is not an attachment and does not grant permission
+    // to change a document repository. Libraries use it in read-only requests
+    // too (for example, to load a stream through the XML DOM's file API).
+    pub(super) fn script_temp_directory(&self) -> Result<PathBuf, Fault> {
+        let data = Path::new(self.data_root.as_deref().ok_or("KS data root missing")?)
+            .canonicalize().map_err(|e| e.to_string())?;
+        let base = data.join(".codex-ks-temp");
+        match std::fs::symlink_metadata(&base) {
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Err("KS temporary directory must be a regular directory".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&base).or_else(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) }
+                }).map_err(|e| e.to_string())?;
+            }
+            Err(e) => return Err(e.to_string().into()),
+        }
+        let actual = base.canonicalize().map_err(|e| e.to_string())?;
+        if actual != base { return Err("KS temporary directory redirects outside its root".into()); }
+        Ok(actual)
+    }
+
+    // `path` has already passed attachment_destination's component and
+    // canonical-path checks. Do not permit removing the temporary root itself.
+    pub(super) fn is_script_temp_file(&self, path: &Path) -> bool {
+        self.existing_script_temp_directory()
+            .is_some_and(|base| path != base && path.starts_with(base))
+    }
+
+    fn existing_script_temp_directory(&self) -> Option<PathBuf> {
+        let expected = Path::new(self.data_root.as_deref()?).canonicalize().ok()?
+            .join(".codex-ks-temp");
+        let actual = expected.canonicalize().ok()?;
+        (actual == expected && actual.is_dir()).then_some(actual)
+    }
+
     pub(super) fn attachment_temp_base(&self) -> Result<PathBuf, Fault> {
         Ok(Path::new(
             self.data_root
@@ -39,6 +77,7 @@ impl Runtime<'_> {
             .as_ref()
             .ok_or("attachment registry missing")?;
         let mut roots = vec![self.attachment_temp_base()?];
+        roots.extend(self.existing_script_temp_directory());
         let mut keys = vec![registry.root];
         // Word's PDF scripts run in /99 but explicitly read repositories from
         // /20a through mp_CReg. Keep those reads and writes in the same roots.

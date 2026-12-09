@@ -84,7 +84,8 @@ fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'stati
             "[hidden]".into()
         } else { atom(s) }),
         Value::Document(oid, scope, _) => ("Document", format!("OID={oid}, context={scope}")),
-        Value::RegistryKey(id) => ("RegistryKey", id.to_string()),
+        Value::RegistryKey(key) => (if key.root { "RegistryRoot" } else { "RegistryKey" }, key.id.map(|id|id.to_string()).unwrap_or_else(||"invalid".into())),
+        Value::RegistryValue(v) => ("RegistryValue", format!("{} ({}): {}", atom(&v.name), atom(&v.kind), if secret(&v.name) { "[hidden]".into() } else { atom(&v.value) })),
         Value::Function(f) => ("Function", function_name(f)),
         Value::Native(n) => ("Native function", atom(n)),
         Value::Object(o) | Value::Array(o) | Value::Arguments(o) | Value::ReadOnlyObject(o) | Value::Database(o) | Value::Application(o) => {

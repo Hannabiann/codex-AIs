@@ -155,13 +155,6 @@ fn add(
     {
         return Err("form field limit/invalid name".into());
     }
-    // The blocking editor uses independent rows, not a semicolon-delimited value.
-    if command == "RaspredSettingsBlockedInnForJudges"
-        && matches!(key.as_str(), "nm__judge_inn" | "nm__judge_orgname")
-    {
-        out.push((key, value));
-        return Ok(());
-    }
     if let Some((_, previous)) = out.iter_mut().find(|(k, _)| *k == key) {
         // The native all-settings form repeats this hidden marker.
         if command=="adminsettings" && key=="clear_mark_1" && *previous==value {return Ok(());}
@@ -236,7 +229,9 @@ fn add(
             && key.strip_prefix('a').is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             && value.parse::<u32>().is_ok_and(|n| n != 0)
             && previous.split(';').all(|s| s.is_empty() || s.parse::<u32>().is_ok_and(|n| n != 0));
-        let multi = sticker_parties || find_attribute || settings_multi || postal_previous || stat_attribute || category
+        let judge_blocking = command == "RaspredSettingsBlockedInnForJudges"
+            && matches!(key.as_str(), "nm__judge_inn" | "nm__judge_orgname");
+        let multi = judge_blocking || sticker_parties || find_attribute || settings_multi || postal_previous || stat_attribute || category
             || vacation
             || user_groups
             || archive_objects

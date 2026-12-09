@@ -261,21 +261,15 @@ impl Sessions {
                 .unwrap()
                 .begin_request(request)
                 .map_err(VmError)?;
+            let settings_file = if dir.path.trim_end_matches('/') == "/20a"
+                && object == "RaspredSettingsBlockedInnForJudges" {
+                if let Some(reply) = distribution::guard_child(&engine, request).map_err(VmError)? { return Ok(reply); }
+                let (guard, reply) = distribution::blocking::begin(&engine, request).map_err(VmError)?;
+                if let Some(reply) = reply { return Ok(reply); }
+                Some(guard)
+            } else { None };
             if dir.path.trim_end_matches('/')=="/20a" && object=="adminsettings" {
                 if let Some(reply)=system_settings::guard(&engine,request,self.runtimes.get_mut(&dir.path).unwrap()).map_err(VmError)? {return Ok(reply);}
-            }
-            if dir.path.trim_end_matches('/') == "/20a"
-                && object == "RaspredSettingsBlockedInnForJudges"
-                && record.source().is_none_or(|s| s.is_empty())
-                && record.code().is_some()
-            {
-                return distribution::page(
-                    &engine,
-                    dir,
-                    self.runtimes.get_mut(&dir.path).unwrap(),
-                    request,
-                )
-                .map_err(VmError);
             }
             if dir.path.trim_end_matches('/') == "/20a"
                 && matches!(
@@ -313,6 +307,10 @@ impl Sessions {
                     .allow_distribution_writes(request.user.is_some());
             }
             if (object.eq_ignore_ascii_case("reportForPostServices")
+                // The stock range page emits free, locked and expired ranges
+                // in that order. Send completed sections while the remaining
+                // KS/SQL scan runs; the runtime enables this only for mode=1.
+                || object.eq_ignore_ascii_case("regletters")
                 || object.eq_ignore_ascii_case("DeleteObject") && crate::server::deletion_preview(request)
                     && record.source().is_some_and(|s| crate::ks::source_compat::delete_preview_source(&decode(s))))
                 && dir.mapped_to.eq_ignore_ascii_case("spb.dbs")
@@ -348,9 +346,10 @@ impl Sessions {
             let (code, mut headers) = self.runtimes[&dir.path]
                 .response_headers()
                 .map_err(VmError)?;
-            if code < 400 {
-                self.runtimes.get_mut(&dir.path).unwrap()
-                    .commit_statistics_cache().map_err(VmError)?;
+            if let Some(guard) = settings_file {
+                if code < 400 { guard.commit().map_err(VmError)?; }
+                body = distribution::blocking::decorate(&guard, request, body).map_err(VmError)?;
+                headers.push(("Cache-Control".into(), "no-store".into()));
             }
             if matches!(object, "raspred_settings" | "adminsettings") {
                 headers.push(("Cache-Control".into(), "no-store".into()));

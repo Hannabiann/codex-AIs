@@ -60,6 +60,11 @@ pub struct Registry {
     keys: BTreeMap<u32, Key>,
 }
 impl Registry {
+    pub(crate) fn contains(&self, id: u32) -> bool { self.keys.contains_key(&id) }
+    pub(crate) fn remove_keys(&mut self, ids: &HashSet<u32>) {
+        self.keys.retain(|id, _| !ids.contains(id));
+        for key in self.keys.values_mut() { key.children.retain(|id| !ids.contains(id)); }
+    }
     pub(crate) fn child(&self, parent:u32, name:&str) -> Result<Option<u32>,String> {
         let mut found=None;
         for id in &self.key(parent)?.children {
@@ -71,7 +76,8 @@ impl Registry {
     }
     pub(crate) fn insert_key(&mut self,parent:u32,id:u32,name:&str)->Result<(),String>{
         if self.keys.contains_key(&id){return Err("registry key already exists".into());}
-        self.keys.get_mut(&parent).ok_or("registry parent absent")?.children.push(id);
+        let children = &mut self.keys.get_mut(&parent).ok_or("registry parent absent")?.children;
+        children.push(id); children.sort_unstable();
         self.keys.insert(id,Key{name:name.into(),children:Vec::new(),values:Vec::new()});
         Ok(())
     }
@@ -161,12 +167,9 @@ impl Registry {
         }
         let mut id = self.root;
         for part in &parts[3..] {
-            if *part == "." || *part == ".." {
-                return Err("invalid registry path component".into());
-            }
             let mut next = None;
             for child in &self.key(id)?.children {
-                if self.key(*child)?.name == *part {
+                if self.key(*child)?.name.to_lowercase() == part.to_lowercase() {
                     if next.is_some() {
                         return Err(format!("ambiguous registry key: {part}"));
                     }
@@ -180,13 +183,36 @@ impl Registry {
         }
         Ok(Some(id))
     }
+    /// Native RegWork::OpenKey (0072a950) leaves the output at the last
+    /// resolved component when a later component is missing. Keep this
+    /// read contract separate from exact `open`, used to authorize writes.
+    pub(crate) fn open_for_script(&self, path: &str) -> Result<Option<u32>, String> {
+        if path.len() > 4096 || path.contains('\0') {
+            return Err("invalid registry path".into());
+        }
+        let mut parts = path.strip_prefix('\\').unwrap_or(path).split('\\');
+        for expected in ["SOFTWARE", "Kodeks", "Web"] {
+            if !parts.next().is_some_and(|p| p.eq_ignore_ascii_case(expected)) {
+                // No valid handle within the mounted Web registry. Native
+                // returns an object with an uninitialized key in this case.
+                return Ok(None);
+            }
+        }
+        let mut id = self.root;
+        for part in parts {
+            if part.is_empty() { break; }
+            let Some(child) = self.child(id, part)? else { break; };
+            id = child;
+        }
+        Ok(Some(id))
+    }
     pub fn query(&self, id: u32, name: &str) -> Result<Option<&Entry>, String> {
         // Native QueryValue resolves names case-insensitively. For example,
         // ~brasExchangeTasks asks for restarttime, stored as restartTime.
         // Preserve ascending-OID precedence when differently cased names repeat.
+        let Some(key) = self.keys.get(&id) else { return Ok(None); };
         let name = name.to_lowercase();
-        Ok(self
-            .key(id)?
+        Ok(key
             .values
             .iter()
             .find(|e| e.name.to_lowercase() == name))

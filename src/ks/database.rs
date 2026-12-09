@@ -215,6 +215,11 @@ pub trait DatabaseHost {
             fulltext: self.fulltext_result(scope, sql)?,
         })
     }
+    /// Projection-only reads may omit stream bodies when no projected field
+    /// needs them. The partial record must never escape into Document access.
+    fn read_projection(&self, scope: u32, oid: u32, _fields: &[Option<(u16, u16)>]) -> Result<Option<Record>, String> {
+        self.read(scope, oid)
+    }
     fn project_row(
         &self,
         scope: u32,
@@ -225,7 +230,7 @@ pub trait DatabaseHost {
         use super::host::ColumnValues;
         crate::execution::check()?;
         let record = self
-            .read(scope, oid)?
+            .read_projection(scope, oid, fields)?
             .ok_or_else(|| format!("SQL result OID {oid} missing from DataBase({scope})"))?;
         if record.area != area {
             return Err(format!("SQL result area mismatch for OID {oid}"));

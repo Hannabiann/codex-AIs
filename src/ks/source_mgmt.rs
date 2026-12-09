@@ -12,21 +12,6 @@ pub(super) fn adapt(source: &str) -> Cow<'_, str> {
     let mut result = Cow::Borrowed(source);
     if let Some(body) = fragment(
         source,
-        "var COpChangeNumBlankIL",
-        208,
-        [
-            243, 18, 180, 125, 44, 54, 201, 68, 54, 137, 18, 245, 36, 151, 111, 161, 249, 199, 192,
-            99, 28, 78, 192, 30, 53, 208, 248, 81, 250, 33, 35, 226,
-        ],
-    ) {
-        result = Cow::Owned(result.replacen(
-            body,
-            &body.replacen("initialize: \"\"", "initialize: null", 1),
-            1,
-        ));
-    }
-    if let Some(body) = fragment(
-        source,
         "// создание kod-файлов с полученными данными",
         3708,
         [

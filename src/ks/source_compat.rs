@@ -34,30 +34,6 @@ const P_IMPORT_ACCESS_ID: (usize, [u8; 32]) = (2283, [
 ]);
 pub(crate) fn delete_preview_source(source: &str) -> bool { matches_source(source, DELETE_OBJECT_ID) }
 
-const REPOSITORY_LOOKUP_ID: (usize, [u8; 32]) = (
-    283,
-    [220, 77, 132, 205, 106, 108, 21, 194, 0, 22, 61, 5, 156, 24, 156, 233,
-     122, 158, 10, 123, 75, 0, 235, 112, 179, 15, 10, 52, 144, 228, 168, 176],
-);
-fn repository_lookup(source: &str) -> Option<&str> {
-    let start = source.find("function lRegDoc_getBasicPath(")?;
-    let body = source.get(start..start + REPOSITORY_LOOKUP_ID.0)?;
-    matches_source(body, REPOSITORY_LOOKUP_ID).then_some(body)
-}
-const READ_ONLY_REPOSITORY_LOOKUP: &str = r#"function lRegDoc_getBasicPath( sFullYear , sNumberMonth ){#
-    var sVd = mp_getCurrentVdName();
-    var sOrigin = MP_REG_KODWEB_ROOT;
-    if (!mp_isEmptyStr(sVd)) {
-        var sKeyName = mp_getRegKeyNameByVdName(sVd);
-        if (!sKeyName) throw MP_EXCEPTION_INVALID_ARG;
-        sOrigin += '\' + sKeyName;
-    }
-    var sPath = 'Настройки\Файловое хранилище\' + sFullYear + '\' + sNumberMonth;
-    if (RegistryRoot.OpenKey(sOrigin + '\' + sPath) == null) return null;
-    var oRegistry = new mp_CReg(sPath, sVd);
-    return oRegistry.getValue(REG_DOC_BASICPATH_NAME);
-}#
-"#;
 const DELETE_OBJECT_ID: (usize, [u8; 32]) = (
     32432,
     [
@@ -165,15 +141,6 @@ pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
 pub fn document_source(oid: u32, attribute: u16, source: &str) -> Cow<'_, str> {
     if attribute == 3 {
         if let Some(source) = exchange::library(source) { return Cow::Owned(source); }
-    }
-    // mp_CReg creates its origin even for a read. For a missing year/month,
-    // native kodweb creates empty keys, reads no BasicPath, and falls back to
-    // FileDocPath. Keep that lookup/fallback without a configuration write.
-    // Existing monthly settings still use the native value conversion.
-    if oid == 730099378 && attribute == 3 {
-        if let Some(body) = repository_lookup(source) {
-            return Cow::Owned(source.replacen(body, READ_ONLY_REPOSITORY_LOOKUP, 1));
-        }
     }
     // Direct HTML is our portable output path; an empty header has no first
     // cell whose width could be normalized. Keep all nested registry work.

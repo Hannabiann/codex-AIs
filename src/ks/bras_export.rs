@@ -58,45 +58,6 @@ impl Runtime<'_> {
         (name.eq_ignore_ascii_case("gixport") && mode == "1")
             || (name.eq_ignore_ascii_case("~brasExchangeTasks") && mode == "export")
     }
-    pub(super) fn bras_export_date(&mut self, id: u32, args: &[Value]) -> Result<bool, Fault> {
-        if !self.bras_export_allowed {
-            return Ok(false);
-        }
-        let [Value::String(name), Value::Number(kind), Value::String(value)] = args else {
-            return Ok(false);
-        };
-        if *kind != 1.0 { return Ok(false); }
-        if !matches!(
-            name.as_ref(),
-            "Дата последнего успешного экспорта" | "Время последнего запуска"
-        ) {
-            return Ok(false);
-        }
-        let reg = self.registry.as_ref().ok_or("Registry unavailable")?;
-        if reg.open(KEY)? != Some(id) {
-            return Ok(false);
-        }
-        let root = reg.root;
-        let path =
-            Path::new(self.data_root.as_deref().ok_or("Data root unavailable")?).join("config.db4");
-        loop {
-            crate::execution::check()?;
-            let mut tx = crate::db::writer::registry::Transaction::open(&path, root)?;
-            tx.set(id, name, "REG_SZ", Some(value))?;
-            let next = tx.registry.clone();
-            match tx.commit() {
-                Ok(_) => {
-                    self.registry = Some(next);
-                    self.settings_generation = u64::MAX;
-                    return Ok(true);
-                }
-                Err(e) if e == "Настройки изменились. Откройте форму заново." => {
-                    std::thread::yield_now()
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
     pub(super) fn bras_write_xml(&mut self, values: &[Value]) -> Result<Value, Fault> {
         if !self.bras_export_allowed {
             return Err("BRAS file export requires its scheduled job".into());

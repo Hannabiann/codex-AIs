@@ -1,5 +1,10 @@
 # Разработчику форка
 
+В 0.41 удалён перехват `mp_xml_createDocument`: исполняется штатный KS.
+Временные файлы создаются через общие `FilePath`/`File` в `.codex-ks-temp`;
+это не разрешение записи во вложения. `VirtualText.CharSet` не перекодирует
+байты. [Сравнение и перечень оставшихся адаптеров](KS_ADAPTER_REVIEW.md).
+
 Сверено с кодом **0.40**, 8 декабря 2026 года. [Хостовые API KS](KS_HOST_API_0.35.md). [Чтение DB4 и первый Z22.1 на холодном кэше](Z221_COLD_CACHE_0.33.md); [диагностика KS на отчётах и удалениях](KS_DIAGNOSTICS_0.32.md); [Word при обмене, отчётах и удалениях](WORD_MIXED_LOAD_0.31.md). Правило auto из 0.29.2 сохранено. Документы с номером версии описывают проверки соответствующего выпуска; их ограничения не всегда относятся к текущей версии. [Указатель документации](README.md).
 
 [Введение в устройство программы](IMPLEMENTATION_0.32.md) объясняет выполнение KS, SQL и операции DB4. Это руководство дополняет его правилами доработки и картой модулей.
@@ -61,6 +66,8 @@ flowchart TD
 | [ks/parser.rs](../src/ks/parser.rs), [ks/runtime.rs](../src/ks/runtime.rs), [ks/host.rs](../src/ks/host.rs) | Исходный KS, вычисления и хостовые функции |
 | [ks/compiled.rs](../src/ks/compiled.rs), [ks/compiled_runtime.rs](../src/ks/compiled_runtime.rs) | Декодирование и исполнение поддержанной части байткода |
 | [ks/number.rs](../src/ks/number.rs) | Целые `i64`, вещественные `f64`, арифметика и сравнение без потери точности больших целых |
+| [ks/class.rs](../src/ks/class.rs), [ks/shared_state.rs](../src/ks/shared_state.rs) | Прототипы встроенных типов Class, приоритет свойств и общее состояние исполнителей виртуального каталога |
+| [ks/string_methods.rs](../src/ks/string_methods.rs) | Строковые аргументы KS, замена и разбиение строк, исключения методов String |
 | [ks/decimal.rs](../src/ks/decimal.rs), [ks/decimal_field.rs](../src/ks/decimal_field.rs) | Арифметика LongDouble, экспоненциальная запись и отдельное короткое строковое представление числового поля |
 | [ks/comparison.rs](../src/ks/comparison.rs) | Сравнение представлений SField и порядок строк Windows-1251; существующее пустое поле не равно null |
 | [ks/database.rs](../src/ks/database.rs), [ks/sql.rs](../src/ks/sql.rs), [ks/sql_join.rs](../src/ks/sql_join.rs) | Контракт БД для KS, SQL и курсоры |
@@ -77,7 +84,7 @@ flowchart TD
 | [ks/xml_ole.rs](../src/ks/xml_ole.rs), [ks/xml_sax_ole.rs](../src/ks/xml_sax_ole.rs), [ks/bras_export.rs](../src/ks/bras_export.rs) | XML DOM, SAX reader/writer, проверка XSD и сохранение выгрузки БРАС |
 | [ks/hashed_data.rs](../src/ks/hashed_data.rs) | Переносимый `CAdESCOM.HashedData`, ГОСТ-хэши вложений и эталоны kodweb |
 | [settings.rs](../src/settings.rs), [settings_html.rs](../src/settings_html.rs), [network_settings.rs](../src/network_settings.rs), [system_settings.rs](../src/system_settings.rs), [ks/system_settings.rs](../src/ks/system_settings.rs) | Настройки Rust и их группы, общий порт и штатные настройки config.db4 |
-| [distribution.rs](../src/distribution.rs), [distribution_blocking.rs](../src/distribution_blocking.rs), [distribution_html.rs](../src/distribution_html.rs), [registration_settings.rs](../src/registration_settings.rs) | Распределение и регистрационные настройки; диалоги судьи и дат для современных браузеров в [distribution_browser.js](../src/distribution_browser.js) |
+| [distribution.rs](../src/distribution.rs), [distribution_file.rs](../src/distribution_file.rs), [distribution_html.rs](../src/distribution_html.rs), [registration_settings.rs](../src/registration_settings.rs) | Распределение и регистрационные настройки; защита записи XML штатной формы блокирования судей; диалоги судьи и дат для современных браузеров в [distribution_browser.js](../src/distribution_browser.js) |
 | [kod_restore.rs](../src/kod_restore.rs), [kod_choices.rs](../src/kod_choices.rs), [kod_links.rs](../src/kod_links.rs) | Пакет KOD, конфликты, редакции, сравнение и связи |
 | [ks/maintenance.rs](../src/ks/maintenance.rs), [ks/source_mgmt.rs](../src/ks/source_mgmt.rs) | Штатный раздел mgmt, локальные ZIP-пакеты дела, выбор поддерживаемого тома для загрузки |
 | [ks/source_information.rs](../src/ks/source_information.rs), [ks/path_settings.rs](../src/ks/path_settings.rs) | Адаптация справочной системы и истории по отпечатку KS, сохранение отметки версии её настроек в config.db4 |
@@ -158,6 +165,8 @@ int32, после чего число выдаётся как uint32. Отдел
 **Текстовые поля.** `document_fields.rs` сохраняет разобранные метаданные внутри неизменяемого `Field`. Обращение по индексу создаёт один объект, повторное получение `Text` — независимый поток. При `Document.Next` кэш нужно сбрасывать. Позиции `GetFontAttrArray` считаются по исходным байтам CP1251 со служебными метками, а не по строке UTF-8. Подсчёт размера поля в области P больше не требует подстановки исходника. [Поведение и проверки](KS_ADAPTERS_0.38.md#текстовые-поля-и-форматирование).
 
 **Адаптеры.** В `source_compat.rs` многие изменения проверяют SHA-256 текста или фрагмента. В `vm.rs` и обработчиках HTML есть также преобразования по имени формы и содержимому без общего контроля отпечатка. Не считайте все адаптеры автоматически совместимыми с любым KS. Новое исключение ограничивайте проверенным вариантом, проверяйте путь без совпадения. Том исходного KS при такой адаптации не переписывается.
+
+После 0.40 подстановка `lRegDoc_getBasicPath` и отдельные разрешения записи настроек заменены [общим API RegistryRoot](KS_REGISTRY.md). Аутентифицированные запросы, штатный startup и задания расписания используют `CreateKey`, `SetValue`, `DeleteValue` и `DeleteKey` в смонтированной ветке `config.db4`. Проверки бизнес-прав выполняет штатный KS. В снимке отчёта используется локальное представление ключей и значений; его нельзя фиксировать в DB4 или переносить в следующий запрос. Новые формы не должны получать отдельные разрешения по имени функции, пути настройки или версии АИС.
 
 В 0.38 удалены две подстановки `StatOtchet221`: штатные функции выбора судей используют общий SQL-движок, отчёт исполняется из сохранённого байткода. [Разбор причины](KS_ADAPTERS_0.38.md) показывает, почему нельзя автоматически «исправлять» странный SQL в исходнике: kodweb может принимать его с другим смыслом. Упоминание имени формы в выборе очереди отдельно от её исполнения допустимо.
 

@@ -26,130 +26,6 @@ fn scalar(value: &Value) -> Result<Option<(String, String)>, String> {
     })
 }
 impl Runtime<'_> {
-    pub fn allow_settings_key_initialization(&mut self) {
-        self.settings_key_initialization = true;
-    }
-
-    pub(super) fn initialize_settings_key(&mut self, values: &[Value]) -> Result<bool, Fault> {
-        if !self.settings_key_initialization || self.settings_edit.is_some() {
-            return Ok(false);
-        }
-        let [Value::String(path)] = values else { return Ok(false); };
-        let reg = self.registry.as_ref().ok_or("Registry unavailable")?;
-        if reg.open(path)?.is_some() { return Ok(false); }
-        let parts: Vec<_> = path.split('\\').filter(|s| !s.is_empty()).collect();
-        // The catalog number varies between installations. Resolve its Path
-        // property rather than hard-coding Path6 or any particular AIS build.
-        if parts.len() < 6 || parts[4] != "Настройки"
-            || parts.iter().any(|s| matches!(*s, "." | "..")) {
-            return Ok(false);
-        }
-        let catalog = parts[..4].join("\\");
-        let Some(directory) = reg.open(&catalog)? else { return Ok(false); };
-        if !reg.query(directory, "Path")?.is_some_and(|e|
-            e.value.trim_end_matches('/') == self.path.trim_end_matches('/')) {
-            return Ok(false);
-        }
-        let root = reg.root;
-        let file = std::path::Path::new(self.data_root.as_deref().ok_or("Data root unavailable")?)
-            .join("config.db4");
-        // CreateKey is idempotent and does not set defaults or overwrite any
-        // values. Reopen after competing configuration writes and merge only
-        // the missing keys. Publication uses the normal recovery journal.
-        loop {
-            if crate::execution::cancelled() { return Err("Settings initialization cancelled".into()); }
-            let mut tx = Transaction::open(&file, root)?;
-            tx.create_key(path)?;
-            let registry = tx.registry.clone();
-            match tx.commit() {
-                Ok(revision) => {
-                    self.registry = Some(registry);
-                    self.settings_revision = revision;
-                    self.settings_generation = u64::MAX;
-                    return Ok(true);
-                }
-                Err(e) if e == "Настройки изменились. Откройте форму заново." => std::thread::yield_now(),
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-
-    pub(super) fn initialize_startup_export_date(
-        &mut self,
-        parent: u32,
-        values: &[Value],
-    ) -> Result<bool, Fault> {
-        if !self.startup_registry_defaults
-            || self.request_baseline.is_some()
-            || self.path.trim_end_matches('/') != "/20a"
-        {
-            return Ok(false);
-        }
-        let [Value::String(name), Value::Number(kind), Value::String(value)] = values else {
-            return Ok(false);
-        };
-        if *kind != 1.0 { return Ok(false); }
-        const NAME: &str = "Дата последнего успешного экспорта";
-        const KEY: &str = "SOFTWARE\\Kodeks\\Web\\Настройки\\Обмен с БРАС";
-        if **name != *NAME {
-            return Ok(false);
-        }
-        // Native startup initializes this empty date even when KAD exchange is
-        // disabled. It is a scheduling default, not a completed export.
-        if !value
-            .strip_prefix("\"\\/Date(")
-            .and_then(|s| s.strip_suffix(")\\/\""))
-            .and_then(|s| s.parse::<f64>().ok())
-            .is_some_and(f64::is_finite)
-        {
-            return Err("Invalid startup export date".into());
-        }
-        let reg = self.registry.as_ref().ok_or("Registry unavailable")?;
-        if reg.open(KEY)? != Some(parent) {
-            return Ok(false);
-        }
-        if !reg
-            .query(parent, NAME)?
-            .is_some_and(|e| e.kind == "REG_SZ" && e.value.is_empty())
-        {
-            return Ok(false);
-        }
-        let root = reg.root;
-        let path = std::path::Path::new(self.data_root.as_deref().ok_or("Data root unavailable")?)
-            .join("config.db4");
-        // All startup replicas can reach this point. Compare the complete image
-        // at publication, then adopt the first initialized value on a retry.
-        loop {
-            if crate::execution::cancelled() {
-                return Err("Startup cancelled".into());
-            }
-            let mut tx = Transaction::open(&path, root)?;
-            let Some(old) = tx.registry.query(parent, NAME)? else {
-                return Ok(false);
-            };
-            if old.kind != "REG_SZ" {
-                return Ok(false);
-            }
-            if !old.value.is_empty() {
-                self.registry = Some(tx.registry.clone());
-                self.settings_generation = u64::MAX;
-                return Ok(true);
-            }
-            tx.set(parent, NAME, "REG_SZ", Some(value))?;
-            let next = tx.registry.clone();
-            match tx.commit() {
-                Ok(_) => {
-                    self.registry = Some(next);
-                    self.settings_generation = u64::MAX;
-                    return Ok(true);
-                }
-                Err(e) if e == "Настройки изменились. Откройте форму заново." => {
-                    std::thread::yield_now()
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
     pub fn load_system_settings_view(&mut self) -> Result<(), String> {
         self.settings_generation = u64::MAX;
         self.refresh_system_settings()
@@ -198,7 +74,11 @@ impl Runtime<'_> {
                     continue;
                 }
                 let v = if e.kind == "REG_DWORD" {
-                    Value::numeric(e.value.parse::<i32>().map_err(|_| "invalid REG_DWORD")? as f64)
+                    // SetValue stores DWORDs as unsigned decimal strings;
+                    // host Config properties expose the same bits as i32.
+                    let n = e.value.parse::<i32>().or_else(|_| e.value.parse::<u32>().map(|n| n as i32))
+                        .map_err(|_| "invalid REG_DWORD")?;
+                    Value::integer(n as i64)
                 } else {
                     Value::String(e.value.clone().into())
                 };

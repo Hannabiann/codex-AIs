@@ -88,7 +88,7 @@ impl Handler {
     }
 }
 impl Runtime<'_> {
-    fn compiled_expression(
+    pub(super) fn compiled_expression(
         &mut self,
         values: Vec<Value>,
         expression: Expr,

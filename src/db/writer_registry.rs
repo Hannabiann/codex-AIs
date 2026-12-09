@@ -14,6 +14,7 @@ pub(crate) struct Transaction {
     deleted: BTreeMap<u32, bool>,
     unindexed_titles: std::collections::BTreeSet<u32>,
     next: u32,
+    occupied: std::collections::BTreeSet<u32>,
     pub registry: Registry,
 }
 
@@ -50,11 +51,7 @@ impl Transaction {
         let before = read_image(&path)?;
         let mut index = MainKey::from_image(before.clone())?;
         let entries = index.entries(100_000)?;
-        let next = entries
-            .iter()
-            .map(|e| e.oid)
-            .max()
-            .ok_or("empty config.db4")?;
+        let occupied = entries.iter().map(|e| e.oid).collect::<std::collections::BTreeSet<_>>();
         // Superseded MainKey records are not active registry values.
         let active = index
             .text_candidates(621, 1, |_| true)?
@@ -72,6 +69,11 @@ impl Transaction {
         }
         let registry =
             Registry::from_records(&records.values().cloned().collect::<Vec<_>>(), root)?;
+        // Native registry allocation reuses released OIDs. Retain occupancy
+        // for every record, including unsupported/non-registry records, so
+        // recycling a hole cannot overwrite an unrelated object.
+        let next = records.keys().next().copied().ok_or("empty config.db4")?
+            .checked_sub(1).ok_or("invalid registry OID range")?;
         Ok(Self {
             path,
             before,
@@ -80,6 +82,7 @@ impl Transaction {
             deleted: BTreeMap::new(),
             unindexed_titles: Default::default(),
             next,
+            occupied,
             registry,
         })
     }
@@ -87,15 +90,16 @@ impl Transaction {
         format!("{:08x}", crc32fast::hash(&self.before))
     }
     fn allocate(&mut self) -> Result<u32, String> {
-        self.next = self.next.checked_add(1).ok_or("registry OID overflow")?;
+        loop {
+            self.next = self.next.checked_add(1).ok_or("registry OID overflow")?;
+            if self.occupied.insert(self.next) { break; }
+        }
+        self.deleted.remove(&self.next);
         Ok(self.next)
     }
     pub fn create_key(&mut self, path: &str) -> Result<(), String> {
         self.registry.open(path)?; // Validate the absolute Web subtree first.
         let parts: Vec<_> = path.split('\\').filter(|s| !s.is_empty()).collect();
-        if parts.iter().any(|part| matches!(*part, "." | "..")) {
-            return Err("invalid registry path component".into());
-        }
         let mut current = self.registry.root;
         for name in &parts[3..] {
             if let Some(id) = self.registry.child(current, name)? {
@@ -116,6 +120,10 @@ impl Transaction {
             self.registry.insert_key(current, id, name)?;
             self.changes.insert(id, record.clone());
             self.records.insert(id, record);
+            // Native RegistryRoot.CreateKey updates the key-name and parent
+            // indexes, but does not add the name to the full-text dictionary.
+            // SetValue has a different indexing contract (see set below).
+            self.unindexed_titles.insert(id);
             current = id;
         }
         Ok(())
@@ -127,16 +135,25 @@ impl Transaction {
         kind: &str,
         value: Option<&str>,
     ) -> Result<(), String> {
+        self.set_impl(parent, name, kind, value, false)
+    }
+    /// The KS registry wrapper has string/DWORD coercions distinct from host
+    /// Config/SaveState. Callers have already converted the native DWORD.
+    pub fn set_native(&mut self, parent: u32, name: &str, kind: &str, value: &str) -> Result<(), String> {
+        self.set_impl(parent, name, kind, Some(value), true)
+    }
+    fn set_impl(&mut self, parent: u32, name: &str, kind: &str, value: Option<&str>, native: bool) -> Result<(), String> {
         self.registry.key(parent)?;
         let name_bytes = encoded(name)?;
-        if name_bytes.is_empty()
+        if (!native && name_bytes.is_empty())
             || name_bytes.len() > 255
             || !matches!(kind, "REG_SZ" | "REG_DWORD")
         {
             return Err("invalid registry value name/type".into());
         }
         let old = self.registry.query(parent, name)?.cloned();
-        if old.as_ref().map(|e| (e.kind.as_str(), e.value.as_str())) == value.map(|v| (kind, v)) {
+        if old.as_ref().map(|e| (e.kind.as_str(), e.value.as_str())) == value.map(|v| (kind, v))
+            && (!native || old.as_ref().is_some_and(|e| e.name == name)) {
             return Ok(());
         }
         let Some(value) = value else {
@@ -152,10 +169,10 @@ impl Transaction {
         if bytes.len() > 65536 {
             return Err("registry value exceeds 64 KiB".into());
         }
-        if kind == "REG_DWORD" && value.parse::<i32>().is_err() {
+        if kind == "REG_DWORD" && if native { value.parse::<u32>().is_err() } else { value.parse::<i32>().is_err() } {
             return Err("REG_DWORD requires a 32-bit integer".into());
         }
-        if parent == self.registry.root
+        if !native && parent == self.registry.root
             && counters::NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
             && !value.parse::<i32>().is_ok_and(|n| n > 0)
         {
@@ -176,7 +193,8 @@ impl Transaction {
             }
         };
         let fields = Arc::make_mut(&mut record.fields);
-        fields.retain(|f| f.id != 4 && f.id != 5);
+        fields.retain(|f| f.id != 4 && f.id != 5 && !(native && f.id == 1));
+        if native { fields.push(string(1, &name_bytes)); }
         fields.push(string(5, kind.as_bytes()));
         if bytes.is_empty() {
             fields.push(string(4, &[]));
@@ -190,13 +208,51 @@ impl Transaction {
             parent,
             Entry {
                 oid,
-                name: old.map_or_else(|| name.into(), |e| e.name),
+                name: if native { name.into() } else { old.map_or_else(|| name.into(), |e| e.name) },
                 kind: kind.into(),
                 value: value.into(),
             },
         )?;
         self.changes.insert(oid, record.clone());
         self.records.insert(oid, record);
+        Ok(())
+    }
+    pub fn delete_value(&mut self, parent: u32, name: &str) -> Result<(), String> {
+        // The empty-name value can be enumerated, but native Query/DeleteValue
+        // do not match it. Deleted handles also have no enumerable values.
+        if name.is_empty() || !self.registry.contains(parent) { return Ok(()); }
+        let ids = self.registry.key(parent)?.values.iter()
+            .filter(|e| e.name.to_lowercase() == name.to_lowercase()).map(|e| e.oid).collect::<Vec<_>>();
+        for oid in ids { self.erase(oid); }
+        self.registry.remove_value(parent, name)
+    }
+    fn erase(&mut self, oid: u32) {
+        self.changes.remove(&oid);
+        // Key names are not full-text fields in the native registry. Do not
+        // traverse unrelated word-index pages when removing a key either.
+        if self.records.get(&oid).is_some_and(|r| r.area == 620) {
+            self.unindexed_titles.insert(oid);
+        } else { self.unindexed_titles.remove(&oid); }
+        self.records.remove(&oid);
+        self.deleted.insert(oid, false);
+        self.occupied.remove(&oid);
+        self.next = self.next.min(oid.saturating_sub(1));
+    }
+    pub fn delete_key(&mut self, path: &str) -> Result<(), String> {
+        let Some(id) = self.registry.open(path)? else { return Ok(()); };
+        if id == self.registry.root { return Err("Cannot remove the mounted registry root".into()); }
+        let mut pending = vec![id];
+        let mut keys = std::collections::HashSet::new();
+        let mut values = Vec::new();
+        while let Some(id) = pending.pop() {
+            if !keys.insert(id) { return Err("registry key cycle".into()); }
+            let key = self.registry.key(id)?;
+            pending.extend_from_slice(&key.children);
+            values.extend(key.values.iter().map(|e| e.oid));
+        }
+        for &oid in &keys { self.erase(oid); }
+        for oid in values { self.erase(oid); }
+        self.registry.remove_keys(&keys);
         Ok(())
     }
     /// Native Config assignment and directory SaveState update registry indexes

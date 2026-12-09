@@ -1063,6 +1063,15 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
     fn read(&self, scope: u32, oid: u32) -> Result<Option<Record>, String> {
         Ok(self.record(scope, oid)?.map(|(r, _)| r))
     }
+    fn read_projection(&self, scope: u32, oid: u32, fields: &[Option<(u16, u16)>]) -> Result<Option<Record>, String> {
+        if fields.iter().flatten().any(|(_, kind)| matches!(kind, 4 | 8 | 14)) {
+            return self.read(scope, oid);
+        }
+        // A scalar SQL cursor does not need RTF/binary bodies or a cloned
+        // full-record LRU entry for every row of a one-pass scan. This path
+        // preserves the ordinary mount/tombstone and write-generation checks.
+        self.attributes(scope, oid).map(|record| record.map(|record| record.0))
+    }
     fn prepare_cursor(&self, scope: u32, oids: &[u32]) -> Result<(), String> {
         self.refresh_writes();
         // Resolve mount precedence in a batch. A long SQL result otherwise
