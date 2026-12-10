@@ -1,4 +1,6 @@
-//! Demand-driven SQL ordering through native name indexes.
+//! Demand-driven SQL ordering through native name indexes or pinned date readers.
+#[path = "context_dates.rs"]
+mod date_pages;
 use super::*;
 use crate::db::mainkey::name_cursor::NameCursor;
 use crate::ks::database::{ObjectCursor, ObjectRows};
@@ -87,25 +89,25 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         self.refresh_writes();
         // JOIN and other query shapes keep their existing execution path.
         let Ok(q) = crate::ks::sql::parse(sql) else { return Ok(None); };
-        if q.projection.0 != [Column::Object] || q.order.len() != 1 { return Ok(None); }
+        if q.order.len() != 1 { return Ok(None); }
         let schema = self.shared_schema(scope)?;
         let area = schema.area(&q.area).ok_or("object page area missing")?;
-        let Some(name) = area.fields.get(&1) else { return Ok(None); };
-        if q.projection.0 != [Column::Object]
-            || q.order != [(name.name.clone(), false)]
-            || q.predicate.has_context()
-            || q.predicate.has_subquery()
-            || name.kind != 2
-            || self
+        let date_order = area.fields.values().find(|f| f.name == q.order[0].0
+            && matches!(f.kind, 1 | 12))
+            .filter(|_| q.projection.0.iter().all(|c| matches!(c, Column::Object | Column::Oid | Column::Annotation)))
+            .map(|f| (f.id, q.order[0].1));
+        let name_order = q.projection.0 == [Column::Object]
+            && area.fields.get(&1).is_some_and(|name| name.kind == 2 && q.order == [(name.name.clone(), false)])
+            && self
                 .mounts(scope)?
                 .iter()
                 .filter_map(|m| m.schema.areas.get(&area.id))
-                .any(|a| {
-                    !a.fields
+                .all(|a| {
+                    a.fields
                         .get(&1)
                         .is_some_and(|f| f.kind == 2 && f.flags & 1 != 0)
-                })
-        {
+                });
+        if (!name_order && date_order.is_none()) || q.predicate.has_context() || q.predicate.has_subquery() {
             return Ok(None);
         }
         let key = (scope, sql.to_owned());
@@ -137,6 +139,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             candidates.dedup();
             let mut estimated = 0;
             let mut streams = Vec::new();
+            let mut dates = date_order.map(|(attr, desc)| date_pages::DatePages::new(area.id, attr, desc));
             for (mount, hits) in self.mounts(scope)?.iter().zip(by_mount).rev() {
                 if candidates.is_empty() {
                     break;
@@ -167,22 +170,28 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                 });
                 estimated += matched.len();
                 if !matched.is_empty() {
-                    streams.push(NameCursor::new(
-                        super::super::mainkey::MainKey::open(&super::super::script_volume_path(
+                    let tree = super::super::mainkey::MainKey::open(&super::super::script_volume_path(
                             &self.root, &mount.key,
-                        ))?,
-                        area.id,
-                        matched,
-                    )?);
+                        ))?;
+                    if let Some(dates) = &mut dates {
+                        dates.add(tree, matched);
+                    } else {
+                        streams.push(NameCursor::new(tree, area.id, matched)?);
+                    }
                 }
             }
             // Bound live cursors/identity arrays, not the number of SQL results.
             // Filter changes discard the previous page cache for this scope.
             cache.retain(|(s, _), _| *s != scope);
+            let rows: std::sync::Arc<std::sync::Mutex<dyn ObjectRows>> = if let Some(dates) = dates {
+                std::sync::Arc::new(std::sync::Mutex::new(dates))
+            } else {
+                std::sync::Arc::new(std::sync::Mutex::new(ObjectPages::new(streams)?))
+            };
             cache.insert(key.clone(), ObjectCursor {
                 area: area.id,
                 estimated,
-                rows: std::sync::Arc::new(std::sync::Mutex::new(ObjectPages::new(streams)?)),
+                rows,
             });
         }
         Ok(cache.get(&key).cloned())

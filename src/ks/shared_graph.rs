@@ -77,6 +77,7 @@ struct Code {
     properties: Id,
     environments: Vec<Id>,
     local_assignments: bool,
+    portable: Option<super::super::portable_binding::Binding>,
 }
 #[derive(Clone)]
 enum Node {
@@ -567,6 +568,7 @@ impl Local {
                     properties: self.export_object(&f.properties)?,
                     environments,
                     local_assignments: f.local_assignments,
+                    portable: f.portable,
                 };
                 self.graph.lock()?.nodes.insert(id, Node::Code(code));
                 Stored::Function(id)
@@ -731,6 +733,7 @@ impl Local {
                     properties,
                     local_assignments: code.local_assignments,
                     activation_args: None,
+                    portable: code.portable,
                 });
                 self.mirrors
                     .borrow_mut()

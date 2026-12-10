@@ -18,6 +18,7 @@ impl Date {
     pub fn handle(self) -> Handle { std::rc::Rc::new(Cell { shared: std::sync::Arc::new(std::sync::Mutex::new(self)) }) }
 }
 const DAY: i64 = 86_400_000;
+const OLE_EPOCH: f64 = 25569.0;
 fn days(y: i64, m: i64, d: i64) -> i64 {
     let y = y - if m <= 2 { 1 } else { 0 };
     let era = y.div_euclid(400);
@@ -39,6 +40,21 @@ fn civil(z: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 impl Date {
+    // KS dates pass through OLE Automation's double precision day value.
+    // Keep that rounding, including fractions of a millisecond. Before the
+    // OLE epoch, the fractional part is the *absolute* time of day.
+    fn from_ole(ole: f64) -> Self { Self { millis: (ole - OLE_EPOCH) * DAY as f64 } }
+    fn ole(&self) -> f64 { self.millis / DAY as f64 + OLE_EPOCH }
+
+    pub(super) fn from_script_text(text: &str) -> Result<Self, u32> {
+        let components = text.split(|c: char| c.is_whitespace()
+            || matches!(c, '.' | '/' | '-' | ':' | ',' | 'T')).filter(|s| !s.is_empty()).count();
+        if components < 3 { return Err(787); }
+        // The KS parser reads day/month/year, unlike the ISO form accepted by
+        // internal import helpers. A year-first ISO date is not a KS calendar.
+        if text.trim().as_bytes().get(4) == Some(&b'-') { return Err(786); }
+        Self::from_text(text).map_err(|_| 786)
+    }
     /// Native UTC takes packed calendar components (signed year/byte fields),
     /// then converts an OLE Automation date to milliseconds. Keep its floating
     /// point rounding; integer millisecond arithmetic gives different results.
@@ -84,7 +100,7 @@ impl Date {
         // The duration calculator clones dates through toUTCString(). Dates
         // internally use local calendar milliseconds, so invert gmt_string's
         // offset after parsing the explicit GMT representation.
-        if words.len() == 6 && words[5].eq_ignore_ascii_case("GMT") {
+        if words.len() == 6 && (words[5].eq_ignore_ascii_case("GMT") || words[5].eq_ignore_ascii_case("UTC")) {
             let month = [
                 "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
             ]
@@ -104,7 +120,7 @@ impl Date {
                 words[3],
                 words[4]
             ))?;
-            return Self::from_number(utc.millis - Self::offset()? as f64 * 60000.0);
+            return Ok(Self::from_ole(utc.ole() - Self::offset()? as f64 / 1440.0));
         }
         if words.len() == 3 {
             if let Some(month) = [
@@ -140,8 +156,14 @@ impl Date {
         Ok(date)
     }
     pub fn gmt_string(&self) -> Result<String, String> {
-        self.check_calendar()?;
-        let utc = Self::from_number(self.millis + Self::offset()? as f64 * 60000.0)?;
+        self.zone_string("GMT")
+    }
+    pub(super) fn utc_string(&self) -> Result<String, String> {
+        self.zone_string("UTC")
+    }
+    fn zone_string(&self, zone: &str) -> Result<String, String> {
+        let utc = Self::from_ole(self.ole() + Self::offset()? as f64 / 1440.0);
+        utc.check_calendar()?;
         let p = utc.parts();
         let weekday =
             ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][utc.get("getDay")? as usize];
@@ -149,7 +171,7 @@ impl Date {
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ][p[1] as usize];
         Ok(format!(
-            "{weekday}, {:02} {month} {:04} {:02}:{:02}:{:02} GMT",
+            "{weekday}, {:02} {month} {} {:02}:{:02}:{:02} {zone}",
             p[2], p[0], p[3], p[4], p[5]
         ))
     }
@@ -159,33 +181,64 @@ impl Date {
         }
         let y = p[0] + p[1].div_euclid(12);
         let m = p[1].rem_euclid(12) + 1;
-        Self::from_number(
-            (days(y, m, 1) * DAY
+        // Native calendar arithmetic uses truncating signed year divisions.
+        let signed_year_adjustment = y / 4 - y / 100 + y / 400
+            - (y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400));
+        let n = (days(y, m, 1) + signed_year_adjustment) * DAY
                 + (p[2] - 1) * DAY
                 + p[3] * 3600000
                 + p[4] * 60000
                 + p[5] * 1000
-                + p[6]) as f64,
-        )
+                + p[6];
+        let calendar = n.div_euclid(DAY) as f64 + OLE_EPOCH;
+        let fraction = n.rem_euclid(DAY) as f64 / DAY as f64;
+        Ok(Self::from_ole(calendar + if calendar < 0.0 { -fraction } else { fraction }))
+    }
+    /// Stored DB calendar components are validated on Field.Value access.
+    /// They must not be normalized like arithmetic performed by Date setters.
+    pub(super) fn from_stored_parts(p: [i64; 7]) -> Result<Self, &'static str> {
+        if p[0] > 9999 { return Err("year"); }
+        if !(0..12).contains(&p[1]) { return Err("month"); }
+        if p[2] < 1 || civil(days(p[0], p[1] + 1, p[2])) != (p[0], p[1] + 1, p[2]) {
+            return Err("day");
+        }
+        if !(0..24).contains(&p[3]) { return Err("hour"); }
+        if !(0..60).contains(&p[4]) { return Err("minute"); }
+        if !(0..60).contains(&p[5]) { return Err("second"); }
+        if !(0..1000).contains(&p[6]) { return Err("milisecond"); }
+        Self::from_parts(p).map_err(|_| "year")
     }
     pub fn from_number(n: f64) -> Result<Self, String> {
-        // Native 005e79f0 stores a numeric date without calendar conversion.
-        // mp_jobs uses Date(Number.MAX_value) as its upper-bound sentinel.
+        // Numeric construction does not validate the calendar. mp_jobs uses
+        // Date(Number.MAX_value) as an upper-bound sentinel.
         if !n.is_finite() {
             return Err("non-finite Date is not implemented".into());
         }
-        Ok(Self { millis: n.trunc() })
+        // Keep the native operation order: add the epoch in milliseconds
+        // before dividing. Dividing first changes the last bits of getTime().
+        let rounded = Self::from_ole((n + OLE_EPOCH * DAY as f64) / DAY as f64);
+        // Multiplying a maximum finite sentinel back can overflow by rounding.
+        Ok(if rounded.millis.is_finite() { rounded } else { Self { millis: n } })
     }
     pub(super) fn check_calendar(&self) -> Result<(), String> {
-        if self.millis < days(100, 1, 1) as f64 * DAY as f64
-            || self.millis >= days(10000, 1, 1) as f64 * DAY as f64
-        {
+        if !self.valid_calendar() {
             return Err("Date calendar outside supported years 100..9999".into());
         }
         Ok(())
     }
+    pub(super) fn valid_calendar(&self) -> bool {
+        let ole = self.ole();
+        ole.trunc() >= days(100, 1, 1) as f64 + OLE_EPOCH
+            && ole <= days(9999, 12, 31) as f64 + OLE_EPOCH
+    }
     pub fn parts(&self) -> [i64; 7] {
-        let n = self.millis as i64;
+        let ole = self.ole();
+        // Native calendar extraction adds half a millisecond to the OLE day
+        // value before splitting it, then truncates the time. Rounding the
+        // final millisecond count is different near half-millisecond inputs.
+        let ole = ole + (0.5 / DAY as f64).copysign(ole);
+        let n = (ole.trunc() as i64).saturating_sub(OLE_EPOCH as i64).saturating_mul(DAY)
+            .saturating_add((ole.fract().abs() * DAY as f64) as i64);
         let (y, m, d) = civil(n.div_euclid(DAY));
         let t = n.rem_euclid(DAY);
         [
@@ -296,14 +349,14 @@ impl Date {
         if name == "getTime" || name == "valueOf" {
             return Ok(self.millis);
         }
-        self.check_calendar()?;
         if name == "getTimezoneOffset" {
             return Ok(Self::offset()? as f64);
         }
         if let Some(n) = name.strip_prefix("getUTC") {
-            let utc = Self::from_number(self.millis + Self::offset()? as f64 * 60000.0)?;
+            let utc = Self::from_ole(self.ole() + Self::offset()? as f64 / 1440.0);
             return utc.get(&format!("get{n}"));
         }
+        self.check_calendar()?;
         let p = self.parts();
         Ok(match name {
             "getTime" | "valueOf" => self.millis,
@@ -314,16 +367,18 @@ impl Date {
             "getMinutes" => p[4] as f64,
             "getSeconds" => p[5] as f64,
             "getMilliseconds" => p[6] as f64,
-            "getDay" => ((self.millis as i64).div_euclid(DAY) + 4).rem_euclid(7) as f64,
+            "getDay" => (days(p[0], p[1] + 1, p[2]) + 4).rem_euclid(7) as f64,
             _ => return Err(format!("Date.{name} not implemented")),
         })
     }
     pub fn set(&mut self, name: &str, args: &[f64]) -> Result<(), String> {
         if let Some(n) = name.strip_prefix("setUTC") {
             let offset = Self::offset()? as f64 * 60000.0;
-            let mut utc = Self::from_number(self.millis + offset)?;
+            // The native setters shift OLE days via milliseconds. Replacing
+            // this with an addition of fractional days changes rounding.
+            let mut utc = Self::from_ole((self.ole() * DAY as f64 + offset) / DAY as f64);
             utc.set(&format!("set{n}"), args)?;
-            *self = Self::from_number(utc.millis - offset)?;
+            *self = Self::from_ole((utc.ole() * DAY as f64 - offset) / DAY as f64);
             return Ok(());
         }
         if name == "setTime" {
@@ -337,9 +392,8 @@ impl Date {
         let (start, max) = match name {
             "setFullYear" => (0, 3),
             "setMonth" => (1, 2),
-            // Native KS also accepts hours, minutes, seconds, milliseconds.
-            // ~brasExchangeTasks uses this to find tomorrow's maintenance time.
-            "setDate" => (2, 5),
+            // Extra setDate arguments are evaluated but ignored by native KS.
+            "setDate" => (2, 1),
             "setHours" => (3, 4),
             "setMinutes" => (4, 3),
             "setSeconds" => (5, 2),

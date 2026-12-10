@@ -241,7 +241,10 @@ impl Sessions {
         }else{None};
         let _report = if crate::server::report_snapshot(dir, object, request) {
             let root = engine.volumes.first().and_then(|v| v.path.parent()).ok_or_else(|| VmError("Data root missing".into()))?;
-            let cached = if object.eq_ignore_ascii_case("DeleteObject") { crate::deletion_preview::cached(request, &dir.path) } else { None };
+            let cached = if object.eq_ignore_ascii_case("DeleteObject")
+                && crate::ks_policy::enabled(crate::ks_policy::Shortcut::DeleteTraversal) {
+                crate::deletion_preview::cached(request, &dir.path)
+            } else { None };
             Some(match cached {
                 Some(job) => crate::db::writer::report::Guard::resume(root, job.view.clone()),
                 None => crate::db::writer::report::Guard::begin(root),

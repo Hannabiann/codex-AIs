@@ -84,18 +84,19 @@ impl Field {
             (DbValue::Binary { data, kind, .. }, 8 | 14) if *kind != Some(3) => Ok(super::InputStream::value(data)),
             (DbValue::Date(bytes), 1) => {
                 // Native 005e51c0 / 00774d50: i16 year, i8 month, i8 day.
-                let date = crate::ks::date::Date::from_parts([
+                let date = crate::ks::date::Date::from_stored_parts([
                     i16::from_le_bytes([bytes[0], bytes[1]]) as i64,
                     bytes[2] as i8 as i64 - 1,
                     bytes[3] as i8 as i64,
                     0, 0, 0, 0,
-                ])?;
+                ]).map_err(|component| Fault::api(786, component))?;
                 Ok(Value::Date(date.handle()))
             }
             // Native 007ed950 / 007eda30: big-endian year, month/day,
             // hours/minutes/seconds and hundredths of a second.
             (DbValue::Timestamp(b),12) => Ok(Value::Date(
-                crate::ks::date::Date::from_parts([u16::from_be_bytes([b[0],b[1]]) as i64,b[2] as i64-1,b[3] as i64,b[4] as i64,b[5] as i64,b[6] as i64,b[7] as i64*10])?
+                crate::ks::date::Date::from_stored_parts([u16::from_be_bytes([b[0],b[1]]) as i64,b[2] as i64-1,b[3] as i64,b[4] as i64,b[5] as i64,b[6] as i64,b[7] as i64*10])
+                .map_err(|component| Fault::api(786, component))?
             .handle())),
             _ => Err(format!(
                 "Field.Value conversion for native type {} is not implemented (Document({}), attribute {})",
@@ -244,6 +245,12 @@ impl Runtime<'_> {
                 break;
             }
             if check_links {
+                // Attr()/Next() hide an empty packed date by default. Raw
+                // access with false still exposes it, including Value's 786.
+                if matches!(&candidate.value, DbValue::Date(bytes) if *bytes == [0; 4]) {
+                    field.index += 1;
+                    continue;
+                }
                 if let DbValue::Integer(target) = &candidate.value {
                     match self.read_document(*target, field.scope) {
                         Ok(_) => {}
@@ -260,7 +267,7 @@ impl Runtime<'_> {
                 DbValue::Binary { file: Some(file), .. } => crate::db::decode(&file.name),
                 DbValue::Decimal(d) => super::decimal::Decimal::native_field_text(d)?,
                 DbValue::Date(d) => format!(
-                    "{:02}.{:02}.{:04}",
+                    "{:02}.{:02}.{:4}",
                     d[3],
                     d[2],
                     i16::from_le_bytes([d[0], d[1]])

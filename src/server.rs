@@ -1205,6 +1205,7 @@ fn start_dispatcher(
 }
 pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()> {
     let settings = Arc::new(crate::settings::Store::load()?);
+    crate::ks_policy::initialize(settings.active.ks_execution)?;
     crate::runtime_logs::start_rotation(settings.active.log_retention_days)?;
     let host=settings.host.value.as_str();
     let listener = TcpListener::bind((host, port)).await?;
@@ -1215,6 +1216,7 @@ pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()
     let connections = Arc::new(tokio::sync::Semaphore::new(settings.active.connections));
     let sockets = Arc::new(tokio::sync::Semaphore::new(settings.active.socket_limit()));
     eprintln!("KS pool: {}", settings.worker_selection.explanation);
+    eprintln!("KS execution: {} ({})", settings.active.ks_execution.text(), settings.active.ks_execution.title());
     let monitor = Arc::new(crate::monitor::Monitor::new(
         settings.active.clone(),
         settings.worker_selection.clone(),

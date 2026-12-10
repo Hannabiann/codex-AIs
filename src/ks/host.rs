@@ -457,7 +457,12 @@ impl Handle {
                             lazy,
                             closed: false,
                         }));
-                        let nonempty = r.borrow().oid_at(0)?.is_some();
+                        // Membership is already known. Do not sort/read a row
+                        // merely to answer execute() or _getEstimatedSize().
+                        let nonempty = {
+                            let rows = r.borrow();
+                            rows.lazy.as_ref().map_or(!rows.oids.is_empty(), |c| c.estimated != 0)
+                        };
                         // Native getResultSet returns undefined after an empty
                         // execute. Do not retain the previous successful result.
                         s.result = nonempty.then(|| r.clone());

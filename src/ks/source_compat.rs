@@ -2,7 +2,7 @@
 //! These affect only the interpreter input; source volumes are never modified.
 use std::borrow::Cow;
 #[path = "source_fingerprint.rs"]
-mod fingerprint;
+pub(crate) mod fingerprint;
 #[path = "source_mgmt.rs"]
 mod maintenance;
 #[path = "source_archive.rs"]
@@ -32,7 +32,10 @@ const P_IMPORT_ACCESS_ID: (usize, [u8; 32]) = (2283, [
     215,181,187,54,202,243,188,224,119,119,229,47,241,35,17,76,
     52,193,86,50,81,219,212,64,152,17,145,60,89,46,36,110,
 ]);
-pub(crate) fn delete_preview_source(source: &str) -> bool { matches_source(source, DELETE_OBJECT_ID) }
+pub(crate) fn delete_preview_source(source: &str) -> bool {
+    crate::ks_policy::enabled(crate::ks_policy::Shortcut::DeleteTraversal)
+        && matches_source(source, DELETE_OBJECT_ID)
+}
 
 const DELETE_OBJECT_ID: (usize, [u8; 32]) = (
     32432,
@@ -116,7 +119,7 @@ pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
     }
     // The preview uses a stable, batched reverse index and iterative DFS.
     // The write branch retains the stored SQL and deletion handlers.
-    if name == "DeleteObject" && matches_source(source, DELETE_OBJECT_ID) {
+    if name == "DeleteObject" && delete_preview_source(source) {
         return Cow::Owned(source.replacen(DELETE_LINK_SCAN, SELECTED_DELETE_LINKS, 1).replace(
             "deleteDoc(nDoc, deleteobj, mShindler, 1);",
             "var __codex_preview = __codex_DeletePreview(nDoc, deleteobj != '0', flong == 1, false);\n        if (__codex_preview != null) mShindler = __codex_preview;\n        else deleteDoc(nDoc, deleteobj, mShindler, 1);",

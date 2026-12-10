@@ -23,6 +23,7 @@ pub struct Settings {
     pub log_retention_days: usize,
     pub keep_alive_seconds: u64,
     pub listen_scope: crate::listen_config::Scope,
+    pub ks_execution: crate::ks_policy::Mode,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -38,10 +39,11 @@ impl Default for Settings {
             log_retention_days: 7,
             keep_alive_seconds: 60,
             listen_scope: crate::listen_config::Scope::All,
+            ks_execution: crate::ks_policy::Mode::Optimized,
         }
     }
 }
-const FIELDS: [(&str, &str, usize, usize); 11] = [
+const FIELDS: [(&str, &str, usize, usize); 12] = [
     ("connections", "Одновременные HTTP-соединения", 8, 4096),
     ("queue", "Ожидающие запросы KS", 1, 256),
     ("header_seconds", "Чтение HTTP-заголовков, секунд", 1, 300),
@@ -58,13 +60,14 @@ const FIELDS: [(&str, &str, usize, usize); 11] = [
     ("listen_scope", "Сетевые интерфейсы", 0, 0),
     ("interface_workers", "Исполнители интерфейса (входят в общее число)", 1, 8),
     ("log_retention_days", "Хранить ZIP-архивы логов, дней (0 — бессрочно)", 0, 3650),
+    ("ks_execution", "Исполнение KS", 0, 0),
 ];
 impl Settings {
     /// Active connections retain their configured limit. An additional bounded
     /// window reads headers / waits for admission without buffering request bodies.
     pub(crate) fn socket_limit(&self) -> usize { self.connections * 2 + 4 }
 
-    fn values(&self) -> [String; 11] {
+    fn values(&self) -> [String; 12] {
         [
             self.connections.to_string(),
             self.queue.to_string(),
@@ -77,12 +80,14 @@ impl Settings {
             self.listen_scope.text().into(),
             self.interface_workers.to_string(),
             self.log_retention_days.to_string(),
+            self.ks_execution.text().into(),
         ]
     }
     fn from_pairs(pairs: &[(String, String)]) -> Result<Self, String> {
-        let mut values = [0; 11];
+        let mut values = [0; 12];
         let mut workers = crate::worker_config::Mode::Auto;
         let mut listen_scope = crate::listen_config::Scope::All;
+        let mut ks_execution = crate::ks_policy::Mode::Optimized;
         let mut seen = HashSet::new();
         for (key, value) in pairs {
             let Some(index) = FIELDS.iter().position(|f| f.0 == key) else {
@@ -97,6 +102,10 @@ impl Settings {
             }
             if key == "listen_scope" {
                 listen_scope = crate::listen_config::Scope::parse(value)?;
+                continue;
+            }
+            if key == "ks_execution" {
+                ks_execution = crate::ks_policy::Mode::parse(value)?;
                 continue;
             }
             let n = value
@@ -126,6 +135,7 @@ impl Settings {
             workers,
             keep_alive_seconds: values[7] as u64,
             listen_scope,
+            ks_execution,
         })
     }
     fn parse(text: &str) -> Result<Self, String> {
@@ -151,6 +161,7 @@ impl Settings {
             ("interface_workers", Self::default().interface_workers.to_string()),
             ("log_retention_days", Self::default().log_retention_days.to_string()),
             ("listen_scope", Self::default().listen_scope.text().into()),
+            ("ks_execution", Self::default().ks_execution.text().into()),
             (
                 "keep_alive_seconds",
                 Self::default().keep_alive_seconds.to_string(),

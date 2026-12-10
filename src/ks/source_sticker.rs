@@ -16,9 +16,6 @@ pub(super) fn adapt(source: &str) -> Cow<'_, str> {
         return Cow::Borrowed(source);
     }
     Cow::Owned(source
-        // The stock form rejects more than 50 matches. Read identities through the
-        // indexes before reading/sorting the dates of every matching case.
-        .replace("sQuery\t+=\t' ORDER BY", "var __stickerIds = mp_dosql('SELECT OID' + sQuery.substring(13)); if (!mp_isSqlResultEmpty(__stickerIds) && __stickerIds._getEstimatedSize() > 50) { this.Page.addHidden('error_msg', 'По вашему запросу найдено более 50 дел. Уточните запрос.'); this.Page.reloadToPagemode(PAGEMODE_QUERYFORFINDDOCS); return; } sQuery += ' ORDER BY")
         .replace("if( listBlanks.Size > 0 ){", "if( listBlanks.Size == 0 ){ {/<option value=\"\">Нет доступных бланков наклейки</option>/} } if( listBlanks.Size > 0 ){")
         // The button calls checkField itself. Clicking it inside that function
         // recursively invokes the same handler and can submit more than once.
