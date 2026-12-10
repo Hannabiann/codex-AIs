@@ -1,0 +1,23 @@
+*{box-sizing:border-box}
+body{font:14px/1.4 Arial,sans-serif;background:#f3f3f3;color:#222;margin:24px}
+main{max-width:1400px;margin:auto;min-width:0}
+h1{font-size:22px}
+table{border-collapse:collapse;width:100%;background:white}
+td,th{padding:10px;border:1px solid #bbb;text-align:left;vertical-align:top}
+td{overflow-wrap:anywhere}
+th{background:#eaeaea;word-break:normal;overflow-wrap:normal}
+button,select,input{font:inherit;max-width:100%}
+button{padding:8px 16px;margin:12px 0;overflow-wrap:normal}
+.restore-table-scroll{max-width:100%;overflow-x:auto}
+.restore-table{table-layout:fixed;min-width:1040px}
+.restore-table .col-pick{width:88px}
+.restore-table .col-file,.restore-table .col-name,.restore-table .col-state{width:20%}
+.restore-table .col-object{width:144px}
+.restore-table th:first-child,.restore-table td:first-child{text-align:center;white-space:nowrap;overflow-wrap:normal}
+.restore-table td:nth-child(3){white-space:nowrap;overflow-wrap:normal;font-variant-numeric:tabular-nums}
+.restore-table input[type=checkbox]{margin:0;vertical-align:middle}
+.restore-table p:first-child{margin-top:0}
+.restore-table ul{padding-left:18px}
+.error{color:#a21b13}
+a{color:#075da0}
+@media(max-width:600px){body{margin:12px}}

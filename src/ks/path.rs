@@ -18,3 +18,25 @@ pub fn script_path(text: &str) -> String {
     }
     text
 }
+
+/// FilePath is a lexical KS value, backed by a native zero-terminated string.
+/// Actual file access must still pass the separate root/permission checks.
+pub(super) fn file_path_value(text: &str) -> String {
+    script_path(text.split('\0').next().unwrap_or_default())
+}
+
+pub(super) fn make_full(path: &str, root: &str) -> String {
+    let drive = path.as_bytes().get(1) == Some(&b':');
+    let absolute = drive || path.starts_with("//")
+        || (!cfg!(windows) && path.starts_with('/'));
+    if absolute { return path.to_owned(); }
+    format!("{}/{}", script_path(root).trim_end_matches('/'), path.trim_start_matches('/'))
+}
+
+pub(super) fn temporary_path(path: &str, root: &str) -> String {
+    // Native GetTempDirectory retains the final separator before the name.
+    let suffix = path.rfind('/').map_or(path, |i| &path[i..]);
+    let mut result = format!("{}/{}", script_path(root).trim_end_matches('/'), suffix);
+    if !result.ends_with('/') { result.push('/'); }
+    result
+}

@@ -152,6 +152,7 @@ struct Function {
     // A native function's own name refers to this invocation, not to the
     // mutable global declaration. Returned invocation handles retain arguments.
     activation_args: Option<Rc<CallArguments>>,
+    portable: Option<super::portable_binding::Binding>,
 }
 #[derive(Clone)]
 enum Enumeration {
@@ -501,7 +502,7 @@ impl Value {
             Self::ScriptException(s) | Self::ApiException(_, s) => s.clone(),
             Self::Date(d) => {
                 let p = d.borrow().parts();
-                format!("{:02}.{:02}.{:04}", p[2], p[1] + 1, p[0])
+                format!("{:02}.{:02}.{:4}", p[2], p[1] + 1, p[0])
             }
             Self::ReadOnlyObject(o) => o
                 .borrow()
@@ -1734,7 +1735,11 @@ impl<'a> Runtime<'a> {
                 } else {
                     b.clone()
                 };
-                let f = self.function(None, args.clone(), body, false, false);
+                let portable = super::portable_binding::identify(n, args, &body);
+                let mut f = self.function(None, args.clone(), body, false, false);
+                if let Value::Function(function) = &mut f {
+                    Rc::get_mut(function).expect("new function").portable = portable;
+                }
                 if let Value::Function(function) = &f {
                     function
                         .properties
@@ -2174,6 +2179,7 @@ impl<'a> Runtime<'a> {
             properties,
             local_assignments,
             activation_args: None,
+            portable: None,
         }))
     }
     fn property(o: &Object, key: &str) -> Result<Option<Value>, Fault> {
@@ -2532,7 +2538,7 @@ impl<'a> Runtime<'a> {
                 "File.{key}: directory probe supports only existence and isDirectory checks"
             )
             .into()),
-            (Value::FilePath(p), _) => Ok(Value::PathMethod(p, key)),
+            (Value::FilePath(_), _) => Ok(Value::Null),
             (Value::Function(f), _) if f.activation_args.is_some() => Ok(if key == "arguments" {
                 Value::Arguments(f.activation_args.as_ref().unwrap().object())
             } else { Value::Null }),
@@ -2973,6 +2979,9 @@ impl<'a> Runtime<'a> {
             } else { Err(Fault::api(7010, "Unknown method")) };
         }
         match &base {
+            // Native FilePath dispatches methods on a call; reading the same
+            // name as a property returns undefined, not a bound function.
+            Value::FilePath(path) => return Ok(Value::PathMethod(path.clone(), key)),
             Value::ReadStream(stream) if stream.borrow().virtual_text
                 && matches!(key.as_str(), "read" | "readByte" | "readLine" | "reset" | "close"
                     | "copyTo" | "Print" | "PrintS" | "write" | "skip") =>
@@ -3177,6 +3186,11 @@ impl<'a> Runtime<'a> {
                     || matches!(&y, Value::Number(n) if !n.is_finite()) {
                     return Err(Fault::api(102, ""));
                 }
+                for value in [&x, &y] {
+                    if let Value::Date(date) = value {
+                        date.borrow().check_calendar().map_err(|e| Fault::api(786, e))?;
+                    }
+                }
                 let text = x.text() + &y.text();
                 if text.len() > 4 * 1024 * 1024 {
                     return Err("KS string limit".into());
@@ -3266,26 +3280,8 @@ impl<'a> Runtime<'a> {
                                 return self.open_file(&value.text(), create);
                             }
                             "FilePath" => {
-                                if args.len() > 1 {
-                                    return Err("FilePath expects a path".into());
-                                }
-                                let value = if args.is_empty() {
-                                    Value::String(String::new().into())
-                                } else {
-                                    self.eval(&args[0])?
-                                };
-                                let value = if matches!(value, Value::Null) {
-                                    Value::String(String::new().into())
-                                } else {
-                                    value
-                                };
-                                if !matches!(value, Value::String(_) | Value::FilePath(_) | Value::Number(_) | Value::Bool(_)) {
-                                    return Err("FilePath requires a string or FilePath".into());
-                                }
-                                let text = super::path::script_path(&value.text());
-                                if text.contains('\0') {
-                                    return Err("FilePath contains NUL".into());
-                                }
+                                let values = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>, _>>()?;
+                                let text = super::path::file_path_value(&string_methods::argument(values.first())?);
                                 return Ok(Value::FilePath(Arc::new(super::shared_cell::Cell::new(text))));
                             }
                             "Date" => {
@@ -3296,8 +3292,8 @@ impl<'a> Runtime<'a> {
                                 let d = match values.as_slice() {
                                     [] => super::date::Date::now()?,
                                     [Value::Date(d)] => d.borrow().clone(),
-                                    [Value::String(s)] => super::date::Date::from_text(s)
-                                        .map_err(|e| Fault::Script(Value::String(e.into())))?,
+                                    [Value::String(s)] => super::date::Date::from_script_text(s)
+                                        .map_err(|code| Fault::api(code, s.to_string()))?,
                                     [v] => super::date::Date::from_number(v.number()?)?,
                                     v if (3..=7).contains(&v.len()) => {
                                         let mut p = [0, 0, 1, 0, 0, 0, 0];
@@ -4224,50 +4220,31 @@ impl<'a> Runtime<'a> {
                 }
             }
             Value::PathMethod(path, method) => {
+                // Conversion may read the same FilePath (ChangeName(p)), so
+                // perform it before taking the receiver's non-reentrant lock.
+                let name = if method == "ChangeName" {
+                    Some(super::path::file_path_value(&string_methods::argument(values.first())?))
+                } else { None };
+                if method == "MakeFullKodeksPath"
+                    && values.first().is_some_and(|v| !matches!(v, Value::Bool(_))) {
+                    return Err(Fault::api(7002, "Type mismatch"));
+                }
                 let mut path = path.borrow_mut();
                 match method.as_str() {
-                    "GetTempDirectory" if values.is_empty() => {
-                        *path = super::path::script_path(
-                            &self.script_temp_directory()?.to_string_lossy(),
-                        );
-                        if !path.ends_with('/') {
-                            path.push('/');
-                        }
-                        Ok(Value::Null)
+                    "GetTempDirectory" => {
+                        *path = super::path::temporary_path(&path, &self.script_temp_directory()?.to_string_lossy());
+                        Ok(Value::String(super::path::file_path_text(&path).into()))
                     }
                     "MakeFullKodeksPath" => {
-                        if values.len() > 1
-                            || values.first().is_some_and(|v| !matches!(v, Value::Bool(_)))
-                        {
-                            return Err("MakeFullKodeksPath expects optional Boolean".into());
-                        }
-                        let empty = path.is_empty();
-                        let p = std::path::Path::new(&*path);
-                        if !p.is_absolute() {
-                            let root = self
-                                .data_root
-                                .as_ref()
-                                .ok_or("FilePath requires data root")?;
-                            *path = super::path::script_path(
-                                &std::path::Path::new(root).join(p).to_string_lossy(),
-                            );
-                        }
-                        if empty && !path.ends_with('/') {
-                            path.push('/');
-                        }
+                        let root = self.data_root.as_ref().ok_or("FilePath requires data root")?;
+                        *path = super::path::make_full(&path, root);
                         Ok(Value::Null)
                     }
                     "IsWildcard" => {
-                        if !values.is_empty() {
-                            return Err("IsWildcard takes no arguments".into());
-                        }
                         Ok(Value::Bool(path.contains('*') || path.contains('?')))
                     }
-                    "toString" if values.is_empty() => Ok(Value::String(super::path::file_path_text(&path).into())),
+                    "toString" => Ok(Value::String(super::path::file_path_text(&path).into())),
                     "GetPath" | "GetName" => {
-                        if !values.is_empty() {
-                            return Err("FilePath getter takes no arguments".into());
-                        }
                         let split = path.rfind('/');
                         let value = if method == "GetPath" {
                             split.map(|n| path[..=n].to_string()).unwrap_or_default()
@@ -4279,28 +4256,18 @@ impl<'a> Runtime<'a> {
                         Ok(Value::String(super::path::file_path_text(&value).into()))
                     }
                     "AddLastSlash" => {
-                        if !values.is_empty() {
-                            return Err("AddLastSlash takes no arguments".into());
-                        }
                         if !path.is_empty() && !path.ends_with('/') {
                             path.push('/');
                         }
                         Ok(Value::Null)
                     }
                     "ChangeName" => {
-                        if values.len() != 1 {
-                            return Err("ChangeName takes one name".into());
-                        }
-                        let name = super::path::script_path(&values[0].text());
-                        if name.contains('\0') {
-                            return Err("ChangeName contains NUL".into());
-                        }
                         let prefix = path.rfind('/').map(|n| n + 1).unwrap_or(0);
                         path.truncate(prefix);
-                        path.push_str(&name);
+                        path.push_str(name.as_deref().expect("converted FilePath name"));
                         Ok(Value::Null)
                     }
-                    _ => Err(format!("FilePath.{method} is not implemented").into()),
+                    _ => Err(Fault::api(7010, "Unknown method")),
                 }
             }
             Value::DatabaseMethod(db, method) => {
@@ -5013,24 +4980,32 @@ impl<'a> Runtime<'a> {
                         .map_err(|component| Fault::api(786, component));
                 }
                 if method == "parse" {
-                    let text = values.first().map(Value::text).unwrap_or_default();
-                    let date = super::date::Date::from_text(&text)
-                        .map_err(|_| Fault::api(787, text))?;
+                    let text = string_methods::argument(values.first())?;
+                    let date = super::date::Date::from_script_text(&text)
+                        .map_err(|code| Fault::api(code, text.to_string()))?;
                     return Ok(Value::real(date.millis));
                 }
-                if method == "toString" && values.is_empty() {
+                // Invalid stored dates are handled by the caller's KS catch
+                // (not an uncatchable host fault that aborts the entire form).
+                if !matches!(method.as_str(), "getTime" | "valueOf" | "setTime" | "getTimezoneOffset")
+                    && !method.starts_with("getUTC")
+                    && !matches!(method.as_str(), "toUTCString" | "toGMTString")
+                    && !d.borrow().valid_calendar() {
+                    return Err(Fault::api(786, ""));
+                }
+                if method == "toString" {
                     let date = d.borrow();
                     date.get("getFullYear")?;
                     let [year, month, day, ..] = date.parts();
                     Ok(Value::String(format!(
-                        "{day:02}.{:02}.{year:04}",
+                        "{day:02}.{:02}.{year:4}",
                         month + 1
                     ).into()))
                 } else if method == "toGMTString" || method == "toUTCString" {
-                    if !values.is_empty() {
-                        return Err("Date formatter expects no arguments".into());
-                    }
-                    Ok(Value::String(d.borrow().gmt_string()?.into()))
+                    let date = d.borrow();
+                    let text = if method == "toUTCString" { date.utc_string() } else { date.gmt_string() }
+                        .map_err(|e| Fault::api(786, e))?;
+                    Ok(Value::String(text.into()))
                 } else if method.starts_with("set") {
                     let component = method.strip_prefix("setUTC")
                         .or_else(|| method.strip_prefix("set"));
@@ -5038,22 +5013,33 @@ impl<'a> Runtime<'a> {
                         | "Hours" | "Minutes" | "Seconds" | "Milliseconds")) {
                         return Err(format!("Date.{method} not implemented").into());
                     }
-                    // Stored KS catches invalid optional Word dates in DocAttr.
-                    // Validation errors belong to that script's try/catch;
-                    // missing host bindings must still fail explicitly.
+                    // Calendar setters require integer KS values; setTime
+                    // accepts either numeric type. Check every used argument
+                    // before mutating the date, and ignore evaluated extras.
+                    let maximum = match component {
+                        Some("FullYear" | "Minutes") => 3,
+                        Some("Month" | "Seconds") => 2,
+                        Some("Hours") => 4,
+                        _ => 1,
+                    };
+                    if values.is_empty() { return Err(Fault::api(7002, "")); }
                     let nums = values
                         .iter()
-                        .map(Value::number)
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|e| Fault::Script(Value::String(e.into())))?;
+                        .take(maximum)
+                        .map(|v| match v {
+                            Value::Number(Number::Integer(n)) => Ok(*n as f64),
+                            Value::Number(Number::Real(n)) if component == Some("Time") => Ok(*n),
+                            _ => Err(Fault::api(7002, "")),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
                     d.borrow_mut().set(&method, &nums)
-                        .map_err(|e| Fault::Script(Value::String(e.into())))?;
+                        .map_err(|e| Fault::api(786, e))?;
                     Ok(if method.starts_with("setUTC") { Value::integer(0) } else { Value::Date(d) })
                 } else {
-                    if !values.is_empty() {
-                        return Err("Date getter expects no arguments".into());
-                    }
-                    let n = d.borrow().get(&method)?;
+                    // Kodweb evaluates, then ignores extra getter arguments.
+                    let n = d.borrow().get(&method).map_err(|e| {
+                        if e.starts_with("Date calendar ") { Fault::api(786, e) } else { e.into() }
+                    })?;
                     Ok(if method == "getTime" {
                         Value::real(n)
                     } else { Value::numeric(n) })
@@ -6148,28 +6134,24 @@ impl<'a> Runtime<'a> {
             }
         }
         shared_graph::refresh(&f.properties)?;
-        if _label == "waitForJobEnd"
-            && matches!(f.properties.borrow().get("\0name"), Some(Value::String(name)) if **name == *"mp_at_CJobsQueue_waitForJobEnd")
-        {
+        if f.portable == Some(super::portable_binding::Binding::WaitJob) {
             if let Some(value) = self.run_waited_calendar_job(&values, receiver.as_ref())? {
                 return Ok(value);
             }
         }
-        if _label == "formRegistry" || f.name.as_deref() == Some("CRegGenerator_formRegistry") {
+        if f.portable == Some(super::portable_binding::Binding::FilterRegistry)
+            && crate::ks_policy::enabled(crate::ks_policy::Shortcut::EmptyRegistry) {
             let owner = receiver.clone().unwrap_or(self.get("this")?);
             if self.registry_is_filter_only(&owner)? {
                 return Ok(Value::Null);
             }
         }
-        if _label == "jc_expandXPathExcelCells"
-            || f.name.as_deref() == Some("jc_expandXPathExcelCells")
-        {
+        if f.portable == Some(super::portable_binding::Binding::Excel) {
             let result = self.report_excel(&values);
             if let Err(error) = &result { self.diagnostic_native(&_label, &values, error); }
             return result;
         }
-        if f.name.as_deref() == Some("CXporter__writeXml")
-            || matches!(f.properties.borrow().get("\0name"), Some(Value::String(n)) if **n == *"CXporter__writeXml") {
+        if f.portable == Some(super::portable_binding::Binding::BrasXml) {
             return self.bras_write_xml(&values);
         }
         let mut scope = HashMap::new();

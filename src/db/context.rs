@@ -1246,14 +1246,19 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         mut select: impl FnMut(&Mount) -> Result<Vec<u32>, String>,
         mut visit: impl FnMut(u32, u32),
     ) -> Result<Vec<u32>, String> {
-        use std::collections::{BTreeMap, BTreeSet};
+        use std::collections::BTreeMap;
         let mut by_mount = BTreeMap::new();
-        let mut pending = BTreeSet::new();
+        let mut pending = Vec::new();
         for mount in self.mounts(scope)? {
             let ids = select(mount)?;
-            pending.extend(ids.iter().copied());
+            pending.extend_from_slice(&ids);
             by_mount.insert(mount.volume.id, ids);
         }
+        pending.sort_unstable();
+        pending.dedup();
+        // Large result sets would evict the entire bounded mount cache before
+        // the caller reads its first row. Resolve those records on demand.
+        let cache_mounts = pending.len() <= 100_000;
         let mut live = Vec::new();
         let mut names = Vec::new();
         // Resolve the union in reverse mount order, including deletion markers.
@@ -1262,27 +1267,41 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             if pending.is_empty() {
                 break;
             }
-            let ids = pending.iter().copied().collect::<Vec<_>>();
-            let entries = match self.engine.lookup_entries(&mount.key, &ids)? {
+            crate::execution::check()?;
+            let entries = match self.engine.lookup_entries(&mount.key, &pending)? {
                 Some(entries) => entries,
                 None => self
                     .extra
-                    .lookup_entries(&mount.key, &ids)?
+                    .lookup_entries(&mount.key, &pending)?
                     .ok_or("mounted volume missing from indexed readers")?,
             };
             let hits = &by_mount[&mount.volume.id];
             let mut local = Vec::new();
-            for entry in entries {
-                pending.remove(&entry.oid);
-                if entry.block != u32::MAX && hits.binary_search(&entry.oid).is_ok() {
+            let mut h = 0;
+            for entry in &entries {
+                while h < hits.len() && hits[h] < entry.oid {
+                    h += 1;
+                }
+                if entry.block != u32::MAX && hits.get(h) == Some(&entry.oid) {
                     visit(entry.oid, mount.volume.id);
                     live.push(entry.oid);
                     if name_order.is_some() {
                         local.push(entry.oid);
                     }
-                    self.cache_record_mount(scope, entry.oid, Some(mount.volume.id));
+                    if cache_mounts {
+                        self.cache_record_mount(scope, entry.oid, Some(mount.volume.id));
+                    }
                 }
             }
+            // Both sequences are sorted. Remove every newer identity, not only
+            // matching/live records: tombstones and nonmatches shadow old hits.
+            let mut e = 0;
+            pending.retain(|oid| {
+                while e < entries.len() && entries[e].oid < *oid {
+                    e += 1;
+                }
+                entries.get(e).is_none_or(|entry| entry.oid != *oid)
+            });
             if !local.is_empty() {
                 let path = super::script_volume_path(&self.root, &mount.key);
                 names.extend(super::mainkey::MainKey::open(&path)?.name_sort_keys(

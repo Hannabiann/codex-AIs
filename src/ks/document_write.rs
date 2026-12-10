@@ -180,7 +180,7 @@ impl WritableField {
                 .filter(|(oid, _)| oid == n).map(|(_, text)| text.clone())
                 .unwrap_or_else(|| n.to_string()),
             Data::Date(d) => format!(
-                "{:02}.{:02}.{}",
+                "{:02}.{:02}.{:4}",
                 d[3],
                 d[2],
                 i16::from_le_bytes([d[0], d[1]])
@@ -901,6 +901,9 @@ impl Runtime<'_> {
         drop(d);
         for (index, field) in candidates {
             if check {
+                if matches!(&field.value, Data::Date(bytes) if *bytes == [0; 4]) {
+                    continue;
+                }
                 if let Data::Integer(oid) = field.value {
                     match self.read_document(oid, scope) {
                         Ok(_) => {}
