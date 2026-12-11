@@ -601,7 +601,7 @@ fn commit(s: &State) -> Result<(), String> {
         }
     }
     for e in entries.iter().filter(|e| e.volume) {
-        if let Err(error) = published_generation(&e.path, e.after.len() as u64) {
+        if let Err(error) = published_generation(&e.path) {
             RECOVERY_REQUIRED.store(true, Ordering::Release);
             return Err(error);
         }
@@ -841,7 +841,8 @@ pub(crate) fn recover_root(root: &Path) -> Result<usize, String> {
             RECOVERY_REQUIRED.store(true, Ordering::Release);
             restore_entries(&entries, committed)?;
             for e in entries.iter().filter(|e| e.volume) {
-                published_generation(&e.path, io(fs::metadata(&e.path))?.len())?;
+                io(fs::metadata(&e.path))?;
+                published_generation(&e.path)?;
             }
             RECOVERY_REQUIRED.store(false, Ordering::Release);
             count += 1;

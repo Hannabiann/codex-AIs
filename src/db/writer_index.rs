@@ -59,19 +59,6 @@ fn remove_ids(groups: &mut BTreeMap<u32, Vec<u32>>, affected: &BTreeSet<u32>) {
         !ids.is_empty()
     });
 }
-pub(super) fn candidate_changes(
-    path: &Path,
-    changes: &[Record],
-    deletions: &[(u32, bool)],
-) -> Result<Vec<u8>, String> {
-    check_volume_budget(path)?;
-    candidate_from_image(
-        path,
-        changes,
-        deletions,
-        std::sync::Arc::new(std::fs::read(path).map_err(|e| e.to_string())?),
-    )
-}
 pub(super) fn candidate_from_image(
     path: &Path,
     changes: &[Record],

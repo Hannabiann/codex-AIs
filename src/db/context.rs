@@ -284,12 +284,6 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         self.word_statistics.borrow_mut().retain(|(s, _), _| *s != scope);
         *self.records.borrow_mut() = RecordCache::default();
     }
-    fn dir(&self, scope: u32) -> Result<VirtualDir, String> {
-        Ok(VirtualDir {
-            bases: self.mounts(scope)?.iter().map(|m| m.key.clone()).collect(),
-            ..Default::default()
-        })
-    }
     fn record(&self, scope: u32, oid: u32) -> Result<Option<(Record, &Schema)>, String> {
         Ok(self.record_mount(scope, oid)?.map(|(r, m)| (r, &m.schema)))
     }
@@ -943,9 +937,17 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         // IDs are process-wide: a retained JDBC handle must never resolve to
         // an unrelated mount table created by another executor.
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-        let id = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| "DataBase identity exhausted")?;
+        // Checked CAS preserves the no-wrap rule on Rust 1.89 as well as
+        // newer toolchains, without the deprecated fetch_update name.
+        let mut id = NEXT.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = id.checked_add(1).ok_or("DataBase identity exhausted")?;
+            match NEXT.compare_exchange_weak(id, next,
+                std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(current) => id = current,
+            }
+        }
         self.scopes.insert(id, vec![]);
         self.shared_scopes.insert(id, (std::sync::Arc::new(std::sync::Mutex::new(
             crate::ks::database::SharedScope { id, root: self.root.clone(), revision: 0, mounts: vec![] }

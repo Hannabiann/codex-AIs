@@ -357,7 +357,7 @@ enum Value {
     EditMethod(document_write::Edit, String),
     WritableField(Rc<document_write::WritableField>),
     FormTab(Rc<form_doc::Tab>),
-    FormTabMethod(Rc<form_doc::Tab>, String),
+    FormTabMethod(Rc<form_doc::Tab>),
     RichField(Rc<RefCell<form_doc::RichText>>),
     RichMethod(Rc<RefCell<form_doc::RichText>>, String),
     List(Rc<super::shared_cell::LocalCell<record_list::RecordList>>),
@@ -387,7 +387,7 @@ enum Value {
     TempDocument(Rc<TempDocument>),
     TempMethod(Rc<TempDocument>, String),
     TextField(Arc<super::shared_cell::Cell<String>>),
-    FieldMethod(Arc<super::shared_cell::Cell<String>>, String),
+    FieldMethod(Arc<super::shared_cell::Cell<String>>),
     TextStream(Arc<super::shared_cell::Cell<String>>),
     RichStream(Arc<super::shared_cell::Cell<String>>),
     StreamMethod(Arc<super::shared_cell::Cell<String>>, String),
@@ -798,13 +798,6 @@ impl<'a> Runtime<'a> {
         self.data_root = Some(super::path::script_path(path));
         self
     }
-    pub fn with_opener(
-        mut self,
-        f: impl Fn(&str, &[bool]) -> Result<crate::db::schema::Schema, OpenError> + 'a,
-    ) -> Self {
-        self.opener = Some(Box::new(f));
-        self
-    }
     fn database(schema: &crate::db::schema::Schema, scope: u32) -> Value {
         let mut areas = HashMap::new();
         areas.insert("\0enumerate_numeric".into(), Value::Bool(true));
@@ -1025,40 +1018,12 @@ impl<'a> Runtime<'a> {
         }
         Ok(db)
     }
-    pub fn with_attribute_resolver(
-        mut self,
-        f: impl Fn(u32, &str) -> Result<u16, String> + 'a,
-    ) -> Self {
-        self.attribute = Some(Box::new(f));
-        self
-    }
     pub fn with_registry(mut self, registry: &crate::db::registry::Registry) -> Self {
         self.registry = Some(registry.clone());
         self.scopes[0]
             .borrow_mut()
             .insert("RegistryRoot".into(), registry_host::Key::value(Some(registry.root), true));
         self
-    }
-    pub fn with_documents(
-        mut self,
-        reader: impl Fn(u32) -> Result<Option<crate::db::fields::Record>, String> + 'a,
-    ) -> Self {
-        self.documents = Some(Box::new(reader));
-        self
-    }
-    pub fn with_loader(mut self, loader: impl Fn(u32, u16) -> Result<String, String> + 'a) -> Self {
-        self.loader = Some(Box::new(loader));
-        self
-    }
-    pub fn with_query(mut self, query: impl Fn(&str) -> Result<Vec<u32>, String> + 'a) -> Self {
-        self.query = Some(Box::new(query));
-        self
-    }
-    pub fn load(&mut self, source: &str) -> Result<(), String> {
-        self.load_inner(source).map_err(|e| e.to_string())
-    }
-    pub fn parse_cached(&mut self, source: &str) -> Result<Arc<Vec<Stmt>>, String> {
-        self.parse_cached_named(source, "dynamic KS")
     }
     pub fn parse_cached_named(&mut self, source: &str, name: &str) -> Result<Arc<Vec<Stmt>>, String> {
         // Cache syntax only. Functions and their captured request/document
@@ -1086,11 +1051,6 @@ impl<'a> Runtime<'a> {
             self.parsed_programs.entry(name.into()).or_default().insert(source.into(), ast.clone());
         }
         Ok(ast)
-    }
-    fn load_inner(&mut self, source: &str) -> Result<(), Fault> {
-        let name = if self.startup_registry_defaults { format!("{}/startup", self.path) } else { "dynamic KS".into() };
-        let ast = self.parse_cached_named(source, &name)?;
-        self.load_program(&ast)
     }
     fn load_program(&mut self, ast: &[Stmt]) -> Result<(), Fault> {
         match self.list(ast) {
@@ -1305,38 +1265,6 @@ impl<'a> Runtime<'a> {
     pub(crate) fn allow_distribution_writes(&mut self, allowed: bool) {
         self.document_write_allowed = allowed;
     }
-    pub(crate) fn distribution_choices_where(
-        &self,
-        id: u16,
-        condition: &str,
-    ) -> Result<String, String> {
-        let host = self
-            .dbhost
-            .as_ref()
-            .ok_or("database host missing")?
-            .borrow();
-        let schema = host.shared_schema(0)?;
-        let area = schema.areas.get(&id).ok_or("Справочник отсутствует")?;
-        let area_name = area.name.replace('"', "\"\"");
-        let ids = host.query(0, &format!("SELECT OID FROM \"{area_name}\" {condition}"))?;
-        let mut rows = Vec::new();
-        for oid in ids {
-            crate::execution::check()?;
-            if let Some(meta) = host.metadata(0, oid)? {
-                if meta.area == id {
-                    if let Some(name) = meta.name {
-                        let s = crate::db::decode(&name).replace(['\t', '\r', '\n'], " ");
-                        rows.push((s, oid));
-                    }
-                }
-            }
-        }
-        rows.sort_unstable();
-        Ok(rows
-            .into_iter()
-            .map(|(s, oid)| format!("{oid}\t{s}\n"))
-            .collect())
-    }
     fn execute_document(
         &mut self,
         oid: u32,
@@ -1467,9 +1395,6 @@ impl<'a> Runtime<'a> {
         } else {
             Ok(())
         }
-    }
-    pub fn set_instruction_limit(&mut self, limit: usize) {
-        self.instruction_limit = Some(limit);
     }
     pub fn finish_function_profile(&mut self) {
         if !self.profile_functions {
@@ -2390,7 +2315,7 @@ impl<'a> Runtime<'a> {
             }
             (Value::RichField(text), "length") => if text.borrow().report {Ok(Value::Null)}else{Ok(Value::numeric(text.borrow().len()? as f64))},
             (Value::RichField(text), _) if key.parse::<usize>().is_ok() => Ok(text.borrow().at(key.parse::<usize>().unwrap())?.map(Value::Object).unwrap_or(Value::Null)),
-            (Value::FormTab(tab), "isEmpty") => Ok(Value::FormTabMethod(tab, key)),
+            (Value::FormTab(tab), "isEmpty") => Ok(Value::FormTabMethod(tab)),
             (Value::FormTab(tab), _) => Ok(match key.as_str() {
                 "name" => Value::String(tab.name.clone().into()),
                 "attr" => Value::numeric(tab.attr as f64),
@@ -2570,7 +2495,7 @@ impl<'a> Runtime<'a> {
                 Ok(Value::TempMethod(d, key))
             }
             (Value::TempDocument(d), _) => self.temporary_property(d, key),
-            (Value::TextField(t), "InsertText") => Ok(Value::FieldMethod(t, key)),
+            (Value::TextField(t), "InsertText") => Ok(Value::FieldMethod(t)),
             (Value::TextStream(t), "Print" | "PrintS") => Ok(Value::StreamMethod(t, key)),
             (Value::RichStream(t), "Print" | "PrintS") => {
                 Ok(Value::StreamMethod(t, format!("rich.{key}")))
@@ -4882,7 +4807,7 @@ impl<'a> Runtime<'a> {
                 }
                 Ok(Value::Null)
             }
-            Value::FieldMethod(t, _) => {
+            Value::FieldMethod(t) => {
                 if !values.is_empty() {
                     return Err("InsertText requires no arguments".into());
                 }
@@ -5384,7 +5309,7 @@ impl<'a> Runtime<'a> {
                     }
                 })
             }
-            Value::FormTabMethod(tab, _) => {
+            Value::FormTabMethod(tab) => {
                 let field = self.tab_field(&tab)?;
                 Ok(Value::Bool(self.form_field_is_empty(&field)?))
             }

@@ -234,10 +234,8 @@ fn recover_locked(path: &Path) -> Result<(), String> {
         .write()
         .map_err(|_| "DB40 publication lock poisoned")?;
     if journal::recover(path)?.is_some() {
-        published_generation(
-            path,
-            std::fs::metadata(path).map_err(|e| e.to_string())?.len(),
-        )?;
+        std::fs::metadata(path).map_err(|e| e.to_string())?;
+        published_generation(path)?;
     }
     Ok(())
 }
@@ -271,7 +269,6 @@ pub(crate) fn recover_directory(root: &Path) -> Result<usize, String> {
 }
 #[derive(Default)]
 struct Writes {
-    sizes: BTreeMap<String, u64>,
     generations: BTreeMap<String, u64>,
     reserved: BTreeMap<String, u32>,
 }
@@ -302,14 +299,6 @@ fn path_key(path: &Path) -> String {
 pub(crate) fn epoch() -> u64 {
     cascade::epoch().or_else(report::epoch).unwrap_or_else(|| EPOCH.load(Ordering::Acquire))
 }
-pub(crate) fn committed_size(path: &Path) -> Option<u64> {
-    if let Some(image) = cascade::image(path) { return Some(image.len() as u64); }
-    if let Some(size) = report::committed_size(path) { return size; }
-    if epoch() == 0 {
-        return None;
-    }
-    writes().lock().ok()?.sizes.get(&path_key(path)).copied()
-}
 pub(crate) fn generation(path: &Path) -> u64 {
     if let Some(generation) = cascade::generation(path) { return generation; }
     if let Some(generation) = report::generation(path) { return generation; }
@@ -321,9 +310,8 @@ pub(crate) fn generation(path: &Path) -> u64 {
 }
 /// Call before releasing PUBLICATION: readers and shared query caches must
 /// observe the new generation together with the newly published file image.
-fn published_generation(path: &Path, size: u64) -> Result<(), String> {
+fn published_generation(path: &Path) -> Result<(), String> {
     let mut state = writes().lock().map_err(|_| "DB40 writer lock poisoned")?;
-    state.sizes.insert(path_key(path), size);
     let generation = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     state.generations.insert(path_key(path), generation);
     Ok(())
@@ -460,7 +448,7 @@ fn publish_checked_inner(
             }
             report::preserve(path, &old)?;
             published_bytes = journal::publish_shared(path, &old, &bytes, encoded)?;
-            if !group { published_generation(path, bytes.len() as u64)?; }
+            if !group { published_generation(path)?; }
         } else {
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
@@ -489,7 +477,7 @@ fn publish_checked_inner(
             std::fs::File::open(path.parent().ok_or("DB40 parent missing")?)
                 .and_then(|f| f.sync_all())
                 .map_err(|e| e.to_string())?;
-            if !group { published_generation(path, bytes.len() as u64)?; }
+            if !group { published_generation(path)?; }
         }
         if !group { crate::execution::committed(); }
         Ok(())
@@ -1275,11 +1263,5 @@ fn sort_field_items(kind: u16, mut entries: Vec<Vec<u8>>) -> Result<(Vec<Vec<u8>
     entries.dedup();
     Ok((entries, matches!(kind, 2 | 3)))
 }
-/// Build an independent candidate image. Publishing is deliberately a separate
-/// operation: all indexes and native interoperability must be verified first.
-pub(crate) fn candidate(path: &Path, changes: &[Record]) -> Result<Vec<u8>, String> {
-    candidate_changes(path, changes, &[])
-}
 #[path = "writer_index.rs"]
 mod index_delta;
-use index_delta::candidate_changes;

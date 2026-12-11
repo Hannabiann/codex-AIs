@@ -272,11 +272,6 @@ fn add(
     out.push((key, value));
     Ok(())
 }
-pub fn decode(content_type: &str, bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
-    decode_for("", content_type, bytes)
-}
-
-
 pub fn decode_for(
     target: &str,
     content_type: &str,

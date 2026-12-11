@@ -180,13 +180,6 @@ impl Runtime<'_> {
         )))
     }
 
-    pub(super) fn form_list_html(
-        &mut self,
-        list: &RecordList,
-        writer: Option<&Object>,
-    ) -> Result<String, Fault> {
-        self.form_list_html_at(list, writer, 0)
-    }
     pub(super) fn form_list_html_at(
         &mut self,
         list: &RecordList,

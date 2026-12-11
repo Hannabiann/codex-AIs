@@ -341,14 +341,6 @@ impl Handle {
         r.row_cache = Some((position, row));
         Ok(())
     }
-    pub fn call(
-        &self,
-        method: &str,
-        args: &[Arg<'_>],
-        query: &dyn Fn(u32, &str) -> Result<QueryData, String>,
-    ) -> Result<ResultValue, String> {
-        self.call_with_database(method, args, query, None)
-    }
     pub(crate) fn call_with_database(
         &self,
         method: &str,

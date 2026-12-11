@@ -4,13 +4,13 @@
 use super::*;
 use oxml::NodeKind;
 
-pub(super) enum Object {
+pub(in crate::ks::runtime) enum Object {
     Reader(Reader),
     Writer(Writer),
     Attributes(Vec<Attribute>),
 }
 #[derive(Clone)]
-pub(super) struct Attribute {
+pub(in crate::ks::runtime) struct Attribute {
     uri: String,
     local: String,
     name: String,
@@ -18,7 +18,7 @@ pub(super) struct Attribute {
     value: String,
 }
 #[derive(Default)]
-pub(super) struct Reader {
+pub(in crate::ks::runtime) struct Reader {
     handler: Option<Handle>,
     base: String,
     secure_base: String,
@@ -29,7 +29,7 @@ struct Frame {
     indented: bool,
     node: Option<dom::Node>,
 }
-pub(super) struct Writer {
+pub(in crate::ks::runtime) struct Writer {
     indent: bool,
     omit: bool,
     encoding: String,
