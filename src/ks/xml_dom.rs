@@ -8,13 +8,19 @@ use std::sync::{MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 mod extra;
 #[path = "xml_dtd.rs"]
 mod dtd;
+#[path = "xml_declarations.rs"]
+mod declarations;
 pub(super) use dtd::{contains as contains_dtd, parse as parse_dtd};
+pub(super) use declarations::interface_name;
 
 pub(super) type TreeHandle = Arc<TreeStorage>;
 pub(super) type NodeHandle = Arc<crate::ks::shared_cell::Cell<Node>>;
 pub(super) struct TreeStorage {
     frozen: std::sync::atomic::AtomicUsize,
     data: crate::ks::shared_cell::Cell<Tree>,
+    // String coercion can run inside another operation holding `data`.
+    // DTD interface names therefore cannot acquire the DOM lock again.
+    interfaces: crate::ks::shared_cell::Cell<HashMap<NodeId, &'static str>>,
     // Weak registrations avoid document -> node -> document ownership cycles.
     views: crate::ks::shared_cell::Cell<
         HashMap<NodeId, Vec<Weak<crate::ks::shared_cell::Cell<Node>>>>,
@@ -29,9 +35,12 @@ impl TreeStorage {
     }
 }
 pub(super) fn tree_handle(tree: Tree) -> TreeHandle {
+    let interfaces = tree.special.iter().filter_map(|(id, (kind, _, _))|
+        declarations::type_name(*kind).map(|name| (*id, name))).collect();
     Arc::new(TreeStorage {
         frozen: std::sync::atomic::AtomicUsize::new(0),
         data: crate::ks::shared_cell::Cell::new(tree),
+        interfaces: crate::ks::shared_cell::Cell::new(interfaces),
         views: crate::ks::shared_cell::Cell::new(HashMap::new()),
     })
 }
@@ -63,7 +72,7 @@ pub(super) fn check_writable(object: &Handle) -> Result<(), Fault> {
         let o = object.borrow();
         match &*o {
             XmlObject::Nodes(list) => match &list.selection {
-                Collection::Children(n) | Collection::Attributes(n) => {
+                Collection::Children(n) | Collection::Attributes(n) | Collection::Declarations(n, _) => {
                     Some(n.borrow().clone())
                 }
                 _ => None,
@@ -82,7 +91,7 @@ pub(super) fn check_writable(object: &Handle) -> Result<(), Fault> {
                 if t.special.contains_key(&id) {
                     return Err(error("DTD declarations and entity contents are read-only"));
                 }
-                at = t.doc.parent(id);
+                at = t.parent(id);
             }
         }
     }
@@ -150,7 +159,7 @@ pub(super) fn operation_guard(object: &Handle, method: &str, values: &[Value]) -
 }
 pub(super) fn property_guard(object: &Handle, key: &str) -> OperationGuard {
     let read = read_guard();
-    let exclusive = key == "documentElement"
+    let exclusive = matches!(key, "documentElement" | "dataType")
         || context(object).is_some_and(|n| matches!(n.tree.borrow().kind(n.id), 7 | 8));
     if exclusive {
         drop(read);
@@ -195,6 +204,7 @@ pub(super) struct Tree {
     detached_attributes: HashSet<NodeId>,
     attribute_order: HashMap<NodeId, Vec<NodeId>>,
     special: HashMap<NodeId, (usize, String, String)>,
+    dtd: declarations::Declarations,
     default_attributes: HashSet<NodeId>,
     default_values: HashMap<NodeId, String>,
     raw_attributes: HashMap<NodeId, (String, String)>,
@@ -209,6 +219,7 @@ pub(super) struct Node {
 pub(super) enum Selection {
     Children(NodeId),
     Attributes(NodeId),
+    Declarations(NodeId, usize),
     Fixed(Vec<NodeId>),
 }
 pub(super) struct Nodes {
@@ -218,6 +229,7 @@ pub(super) struct Nodes {
 enum Collection {
     Children(NodeHandle),
     Attributes(NodeHandle),
+    Declarations(NodeHandle, usize),
     Fixed(Vec<NodeHandle>),
 }
 pub(super) fn error(message: impl std::fmt::Display) -> Fault {
@@ -257,6 +269,7 @@ impl Tree {
             detached_attributes: HashSet::new(),
             attribute_order: HashMap::new(),
             special: HashMap::new(),
+            dtd: declarations::Declarations::default(),
             default_attributes: HashSet::new(),
             default_values: HashMap::new(),
             raw_attributes: HashMap::new(),
@@ -437,6 +450,7 @@ impl Tree {
     }
     pub(super) fn ids(&self, selection: &Selection) -> Vec<NodeId> {
         if let Selection::Attributes(parent) = selection {
+            if let Some(ids) = self.dtd.attributes.get(parent) { return ids.clone(); }
             if let Some(order) = self.attribute_order.get(parent) {
                 return order
                     .iter()
@@ -446,7 +460,8 @@ impl Tree {
             }
         }
         match selection {
-            Selection::Children(n) => self.doc.children(*n).to_vec(),
+            Selection::Children(n) => self.children(*n).to_vec(),
+            Selection::Declarations(n, kind) => self.children(*n).iter().copied().filter(|id| self.kind(*id) == *kind).collect(),
             Selection::Attributes(n) => self
                 .doc
                 .namespace_nodes(*n)
@@ -806,6 +821,7 @@ fn nodes(n: &Node, selection: Selection) -> Value {
         selection: match selection {
             Selection::Children(id) => Collection::Children(anchor(&n.owner, &n.tree, id)),
             Selection::Attributes(id) => Collection::Attributes(anchor(&n.owner, &n.tree, id)),
+            Selection::Declarations(id, kind) => Collection::Declarations(anchor(&n.owner, &n.tree, id), kind),
             Selection::Fixed(ids) => Collection::Fixed(
                 ids.into_iter()
                     .map(|id| anchor(&n.owner, &n.tree, id))
@@ -944,10 +960,14 @@ impl Tree {
     }
 }
 pub(super) fn member(n: &Node, key: &str) -> Result<Value, Fault> {
-    let tree = n.tree.borrow();
+    let mut tree = n.tree.borrow_mut();
     let id = n.id;
+    if matches!(key, "childNodes" | "firstChild" | "lastChild") && tree.kind(id) == 2 {
+        tree.ensure_attribute_child(id).map_err(error)?;
+    }
     let doc = &tree.doc;
     Ok(match key {
+        "name" if !matches!(tree.kind(id), 2 | 10) => Value::Null,
         "nodeName" | "tagName" | "name" => string(tree.name(id).0),
         "baseName" => string(tree.name(id).1),
         "prefix" => string(tree.name(id).2),
@@ -959,6 +979,8 @@ pub(super) fn member(n: &Node, key: &str) -> Result<Value, Fault> {
             3 => "text",
             4 => "cdatasection",
             5 => "entityreference",
+            6 => "entity",
+            12 => "notation",
             10 => "documenttype",
             7 => "processinginstruction",
             8 => "comment",
@@ -967,8 +989,11 @@ pub(super) fn member(n: &Node, key: &str) -> Result<Value, Fault> {
             _ => "",
         }),
         "specified" => Value::Bool(!tree.default_attributes.contains(&id)),
-        "parsed" => Value::Bool(true),
-        "definition" | "dataType" => Value::Null,
+        "parsed" => Value::Bool(!tree.dtd.unparsed.contains(&id)),
+        "definition" => node(&n.owner, &n.tree, tree.definition(id)),
+        "dataType" => Value::Null,
+        "publicId" | "systemId" | "notationName" => tree.declaration_property(id, key),
+        "nodeTypedValue" if matches!(tree.kind(id), 5 | 6 | 9 | 10 | 11 | 12) => Value::Null,
         "nodeTypedValue" | "text" => string(tree.text(id)),
         "value" if tree.kind(id) == 2 => string(tree.text(id)),
         "data" if matches!(tree.kind(id), 3 | 4 | 7 | 8) => string(tree.text(id)),
@@ -977,7 +1002,7 @@ pub(super) fn member(n: &Node, key: &str) -> Result<Value, Fault> {
             number(tree.text(id).encode_utf16().count())
         }
         "nodeValue" => {
-            if matches!(tree.kind(id), 1 | 5 | 9 | 10 | 11) {
+            if matches!(tree.kind(id), 1 | 5 | 6 | 9 | 10 | 11 | 12) {
                 Value::Null
             } else {
                 string(tree.text(id))
@@ -997,14 +1022,14 @@ pub(super) fn member(n: &Node, key: &str) -> Result<Value, Fault> {
             if tree.kind(id) == 2 {
                 None
             } else {
-                doc.parent(id)
+                tree.parent(id)
             },
         ),
-        "firstChild" => node(&n.owner, &n.tree, doc.children(id).first().copied()),
-        "lastChild" => node(&n.owner, &n.tree, doc.children(id).last().copied()),
+        "firstChild" => node(&n.owner, &n.tree, tree.children(id).first().copied()),
+        "lastChild" => node(&n.owner, &n.tree, tree.children(id).last().copied()),
         "previousSibling" | "nextSibling" => {
-            let found = doc.parent(id).and_then(|p| {
-                let c = doc.children(p);
+            let found = tree.parent(id).and_then(|p| {
+                let c = tree.children(p);
                 let i = c.iter().position(|n| *n == id)?;
                 if key == "nextSibling" {
                     c.get(i + 1).copied()
@@ -1016,12 +1041,13 @@ pub(super) fn member(n: &Node, key: &str) -> Result<Value, Fault> {
         }
         "childNodes" => nodes(n, Selection::Children(id)),
         "attributes" => {
-            if tree.kind(id) == 1 {
+            if matches!(tree.kind(id), 1 | 6 | 10 | 12) {
                 nodes(n, Selection::Attributes(id))
             } else {
                 Value::Null
             }
         }
+        "entities" | "notations" if tree.kind(id) == 10 => nodes(n, Selection::Declarations(id, if key == "entities" {6} else {12})),
         "documentElement" if tree.kind(id) == 9 => node(&n.owner, &n.tree, doc.root_element()),
         "doctype" if tree.kind(id) == 9 => node(&n.owner, &n.tree, doc.children(id).iter().copied().find(|id| tree.kind(*id)==10)),
         "url" if tree.kind(id) == 9 => string(""),
@@ -1030,56 +1056,54 @@ pub(super) fn member(n: &Node, key: &str) -> Result<Value, Fault> {
     })
 }
 pub(super) fn set(n: &Node, key: &str, value: &Value) -> Result<(), Fault> {
+    if key == "dataType" {
+        let text = properties::node_text(value, false)?;
+        let mut tree = n.tree.borrow_mut();
+        if matches!(tree.kind(n.id), 1 | 2) && text.is_empty() {
+            if tree.kind(n.id) == 1 {
+                let datatype = tree.doc.attribute_nodes(n.id).iter().copied().find(|id| {
+                    let (_, local, _, ns) = tree.name(*id);
+                    local == "dt" && ns == "urn:schemas-microsoft-com:datatypes"
+                });
+                if let Some(id) = datatype { extra::detach_attribute(n, &mut tree, id)?; }
+            }
+            return Ok(());
+        }
+        return Err(error("This node data type cannot be assigned"));
+    }
     if !matches!(
         key,
         "text" | "nodeValue" | "value" | "data" | "nodeTypedValue"
     ) {
         return Err(error(format!("property {key} is read-only or unsupported")));
     }
-    let s = value.text();
+    let s = properties::node_text(value, matches!(key, "nodeValue" | "nodeTypedValue"))?;
     let mut tree = n.tree.borrow_mut();
     let id = n.id;
+    if key == "nodeTypedValue" && !matches!(tree.kind(id), 1 | 2 | 3 | 4 | 7 | 8) {
+        return Err(error("This node has no typed value"));
+    }
     tree.default_attributes.remove(&id);
     tree.raw_attributes.remove(&id);
     match tree.kind(id) {
-        1 | 11 if matches!(key, "text" | "nodeTypedValue") => {
+        1 if matches!(key, "text" | "nodeTypedValue") => {
             for c in tree.doc.children(id).to_vec() {
                 tree.doc.detach(c).map_err(error)?;
             }
-            if !s.is_empty() {
-                tree.doc.append_text(id, &s).map_err(error)?;
-            }
+            tree.doc.append_text(id, &s).map_err(error)?;
         }
         3 | 4 => {
             if tree.cdata.contains(&id) && s.contains("]]>") {
                 return Err(error("Invalid CDATA content"));
             }
             tree.doc.set_text(id, &s).map_err(error)?;
+            if let Some(attr) = tree.dtd.parents.get(&id).copied().filter(|a| tree.kind(*a) == 2) {
+                tree.set_attribute_value(attr, &s)?;
+            }
         }
         2 => {
-            let p = tree
-                .doc
-                .parent(id)
-                .ok_or_else(|| error("Detached attribute"))?;
-            let (_, local, _, ns) = tree.name(id);
-            if ns == "http://www.w3.org/2000/xmlns/" {
-                tree.doc
-                    .declare_namespace(p, if local.is_empty() { None } else { Some(&local) }, &s)
-                    .map_err(error)?;
-            } else {
-                tree.doc
-                    .set_attribute(
-                        p,
-                        if ns.is_empty() {
-                            None
-                        } else {
-                            Some(ns.as_str())
-                        },
-                        &local,
-                        &s,
-                    )
-                    .map_err(error)?;
-            }
+            tree.set_attribute_value(id, &s)?;
+            tree.replace_attribute_child(id, &s)?;
         }
         7 | 8 => {
             extra::replace_character(n, &mut tree, &s)?;
@@ -1147,11 +1171,17 @@ impl Nodes {
     fn select(&self, index: Option<usize>) -> (usize, Option<NodeHandle>) {
         match &self.selection {
             Collection::Fixed(nodes) => (nodes.len(), index.and_then(|i| nodes.get(i).cloned())),
+            Collection::Declarations(parent, kind) => {
+                let n = parent.borrow().clone();
+                let tree = n.tree.borrow();
+                let ids = tree.ids(&Selection::Declarations(n.id, *kind));
+                (ids.len(), index.and_then(|i| ids.get(i)).map(|id| anchor(&n.owner, &n.tree, *id)))
+            }
             Collection::Children(parent) | Collection::Attributes(parent) => {
                 let n = parent.borrow().clone();
                 let tree = n.tree.borrow();
                 if matches!(&self.selection, Collection::Children(_)) {
-                    let ids = tree.doc.children(n.id);
+                    let ids = tree.children(n.id);
                     (
                         ids.len(),
                         index
@@ -1268,7 +1298,7 @@ pub(super) fn call(n: &Node, method: &str, values: &[Value]) -> Result<Value, Fa
     let mut tree = n.tree.borrow_mut();
     let id = n.id;
     let result = match (method, values) {
-        ("hasChildNodes", []) => return Ok(Value::Bool(!tree.doc.children(id).is_empty())),
+        ("hasChildNodes", []) => return Ok(Value::Bool(!tree.children(id).is_empty())),
         ("getAttribute", [name]) => {
             return Ok(tree
                 .attr(id, &name.text())
@@ -1368,9 +1398,19 @@ pub(super) fn call(n: &Node, method: &str, values: &[Value]) -> Result<Value, Fa
             }
         }
         ("cloneNode", [deep]) => {
-            let parent = tree.scratch()?;
+            let attribute = tree.kind(id) == 2;
+            let parent = if attribute { tree.dtd_attribute_holder().map_err(error)? } else { tree.scratch()? };
             let c = copy_node(&mut tree, id, parent, deep.truth())?;
-            tree.doc.detach(c).map_err(error)?;
+            if attribute {
+                tree.detached_attributes.insert(c);
+                if !deep.truth() { tree.dtd.children.insert(c, Vec::new()); }
+            } else { tree.doc.detach(c).map_err(error)?; }
+            if matches!(tree.kind(c), 6 | 10 | 12) {
+                let mut names = n.tree.interfaces.borrow_mut();
+                for (id, (kind, _, _)) in &tree.special {
+                    if let Some(name) = declarations::type_name(*kind) { names.insert(*id, name); }
+                }
+            }
             c
         }
         _ => return Err(error(format!("DOM {method}: unsupported arguments"))),
@@ -1400,7 +1440,7 @@ impl CopyPlan {
         stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
             crate::execution::check()?;
             let kind = tree.kind(id);
-            if !matches!(kind, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 11) {
+            if !matches!(kind, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 11 | 12) {
                 return Err(error("This node type cannot be copied"));
             }
             Ok(Self {
@@ -1418,9 +1458,11 @@ impl CopyPlan {
                     tree.text(id)
                 },
                 attributes: tree
-                    .doc
-                    .attribute_nodes(id)
+                    .ids(&Selection::Attributes(id))
                     .iter()
+                    // Namespace nodes have DOM type 2 too, but are copied
+                    // through `namespaces` rather than as ordinary attributes.
+                    .filter(|a| matches!(tree.doc.kind(**a), Some(NodeKind::Attr(_))))
                     .map(|a| Self::capture(tree, *a, false))
                     .collect::<Result<_, _>>()?,
                 namespaces: tree
@@ -1434,9 +1476,8 @@ impl CopyPlan {
                         _ => None,
                     })
                     .collect(),
-                children: if deep || kind == 5 {
-                    tree.doc
-                        .children(id)
+                children: if deep || kind == 5 || kind == 2 {
+                    tree.children(id)
                         .iter()
                         .map(|c| Self::capture(tree, *c, true))
                         .collect::<Result<_, _>>()?
@@ -1459,11 +1500,15 @@ impl CopyPlan {
             } else {
                 Some(self.name.3.as_str())
             };
+            let virtual_parent = matches!(tree.kind(parent), 2 | 10);
+            let backing_parent = if virtual_parent { tree.scratch()? } else { parent };
             let id = match self.kind {
-                1 => tree.doc.append_element(parent, ns, &self.name.1),
-                11 => tree.doc.append_element(parent, None, "fragment"),
-                5 => tree.doc.append_element(parent, None, "entity-reference"),
+                1 => tree.doc.append_element(backing_parent, ns, &self.name.1),
+                11 => tree.doc.append_element(backing_parent, None, "fragment"),
+                5 | 6 | 12 => tree.doc.append_element(backing_parent, None, "dtd-node"),
+                10 => tree.doc.append_pi(backing_parent, "codex-doctype", ""),
                 2 => {
+                    let parent = if virtual_parent { tree.dtd_attribute_holder().map_err(error)? } else { parent };
                     tree.doc
                         .set_attribute(parent, ns, &self.name.1, &self.text)
                         .map_err(error)?;
@@ -1473,12 +1518,13 @@ impl CopyPlan {
                         .last()
                         .ok_or_else(|| error("Attribute was not created"))?)
                 }
-                3 | 4 => tree.doc.append_text(parent, &self.text),
-                7 => tree.doc.append_pi(parent, &self.name.0, &self.text),
-                8 => tree.doc.append_comment(parent, &self.text),
+                3 | 4 => tree.doc.append_text(backing_parent, &self.text),
+                7 => tree.doc.append_pi(backing_parent, &self.name.0, &self.text),
+                8 => tree.doc.append_comment(backing_parent, &self.text),
                 _ => return Err(error("This node type cannot be copied")),
             }
             .map_err(error)?;
+            if virtual_parent { tree.dtd_attach(parent, id, self.kind == 2).map_err(error)?; }
             mapping.push((self.old, id));
             if let Some(special) = &self.special { tree.special.insert(id, special.clone()); }
             if self.default { tree.default_attributes.insert(id); }
@@ -1519,6 +1565,7 @@ impl CopyPlan {
             for c in &self.children {
                 c.build(tree, id, mapping)?;
             }
+            if matches!(self.kind, 6 | 12) { tree.refresh_declaration(id); }
             Ok(id)
         })
     }
@@ -1527,6 +1574,7 @@ impl CopyPlan {
 fn clear_metadata(tree: &mut Tree, ids: impl Iterator<Item = NodeId>) {
     for id in ids {
         tree.special.remove(&id);
+        tree.dtd.remove(id);
         tree.default_attributes.remove(&id);
         tree.default_values.remove(&id);
         tree.raw_attributes.remove(&id);
@@ -1539,7 +1587,12 @@ fn clear_metadata(tree: &mut Tree, ids: impl Iterator<Item = NodeId>) {
 }
 
 fn copy_node(tree: &mut Tree, id: NodeId, parent: NodeId, deep: bool) -> Result<NodeId, Fault> {
-    let plan = CopyPlan::capture(tree, id, deep)?;
+    let mut plan = CopyPlan::capture(tree, id, deep)?;
+    if plan.kind == 2 && !deep {
+        plan.text.clear();
+        plan.children.clear();
+        plan.raw_attribute = None;
+    }
     let mut mapping = Vec::new();
     let result = plan.build(tree, parent, &mut mapping);
     if result.is_err() {

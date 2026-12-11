@@ -132,6 +132,9 @@ pub(super) struct SchemaEntry {
     source: String,
     schema: xmlschema::Schema,
 }
+pub(super) fn string_value(object: &Handle) -> String {
+    dom::interface_name(&object.borrow()).unwrap_or("[object OLEobject]").into()
+}
 pub(super) struct XmlDocument {
     source_path: Option<String>,
     resolve_externals: bool,
@@ -615,7 +618,7 @@ pub(super) fn set_property(object: &Handle, key: &str, value: Value) -> Result<(
     let _guard = dom::property_guard(object, key);
     if matches!(
         key,
-        "documentElement" | "text" | "nodeValue" | "value" | "data" | "nodeTypedValue"
+        "documentElement" | "text" | "nodeValue" | "value" | "data" | "nodeTypedValue" | "dataType"
     ) {
         dom::check_writable(object)?;
     }
@@ -635,7 +638,7 @@ fn set_property_inner(object: &Handle, key: &str, value: Value) -> Result<(), Fa
     }
     if matches!(
         key,
-        "text" | "nodeValue" | "value" | "data" | "nodeTypedValue"
+        "text" | "nodeValue" | "value" | "data" | "nodeTypedValue" | "dataType"
     ) {
         if let Some(n) = dom::context(object) {
             return dom::set(&n, key, &value);
@@ -737,7 +740,7 @@ impl Runtime<'_> {
         }
         if matches!(
             method,
-            "appendChild" | "insertBefore" | "replaceChild" | "setAttributeNode" | "setNamedItem"
+            "appendChild" | "insertBefore" | "replaceChild" | "removeChild" | "setAttributeNode" | "setNamedItem"
         ) {
             if let Some(Value::Xml(source)) = values.first() {
                 dom::check_writable(source)?;

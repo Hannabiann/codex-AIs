@@ -480,7 +480,7 @@ impl Value {
             Self::WritableField(f) => f.snapshot().map(|f| f.display).unwrap_or_default(),
             Self::Document(oid, _, _) => oid.to_string(),
             Self::StoredField(field) => field.display.clone(),
-            Self::Volume(_, v) => v.name.clone(),
+            Self::Volume(_, v) => super::path::volume_file_name(&v.name),
             Self::DirStat(e) => e.name.clone(),
             Self::File(p) => p.path.to_string_lossy().into_owned(),
             Self::LogFile(p) => p.name.clone(),
@@ -491,7 +491,7 @@ impl Value {
             Self::Function(f) => if f.activation_args.is_some() { String::new() } else {
                 f.name.clone().or_else(|| f.properties.borrow().get("\0name").map(Value::text)).unwrap_or_default()
             },
-            Self::Xml(_) => "[object OLEobject]".into(),
+            Self::Xml(object) => xml_ole::string_value(object),
             Self::HashedData(_) => "ICPHashedData2".into(),
             Self::Bool(b) => if *b { "True" } else { "False" }.into(),
             Self::Number(Number::Integer(n)) => n.to_string(),
@@ -2631,8 +2631,8 @@ impl<'a> Runtime<'a> {
                         let structure = db.borrow()["Struct"].clone();
                         Ok(structure)
                     }
-                    "FileName" => Ok(Value::String(v.name.into())),
-                    "toString" => Ok(Value::StringMethod(v.name.into(), key)),
+                    "FileName" => Ok(Value::String(super::path::volume_file_name(&v.name).into())),
+                    "toString" => Ok(Value::StringMethod(super::path::volume_file_name(&v.name).into(), key)),
                     "name" => Ok(Value::String(v.title.into())),
                     "updatenum" => Ok(Value::numeric(v.update as f64)),
                     "DataBase" => self.database_for(scope),
