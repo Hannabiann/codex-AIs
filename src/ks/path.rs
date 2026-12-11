@@ -1,4 +1,12 @@
 //! Script-facing spelling is distinct from filesystem canonicalization.
+/// Volume.FileName and Volume string conversion retain kodweb's separators
+/// on every platform. Stored KS also splits these strings directly on '\\'
+/// (for example, libuser checks the mounted volume basenames this way).
+/// Keep Volume.name in native spelling for host filesystem operations.
+pub fn volume_file_name(text: &str) -> String {
+    text.replace('/', "\\")
+}
+
 pub fn file_path_text(text: &str) -> String {
     if cfg!(windows) { text.replace('/', "\\") } else { text.to_owned() }
 }

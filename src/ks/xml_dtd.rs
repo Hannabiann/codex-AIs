@@ -155,25 +155,31 @@ extern "C" fn emit(
             } else {
                 Some(ns.as_str())
             };
+            let parent_kind = s.tree.kind(parent);
+            let virtual_parent = parent_kind == 10;
+            let backing_parent = if virtual_parent {
+                if kind == 2 { s.tree.dtd_attribute_holder()? }
+                else { s.tree.scratch().map_err(|e| e.to_string())? }
+            } else { parent };
             let id = match kind {
-                1 => s.tree.doc.append_element(parent, namespace, &name),
+                1 => s.tree.doc.append_element(backing_parent, namespace, &name),
                 2 => {
                     s.tree
                         .doc
-                        .set_attribute(parent, namespace, &name, &value)
+                        .set_attribute(backing_parent, namespace, &name, &value)
                         .map_err(|e| e.to_string())?;
                     Ok(*s
                         .tree
                         .doc
-                        .attribute_nodes(parent)
+                        .attribute_nodes(backing_parent)
                         .last()
                         .ok_or("DTD attribute missing")?)
                 }
-                3 | 4 => s.tree.doc.append_text(parent, &value),
-                5 => s.tree.doc.append_element(parent, None, "entity-reference"),
-                7 => s.tree.doc.append_pi(parent, &name, &value),
-                8 => s.tree.doc.append_comment(parent, &value),
-                10 => s.tree.doc.append_pi(parent, "codex-doctype", ""),
+                3 | 4 => s.tree.doc.append_text(backing_parent, &value),
+                5 | 6 | 12 => s.tree.doc.append_element(backing_parent, None, "dtd-node"),
+                7 => s.tree.doc.append_pi(backing_parent, &name, &value),
+                8 => s.tree.doc.append_comment(backing_parent, &value),
+                10 => s.tree.doc.append_pi(backing_parent, "codex-doctype", ""),
                 18 => {
                     s.tree
                         .doc
@@ -192,6 +198,7 @@ extern "C" fn emit(
                 _ => return Err(format!("DTD node kind {kind} is not implemented")),
             }
             .map_err(|e| e.to_string())?;
+            if virtual_parent { s.tree.dtd_attach(parent, id, kind == 2)?; }
             if matches!(kind, 1 | 2) {
                 let qualified = if prefix.is_empty() {
                     name.clone()
@@ -212,8 +219,12 @@ extern "C" fn emit(
             }
             if kind == 10 {
                 s.tree.special.insert(id, (10, name, s.declaration.clone()));
+            } else if matches!(kind, 6 | 12) {
+                s.tree.special.insert(id, (kind as usize, name, String::new()));
+                if specified == 0 { s.tree.dtd.unparsed.insert(id); }
             }
             if kind == 2 {
+                if matches!(parent_kind, 6 | 10 | 12) { s.tree.dtd_attribute_text(id, &value)?; }
                 if specified == 0 {
                     s.tree.default_attributes.insert(id);
                     s.tree.default_values.insert(id, value);
@@ -241,6 +252,7 @@ extern "C" fn emit(
 }
 fn code(code: i32) -> u32 {
     match code {
+        205 => (-1072898036i32) as u32,
         26 | 27 => (-1072898046i32) as u32,
         89 => (-1072898045i32) as u32,
         503 | 504 | 515 | 528 => (-1072898031i32) as u32,
@@ -332,6 +344,7 @@ pub(in super::super) fn parse(
         ));
     }
     state.tree.strip_whitespace();
+    state.tree.finish_declarations();
     state
         .tree
         .set_declaration(source)
@@ -369,6 +382,7 @@ impl Tree {
             }
         }
         tree.special.clear();
+        tree.dtd = declarations::Declarations::default();
         tree.default_attributes.clear();
         tree.raw_attributes.clear();
         tree

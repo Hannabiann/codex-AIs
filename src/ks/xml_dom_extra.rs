@@ -147,6 +147,7 @@ fn put_attribute(
         })
         .ok_or_else(|| error("Attribute was not created"))?;
     tree.names.insert(id, name.clone());
+    tree.replace_attribute_child(id, value)?;
     tree.default_attributes.remove(&id);
     tree.raw_attributes.remove(&id);
     if !order.contains(&id) {
@@ -181,6 +182,10 @@ pub(super) fn detach_attribute(n: &Node, tree: &mut Tree, id: NodeId) -> Result<
     let parent = tree.doc.parent(id);
     let name = tree.name(id);
     let new = detached_attribute(tree, &tree.name(id), &tree.text(id))?;
+    if let Some(children) = tree.dtd.children.remove(&id) {
+        for child in &children { tree.dtd.parents.insert(*child, new); }
+        tree.dtd.children.insert(new, children);
+    }
     rebind(n, n, &[(id, new)]);
     tree.doc.remove(id).map_err(error)?;
     clear_metadata(tree, std::iter::once(id));
@@ -192,7 +197,7 @@ pub(super) fn detach_attribute(n: &Node, tree: &mut Tree, id: NodeId) -> Result<
     Ok(new)
 }
 fn attribute_node(target: &Node, source: &Node) -> Result<Value, Fault> {
-    let (name, value) = {
+    let (name, value, children) = {
         let src = source.tree.borrow();
         if src.kind(source.id) != 2 {
             return Err(error("Attribute node expected"));
@@ -207,7 +212,8 @@ fn attribute_node(target: &Node, source: &Node) -> Result<Value, Fault> {
                 "Remove the attribute from its owner before assigning it",
             ));
         }
-        (src.name(source.id), src.text(source.id))
+        (src.name(source.id), src.text(source.id), src.children(source.id).iter()
+            .map(|child| CopyPlan::capture(&src, *child, true)).collect::<Result<Vec<_>, _>>()?)
     };
     let (new, old) = {
         let mut dst = target.tree.borrow_mut();
@@ -227,16 +233,34 @@ fn attribute_node(target: &Node, source: &Node) -> Result<Value, Fault> {
         let new = put_attribute(&mut dst, target.id, &name, &value)?;
         (new, old)
     };
-    rebind(source, target, &[(source.id, new)]);
+    let mut mapping = vec![(source.id, new)];
+    {
+        let mut dst = target.tree.borrow_mut();
+        for child in children { child.build(&mut dst, new, &mut mapping)?; }
+    }
+    rebind(source, target, &mapping);
     {
         let mut src = source.tree.borrow_mut();
         src.doc.remove(source.id).map_err(error)?;
-        clear_metadata(&mut src, std::iter::once(source.id));
+        clear_metadata(&mut src, mapping.into_iter().map(|(old, _)| old));
     }
     Ok(node(&target.owner, &target.tree, old))
 }
 
 pub(super) fn map_call(list: &mut Nodes, method: &str, values: &[Value]) -> Result<Value, Fault> {
+    if let Collection::Declarations(parent, kind) = &list.selection {
+        let n = parent.borrow().clone();
+        let tree = n.tree.borrow();
+        return match (method, values) {
+            ("getQualifiedItem", [local, uri]) => {
+                let found = if uri.text().is_empty() {
+                    tree.ids(&Selection::Declarations(n.id, *kind)).into_iter().find(|id| tree.name(*id).0 == local.text())
+                } else { None };
+                Ok(node(&n.owner, &n.tree, found))
+            }
+            _ => Err(error("DTD declarations are read-only")),
+        };
+    }
     let Collection::Attributes(parent) = &list.selection else {
         return Err(error("Named attribute map expected"));
     };
@@ -492,7 +516,8 @@ pub(super) fn clone_document(n: &Node, values: &[Value]) -> Result<Value, Fault>
     let mut doc = XmlDocument::default();
     doc.preserve = preserve;
     doc.validate_on_parse = false;
-    if let Some(tree) = tree {
+    if let Some(mut tree) = tree {
+        tree.dtd.unparsed.clear();
         doc.tree = tree_handle(tree);
     }
     Ok(wrap(XmlObject::Document(doc)))

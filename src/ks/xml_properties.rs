@@ -62,6 +62,11 @@ pub(super) fn dispatch_name(name: &str) -> &str {
         "attributes",
         "documentElement",
         "doctype",
+        "entities",
+        "notations",
+        "publicId",
+        "systemId",
+        "notationName",
         "url",
         "implementation",
         "selectNodes",
@@ -165,6 +170,31 @@ pub(super) fn text(value: &Value) -> Result<String, Fault> {
         Value::Xml(_) | Value::HashedData(_) => {
             Err(dom::error("Automation string conversion failed"))
         }
+        _ => Ok(String::new()),
+    }
+}
+
+// Node values pass through the native Automation VARIANT conversion, not the
+// KS string conversion. In particular VARIANT_BOOL is -1/0, and a KS real or
+// ordinary object is supplied as an empty Automation value by kodweb.
+pub(super) fn node_text(value: &Value, variant: bool) -> Result<String, Fault> {
+    match value {
+        Value::String(s) => Ok(s.to_string()),
+        Value::Number(Number::Integer(_)) => Ok(value.text()),
+        Value::Bool(v) => Ok(if *v { "-1" } else { "0" }.into()),
+        Value::Date(d) => {
+            let d = d.borrow();
+            d.check_calendar().map_err(dom::error)?;
+            let [year, month, day, hour, minute, second, _] = d.parts();
+            let mut s = if variant {format!("{}/{day}/{year}", month + 1)} else {format!("{day:02}.{:02}.{year:04}", month + 1)};
+            if hour != 0 || minute != 0 || second != 0 {
+                if variant {
+                    s.push_str(&format!(" {}:{minute:02}:{second:02} {}", if hour % 12 == 0 {12} else {hour % 12}, if hour < 12 {"AM"} else {"PM"}));
+                } else { s.push_str(&format!(" {hour}:{minute:02}:{second:02}")); }
+            }
+            Ok(s)
+        }
+        Value::Xml(_) | Value::HashedData(_) => Err(dom::error("Automation node value conversion failed")),
         _ => Ok(String::new()),
     }
 }
