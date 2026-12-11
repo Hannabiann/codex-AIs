@@ -27,6 +27,7 @@ typedef struct {
     cx_cancel_fn cancelled;
     cx_load_fn load;
     cx_free_fn free_text;
+    int allow_scripts;
     char error[8192];
 } cx_run;
 #ifdef _MSC_VER
@@ -96,6 +97,7 @@ static void debug_step(xmlNodePtr cur, xmlNodePtr node, xsltTemplatePtr templ,
 }
 static int add_call(xsltTemplatePtr templ, xmlNodePtr node) { (void)templ; (void)node; return 0; }
 static void drop_call(void) {}
+#include "script.c"
 void cx_initialize(void) {
     struct { xsltHandleDebuggerCallback handler; xsltAddCallCallback add; xsltDropCallCallback drop; }
         callbacks = {debug_step,add_call,drop_call};
@@ -109,6 +111,7 @@ void *cx_compile(const char *text, const char *base, cx_run *run) {
     cx_run *old = active;
     xmlDocPtr doc;
     xsltStylesheetPtr style = NULL;
+    cx_style *compiled = NULL;
     active=run; run->error[0]=0;
     doc=parse(text,base);
     if(doc) style=xsltParseStylesheetDoc(doc);
@@ -118,12 +121,20 @@ void *cx_compile(const char *text, const char *base, cx_run *run) {
         xmlFree(style->encoding); style->encoding=xmlStrdup(BAD_CAST "UTF-8");
         /* MSXML's BSTR transform methods do not add indentation whitespace. */
         style->indent=0;
+        compiled=calloc(1,sizeof(*compiled));
+        if(compiled) {
+            compiled->style=style;
+            if(!cx_script_collect(compiled,style,run->allow_scripts)) {
+                cx_script_free(compiled);compiled=NULL;
+            }
+        } else xsltFreeStylesheet(style);
     }
     active=old;
-    return style;
+    return compiled;
 }
-void cx_free_style(void *style) { if(style) xsltFreeStylesheet(style); }
+void cx_free_style(void *style) { if(style) cx_script_free(style); }
 void cx_free_result(void *result) { xmlFree(result); }
+#include "dtd.c"
 
 /* MSXML inserts a Unicode META marker without rewriting authored META nodes.
  * Work on result nodes, not string replacement (which would corrupt scripts). */
@@ -160,7 +171,9 @@ int cx_transform(void *compiled, const char *input, const char *base, const char
         const cx_param *params, int count, const cx_doc *documents, int document_count, const char *mode, const char *mode_uri,
         cx_run *run, unsigned char **output, int *length, int *method) {
     cx_run *old=active;
-    xsltStylesheetPtr style=compiled;
+    cx_style *bundle=compiled;
+    xsltStylesheetPtr style=bundle->style;
+    cx_script_session *scripts=NULL;
     xmlDocPtr doc=NULL,result=NULL;
     xsltTransformContextPtr ctxt=NULL;
     xsltSecurityPrefsPtr security=NULL;
@@ -191,6 +204,8 @@ int cx_transform(void *compiled, const char *input, const char *base, const char
     }
     ctxt=xsltNewTransformContext(style,doc);if(!ctxt) goto done;
     xsltSetTransformErrorFunc(ctxt,run,capture);
+    scripts=cx_script_start(bundle,ctxt);
+    if(bundle->scripts && !scripts)goto done;
     ctxt->debugStatus=XSLT_DEBUG_RUN;
     if(node_path && *node_path) {
         xmlXPathObjectPtr selected=xmlXPathEvalExpression(BAD_CAST node_path,ctxt->xpathCtxt);
@@ -246,6 +261,11 @@ int cx_transform(void *compiled, const char *input, const char *base, const char
     if((*method==1 ? save_html(result,output,length) : xsltSaveResultToString(output,length,result,style))<0)goto done;
     ok=1;
 done:
+    cx_script_end(scripts);
+    if(ok && run->cancelled(run->user)){
+        xmlFree(*output);*output=NULL;*length=0;ok=0;
+        capture(NULL,"XSLT request cancelled during script cleanup");
+    }
     if(result)xmlFreeDoc(result);
     if(ctxt)xsltFreeTransformContext(ctxt);
     if(security)xsltFreeSecurityPrefs(security);

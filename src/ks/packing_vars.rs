@@ -50,7 +50,7 @@ pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
     let mut fields: HashMap<String, Value> = HashMap::new();
     match value {
         Value::String(s) => {
-            for pair in s.split('&') {
+            for pair in s.borrow().split('&') {
                 let Some((key, value)) = pair.split_once('=') else { break; };
                 let Some(key) = unpack(key) else { break; };
                 let Some(value) = unpack(value.split('=').next().unwrap_or_default()) else { break; };

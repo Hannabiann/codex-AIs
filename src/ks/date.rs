@@ -19,6 +19,17 @@ impl Date {
 }
 const DAY: i64 = 86_400_000;
 const OLE_EPOCH: f64 = 25569.0;
+pub(super) fn method(name: &str) -> bool {
+    if matches!(name, "UTC" | "parse" | "toString" | "toGMTString" | "toUTCString"
+        | "getTime" | "valueOf" | "getTimezoneOffset" | "setTime") { return true; }
+    if let Some(component) = name.strip_prefix("getUTC").or_else(|| name.strip_prefix("get")) {
+        return matches!(component, "FullYear" | "Month" | "Date" | "Day" | "Hours"
+            | "Minutes" | "Seconds" | "Milliseconds");
+    }
+    name.strip_prefix("setUTC").or_else(|| name.strip_prefix("set"))
+        .is_some_and(|component| matches!(component, "FullYear" | "Month" | "Date"
+            | "Hours" | "Minutes" | "Seconds" | "Milliseconds"))
+}
 fn days(y: i64, m: i64, d: i64) -> i64 {
     let y = y - if m <= 2 { 1 } else { 0 };
     let era = y.div_euclid(400);
@@ -44,7 +55,7 @@ impl Date {
     // Keep that rounding, including fractions of a millisecond. Before the
     // OLE epoch, the fractional part is the *absolute* time of day.
     fn from_ole(ole: f64) -> Self { Self { millis: (ole - OLE_EPOCH) * DAY as f64 } }
-    fn ole(&self) -> f64 { self.millis / DAY as f64 + OLE_EPOCH }
+    pub(super) fn ole(&self) -> f64 { self.millis / DAY as f64 + OLE_EPOCH }
 
     pub(super) fn from_script_text(text: &str) -> Result<Self, u32> {
         let components = text.split(|c: char| c.is_whitespace()

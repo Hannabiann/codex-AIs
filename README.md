@@ -1,6 +1,8 @@
 # codex-AIs
 
-Текущий выпуск — **0.43**: общие API `Date` и `FilePath`, подсчёт наклеек через общий SQL, ускорение больших выборок и сортировка объектов с несколькими датами. В расширенных настройках можно выбрать ускоренное исполнение или штатные алгоритмы KS. [Изменения и проверка совместимости](docs/KS_ADAPTER_REVIEW.md).
+Текущий выпуск — **0.44**: [потоки и сериализация строк и классов KS](docs/KS_STREAMS_0.44.md), [свойства XML/COM](docs/KS_XML_PROPERTIES_0.44.md), [DTD и скрипты XSLT](docs/KS_XML_DTD_SCRIPTS_0.44.md). JScript и переносимый VBScript встроены в программу и не требуют MSXML или компонентов Windows. Поддержаны классы VBScript, динамический код, календарные функции и форматирование; границы совместимости указаны в документации. [Все изменения](CHANGELOG.md).
+
+В **0.43**: общие API `Date` и `FilePath`, подсчёт наклеек через общий SQL, ускорение больших выборок и сортировка объектов с несколькими датами. В расширенных настройках можно выбрать ускоренное исполнение или штатные алгоритмы KS. [Изменения и проверка совместимости](docs/KS_ADAPTER_REVIEW.md).
 
 В **0.42**: [генерация реестров через общий текстовый API KS и совместимый перебор схемы базы](docs/KS_ADAPTER_REVIEW.md), [исправления импорта KS и словарного индекса](docs/KS_IMPORT_0.39.md#совместимость-windows-1251--042), отображение атрибутов в Firefox.
 
@@ -118,7 +120,7 @@ codex-AIs сохраняет существующие данные и формы
 
 ## Быстрый запуск на Windows
 
-Готовая сборка для **Windows x64**: [скачать codex-AIs.exe версии 0.43](https://github.com/Hannabiann/codex-AIs/releases/download/v0.43/codex-AIs.exe). Также доступны [ZIP-архив](https://github.com/Hannabiann/codex-AIs/releases/download/v0.43/codex-AIs-0.43-windows-x86_64.zip) и [страница Releases](https://github.com/Hannabiann/codex-AIs/releases). Rust и средства сборки для запуска не нужны.
+Готовая сборка для **Windows x64**: [скачать codex-AIs.exe версии 0.44](https://github.com/Hannabiann/codex-AIs/releases/download/v0.44/codex-AIs.exe). Также доступны [ZIP-архив](https://github.com/Hannabiann/codex-AIs/releases/download/v0.44/codex-AIs-0.44-windows-x86_64.zip) и [страница Releases](https://github.com/Hannabiann/codex-AIs/releases). Rust и средства сборки для запуска не нужны.
 
 1. Сделайте независимую копию полного комплекта КОДЕКС, например `C:\kodeks-test`. Скопируйте `codex-AIs.exe` в её корень, рядом с `config.db4` и оригинальными EXE.
 2. Остановите другой сервер, работающий с этим комплектом, дождитесь завершения процесса и освобождения порта 8070. Откройте PowerShell и выполните команды ниже, заменив путь к копии на свой.

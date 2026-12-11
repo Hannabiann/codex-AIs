@@ -72,6 +72,10 @@ mod document_instance;
 
 #[path = "file_access.rs"]
 mod file_access;
+#[path = "stream_read.rs"]
+mod stream_read;
+#[path = "stream_codec.rs"]
+mod stream_codec;
 #[path = "request_file.rs"]
 pub(crate) mod request_file;
 #[path = "kjson.rs"]
@@ -405,7 +409,7 @@ enum Value {
     DecimalMethod(decimal::Decimal, String),
     // Native `===` tests string identity; `==` compares its text. Cloning a
     // variable or argument must preserve identity, unlike a new literal.
-    String(Rc<str>),
+    String(super::ks_string::Text),
     /// A caught native KS string exception (Code 668), distinct from a string.
     ScriptException(String),
     ApiException(u32, String),
@@ -421,7 +425,7 @@ enum Value {
     StoredFieldMethod(std::sync::Arc<document_fields::Field>, String),
     Document(u32, u32, Object),
     DocumentMethod(u32, u32, String, Object),
-    StringMethod(String, String),
+    StringMethod(super::ks_string::Text, String),
 }
 // Native 006e2a00 requests %.20g; its legacy CRT emits 17 significant digits.
 fn native_number_text(n: f64) -> String {
@@ -512,7 +516,7 @@ impl Value {
             // Native Request.PathObject retains its directory properties but
             // renders as empty text: arxgiveout emits a query-relative URL.
             Self::Object(o) if matches!(o.borrow().get("\0typename"),
-                Some(Self::String(kind)) if **kind == *"BaseVirtualDir") => String::new(),
+                Some(Self::String(kind)) if *kind.borrow().as_str() == *"BaseVirtualDir") => String::new(),
             _ => "[function]".into(),
         }
     }
@@ -525,7 +529,7 @@ impl Value {
             // Native LongDouble is an object: a stored zero still exists.
             // Treating it as numeric false blanks money inputs on round-trip.
             Self::Decimal(_) => true,
-            Self::String(s) => !s.is_empty(),
+            Self::String(s) => !s.borrow().is_empty(),
             _ => true,
         }
     }
@@ -541,11 +545,10 @@ impl Value {
             Self::Decimal(n) => n.text().parse().map_err(|_| "invalid decimal".into()),
             Self::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
             Self::Null => Ok(0.0),
-            Self::String(s) => Ok(if s.trim().is_empty() {
-                0.0
-            } else {
-                s.trim().parse().unwrap_or(f64::NAN)
-            }),
+            Self::String(s) => {
+                let s = s.borrow();
+                Ok(if s.trim().is_empty() { 0.0 } else { s.trim().parse().unwrap_or(f64::NAN) })
+            }
             _ => Err("expected number".into()),
         }
     }
@@ -1143,7 +1146,7 @@ impl<'a> Runtime<'a> {
         // K5 accepts property assignment on boxed scalar values without
         // changing the scalar. The participant form submits case as a number,
         // while its KS normalizes case.oid before accepting either form.
-        if matches!(obj, Value::Number(_) | Value::String(_) | Value::Bool(_) | Value::Scalar(_)) {
+        if matches!(obj, Value::Number(_) | Value::String(_) | Value::Bool(_) | Value::Scalar(_) | Value::Date(_)) {
             return Ok(());
         }
         if let Value::Function(f) = &obj {
@@ -2056,7 +2059,7 @@ impl<'a> Runtime<'a> {
             // objects retain their own enumeration contract.
             || matches!(&value, Value::ReadOnlyObject(o)
                 if matches!(o.borrow().get("\0typename"), Some(Value::String(kind))
-                    if matches!(kind.as_ref(), "DefAreas" | "DefArea")));
+                    if matches!(kind.borrow().as_str(), "DefAreas" | "DefArea")));
         let mut keys = match value {
             Value::RichField(f) => (0..f.borrow().len()?).map(|i|i.to_string()).collect(),
             Value::StoredField(f) => (0..f.text_object_count()?)
@@ -2253,8 +2256,11 @@ impl<'a> Runtime<'a> {
         match key {
             Value::Bool(_) => true,
             Value::Scalar(s) => !matches!(**s, boxed_scalar::Scalar::Number(_)),
-            Value::String(s) => !s.is_empty() && !s.chars().next().unwrap().is_alphabetic()
-                && !s.bytes().all(|b| b.is_ascii_digit()),
+            Value::String(s) => {
+                let s = s.borrow();
+                !s.is_empty() && !s.chars().next().unwrap().is_alphabetic()
+                    && !s.bytes().all(|b| b.is_ascii_digit())
+            }
             Value::Number(Number::Real(n)) => !n.is_finite() || n.fract() != 0.0,
             _ => false,
         }
@@ -2343,8 +2349,9 @@ impl<'a> Runtime<'a> {
         }
         if let Value::Object(o) = &base {
             if let Some(Value::String(kind))=o.borrow().get("\0report_collection") {
-                if (**kind==*"rows" && matches!(key.as_str(),"Add"|"Remove")) ||
-                    (**kind==*"parts" && matches!(key.as_str(),"InsertText"|"InsertTable"|"Insert"|"TextLength")) {
+                let kind = kind.borrow();
+                if (kind.as_str()=="rows" && matches!(key.as_str(),"Add"|"Remove")) ||
+                    (kind.as_str()=="parts" && matches!(key.as_str(),"InsertText"|"InsertTable"|"Insert"|"TextLength")) {
                     return Ok(Value::Native(format!("report.collection.{key}")));
                 }
             }
@@ -2455,16 +2462,20 @@ impl<'a> Runtime<'a> {
                 match key.as_str() {
                     "length" => Ok(Value::numeric((s.data.len() + s.encoded_extra) as f64)),
                     "CharSet" if s.virtual_text => Ok(stream.properties.borrow().get("CharSet").cloned().unwrap_or_else(|| Value::String("".into()))),
-                    "CharSet" if s.native_memory => Ok(stream.properties.borrow().get("CharSet").cloned().unwrap_or(Value::Null)),
+                    "CharSet" if s.native_memory => Ok(stream.properties.borrow().get("CharSet").filter(|v| !matches!(v, Value::Null)).cloned().unwrap_or_else(|| Value::String("".into()))),
                     "CharSet" => Ok(Value::String(s.charset.clone().into())),
                     "escapeStr" => Ok(stream.properties.borrow().get("escapeStr").cloned().unwrap_or(Value::Null)),
                     "Escape" => Ok(stream.properties.borrow().get("Escape").cloned().unwrap_or(Value::Null)),
                     "read" | "readByte" | "readLine" | "reset" | "close" | "copyTo" | "Print"
-                    | "PrintS" | "write" | "skip" => {
-                        if s.virtual_text { return Ok(Value::Null); }
-                        Ok(Value::ReadStreamMethod(stream.clone(), key))
+                    | "PrintS" | "write" | "writeByte" | "skip" => {
+                        if key == "close" && (s.virtual_text || s.native_memory) {
+                            return Ok(Value::Null);
+                        }
+                        // A property reference has no stream receiver. Calling
+                        // it is distinct from invoking the method on a stream.
+                        Ok(Value::Native("stream.unbound".into()))
                     }
-                    _ => Err(format!("unsupported input stream member {key}").into()),
+                    _ => Ok(Value::Null),
                 }
             }
             (
@@ -2564,7 +2575,7 @@ impl<'a> Runtime<'a> {
             (Value::RichStream(t), "Print" | "PrintS") => {
                 Ok(Value::StreamMethod(t, format!("rich.{key}")))
             }
-            (Value::Date(d), _) => Ok(Value::DateMethod(d, key)),
+            (Value::Date(_), _) => Ok(Value::Null),
             (Value::Database(o), "Open" | "Remove" | "OpenExclusive" | "Create" | "FindAllValuesByAttribute") => {
                 Ok(Value::DatabaseMethod(o, key))
             }
@@ -2621,7 +2632,7 @@ impl<'a> Runtime<'a> {
                         Ok(structure)
                     }
                     "FileName" => Ok(Value::String(v.name.into())),
-                    "toString" => Ok(Value::StringMethod(v.name, key)),
+                    "toString" => Ok(Value::StringMethod(v.name.into(), key)),
                     "name" => Ok(Value::String(v.title.into())),
                     "updatenum" => Ok(Value::numeric(v.update as f64)),
                     "DataBase" => self.database_for(scope),
@@ -2740,7 +2751,7 @@ impl<'a> Runtime<'a> {
                         "Application.RegInfo: original registration metadata missing".into(),
                     );
                 };
-                if json.len() > 16384 {
+                if json.borrow().len() > 16384 {
                     return Err("registration metadata size limit".into());
                 }
                 let ast = parser::parse(&format!("({json});"))
@@ -2896,9 +2907,9 @@ impl<'a> Runtime<'a> {
             (Value::Decimal(d), "toString" | "toFormattedString") => {
                 Ok(Value::DecimalMethod(d, key))
             }
-            (Value::String(s), "length") => Ok(Value::numeric(s.chars().count() as f64)),
+            (Value::String(s), "length") => Ok(Value::numeric(s.borrow().chars().count() as f64)),
             (v @ (Value::Number(_) | Value::Bool(_)), "toString") => {
-                Ok(Value::StringMethod(v.text(), key))
+                Ok(Value::StringMethod(v.text().into(), key))
             }
             (Value::String(_) | Value::Number(_) | Value::Bool(_), _) => Ok(Value::Null),
             (value, _) => Err(format!(
@@ -2979,13 +2990,19 @@ impl<'a> Runtime<'a> {
             } else { Err(Fault::api(7010, "Unknown method")) };
         }
         match &base {
+            Value::Date(date) if super::date::method(&key) =>
+                return Ok(Value::DateMethod(date.clone(), key)),
             // Native FilePath dispatches methods on a call; reading the same
             // name as a property returns undefined, not a bound function.
             Value::FilePath(path) => return Ok(Value::PathMethod(path.clone(), key)),
-            Value::ReadStream(stream) if stream.borrow().virtual_text
-                && matches!(key.as_str(), "read" | "readByte" | "readLine" | "reset" | "close"
-                    | "copyTo" | "Print" | "PrintS" | "write" | "skip") =>
-                return Ok(Value::ReadStreamMethod(stream.clone(), key)),
+            Value::ReadStream(stream) => return if matches!(key.as_str(),
+                "read" | "readByte" | "readLine" | "reset" | "close" | "copyTo"
+                | "Print" | "PrintS" | "write" | "writeByte" | "skip" | "length") {
+                Ok(Value::ReadStreamMethod(stream.clone(), key))
+            } else { Err(Fault::api(7010, "")) },
+            Value::HttpOutput if matches!(key.as_str(),
+                "read" | "readByte" | "readLine" | "reset" | "copyTo") =>
+                return self.member_for_call(self.http_input.clone(), key),
             Value::Native(n) if n == "Math" => return Ok(Value::Native(format!("Math.{key}"))),
             Value::Array(o) if matches!(key.as_str(), "push" | "unshift" | "pop" | "join" | "sort" | "search" | "concat" | "Remove" | "Delete" | "toString" | "splice" | "slice" | "shift" | "reverse") => return Ok(Value::ArrayMethod(o.clone(), key)),
             Value::Xml(v) => return xml_ole::member_for_call(v,&key),
@@ -3013,7 +3030,7 @@ impl<'a> Runtime<'a> {
             if matches!(key.as_str(), "match" | "replace" | "split" | "charAt" | "substring"
                 | "indexOf" | "lastIndexOf" | "trim" | "toLowerCase" | "toUpperCase"
                 | "toString" | "localeCompare" | "isDigit") {
-                return Ok(Value::StringMethod(text.to_string(), key));
+                return Ok(Value::StringMethod(text.clone(), key));
             }
         }
         self.member(base, key)
@@ -3025,7 +3042,7 @@ impl<'a> Runtime<'a> {
                 return Ok(Value::Bool(matches!(op, "==" | "===")));
             }
             if matches!(op, "==" | "!=") && !matches!(x, Value::Null) && !matches!(y, Value::Null) {
-                let connection = |v: &Value| matches!(v, Value::Object(o) if matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if &**n=="Connection"));
+                let connection = |v: &Value| matches!(v, Value::Object(o) if matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if &*n.borrow().as_str()=="Connection"));
                 if connection(&x) != connection(&y) { return Err(Fault::api(7002, "")); }
             }
         }
@@ -3176,7 +3193,8 @@ impl<'a> Runtime<'a> {
             "+" if matches!(x, Value::String(_) | Value::Bool(_)) || matches!(y, Value::String(_) | Value::Bool(_)) => {
                 let invalid = |v: &Value| match v {
                     Value::Array(_) => true,
-                    Value::Object(o) => class::name(v).is_none() && (matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if &**n=="Connection") || !o.borrow().contains_key("\0typename")),
+                    Value::Native(n) if n == "stream.unbound" => true,
+                    Value::Object(o) => class::name(v).is_none() && (matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if &*n.borrow().as_str()=="Connection") || !o.borrow().contains_key("\0typename")),
                     _ => false,
                 };
                 if invalid(&x) || invalid(&y) { return Err(Fault::api(7002, "")); }
@@ -3292,8 +3310,11 @@ impl<'a> Runtime<'a> {
                                 let d = match values.as_slice() {
                                     [] => super::date::Date::now()?,
                                     [Value::Date(d)] => d.borrow().clone(),
-                                    [Value::String(s)] => super::date::Date::from_script_text(s)
-                                        .map_err(|code| Fault::api(code, s.to_string()))?,
+                                    [Value::String(s)] => {
+                                        let text = s.to_string();
+                                        super::date::Date::from_script_text(&text)
+                                            .map_err(|code| Fault::api(code, text))?
+                                    }
                                     [v] => super::date::Date::from_number(v.number()?)?,
                                     v if (3..=7).contains(&v.len()) => {
                                         let mut p = [0, 0, 1, 0, 0, 0, 0];
@@ -3604,31 +3625,7 @@ impl<'a> Runtime<'a> {
                         for a in args {
                             values.push(self.eval(a)?);
                         }
-                        let mut fields = HashMap::new();
-                        if let Some(Value::Object(proto)) = f.properties.borrow().get("prototype") {
-                            fields.insert("\0prototype".into(), Value::Object(proto.clone()));
-                        }
-                        fields.insert("\0constructor".into(), Value::Function(f.clone()));
-                        if let Some(name) = f
-                            .name
-                            .clone()
-                            .or_else(|| f.properties.borrow().get("\0name").map(Value::text))
-                        {
-                            fields.insert("\0typename".into(), Value::String(name.into()));
-                        }
-                        let object = Value::Object(Rc::new(RefCell::new(fields)));
-                        let result =
-                            self.invoke(f, values, Some(object.clone()), "constructor".into())?;
-                        return Ok(
-                            if matches!(
-                                result,
-                                Value::Object(_) | Value::Array(_) | Value::Function(_)
-                            ) {
-                                result
-                            } else {
-                                object
-                            },
-                        );
+                        return self.construct_user(f, &values);
                     }
                     // KS evaluates arguments even when the target cannot be
                     // constructed. Keep this order in source and bytecode.
@@ -3727,7 +3724,7 @@ impl<'a> Runtime<'a> {
                         let kind = match name.as_str() {
                             "String" | "Number" | "Boolean" | "Array" | "Object" => Some("Class"),
                             "Math" => Some("Math"),
-                            "parseInt" | "parseFloat" => Some("undefined"),
+                            "parseInt" | "parseFloat" | "stream.unbound" => Some("undefined"),
                             _ => None,
                         };
                         if let Some(kind) = kind { return Ok(Value::String(kind.into())); }
@@ -3964,6 +3961,22 @@ impl<'a> Runtime<'a> {
                 }
             }
             Value::LogMethod(file, method) => {
+                if method == "read" && stream_codec::is_target(&values) {
+                    return self.read_serialized_file(&file, &values[0]);
+                }
+                if method == "write" {
+                    use std::io::{Seek, Write};
+                    let data = stream_codec::write(self, &values)?;
+                    let _log = file.lock_log()?;
+                    let mut handle = file.file.borrow_mut();
+                    let output = handle.as_mut().ok_or("file closed")?;
+                    if file.is_log() { output.seek(std::io::SeekFrom::End(0)).map_err(|e| e.to_string())?; }
+                    if output.stream_position().map_err(|e|e.to_string())?.saturating_add(data.len() as u64) > 16 * 1024 * 1024 {
+                        return Err("KS serialized file size limit".into());
+                    }
+                    output.write_all(&data).and_then(|_| output.flush()).map_err(|e|e.to_string())?;
+                    return Ok(Value::Null);
+                }
                 if method == "copyTo" { return self.copy_writable_file(&file, &values); }
                 use std::io::{Seek, Write};
                 let _guard = file.lock_log()?;
@@ -3982,22 +3995,16 @@ impl<'a> Runtime<'a> {
                     file.seek(std::io::SeekFrom::End(0)).map_err(|e|e.to_string())?;
                 }
                 match method.as_str() {
-                    "reset" if values.is_empty() => {
+                    "reset" => {
                         file.seek(std::io::SeekFrom::Start(0)).map_err(|e|e.to_string())?;
-                        Ok(Value::Null)
+                        Ok(Value::Bool(true))
                     }
                     "read" | "readLine" | "readByte" => file_access::WriteFile::read(file,&method,&values,utf8),
                     "writeByte" => {
-                        let [value] = values.as_slice() else {
-                            return Err("writeByte expects one byte".into());
-                        };
-                        let n = value.number()?;
-                        if !n.is_finite() || n.fract() != 0.0 || !(-128.0..=255.0).contains(&n) {
-                            return Err("writeByte range".into());
-                        }
-                        file.write_all(&[n as i16 as u8])
+                        let n = stream_read::integer(&values)? as u8;
+                        file.write_all(&[n])
                             .map_err(|e| e.to_string())?;
-                        Ok(Value::Null)
+                        Ok(Value::Bool(true))
                     }
                     "lastModified" if values.is_empty() => {
                         let modified = file.metadata().and_then(|m| m.modified()).map_err(|e|e.to_string())?;
@@ -4089,10 +4096,11 @@ impl<'a> Runtime<'a> {
                 };
                 match method.as_str() {
                     "OpenKey" => {
-                        let key = registry_host::string_argument(&values)?
+                        let path = registry_host::string_argument(&values)?;
+                        let key = path.as_deref()
                             .map(|path| reg.open_for_script(path)).transpose()
                             .map_err(|e| Fault::api(7002, e))?.flatten();
-                        Ok(registry_host::Key::opened(key, registry_host::string_argument(&values)?))
+                        Ok(registry_host::Key::opened(key, path.as_deref()))
                     }
                     "EnumKey" | "EnumValue" => {
                         let Some(index) = registry_host::enumeration_index(&method, &values)? else { return Ok(Value::Null); };
@@ -4113,7 +4121,7 @@ impl<'a> Runtime<'a> {
                     "QueryValue" => {
                         let Some(name) = registry_host::string_argument(&values)?.filter(|s| !s.is_empty()) else { return Ok(Value::Null); };
                         Ok(reg
-                            .query(id, name)?
+                            .query(id, &name)?
                             .map(|e| { let mut e=e.clone(); e.name=name.into(); entry_value(&e) })
                             .transpose()?
                             .unwrap_or(Value::Null))
@@ -4161,7 +4169,7 @@ impl<'a> Runtime<'a> {
                             }
                         }
                         let input = Value::ReadStream(stream);
-                        let f = self.member(input.clone(), method.clone())?;
+                        let f = self.member_for_call(input.clone(), method.clone())?;
                         self.call_host(f, values.clone(), Some(input), format!("File.{method}"))
                     }
                     "close" if values.is_empty() => {
@@ -4189,7 +4197,7 @@ impl<'a> Runtime<'a> {
                         if !meta.is_dir() {
                             return Ok(Value::Null);
                         }
-                        let entries = super::file_list::list(&path, &mask, mode as u32).map_err(
+                        let entries = super::file_list::list(&path, &mask.borrow(), mode as u32).map_err(
                             |e| match e {
                                 super::file_list::Error::Io(s) => Fault::Script(Value::String(s.into())),
                                 super::file_list::Error::Limit(s) => Fault::Host(s),
@@ -4597,7 +4605,8 @@ impl<'a> Runtime<'a> {
                     _ => unreachable!(),
                 }
             }
-            Value::StringMethod(s, name) => {
+            Value::StringMethod(receiver, name) => {
+                let s = receiver.to_string();
                 let num = |i: usize, default: usize| -> Result<usize, Fault> {
                     values.get(i).map(boxed_scalar::host_integer).transpose()
                         .map(|n| n.map_or(default, |n| n as u32 as usize))
@@ -4712,10 +4721,35 @@ impl<'a> Runtime<'a> {
                 Ok(Value::String(text.into()))
             }
             Value::ReadStreamMethod(stream, method) => {
+                if method == "length" {
+                    let input = stream.borrow();
+                    if input.closed { return Err("stream closed".into()); }
+                    return Ok(Value::numeric((input.data.len() + input.encoded_extra) as f64));
+                }
+                if method == "read" && stream_codec::is_target(&values) {
+                    return self.read_serialized_stream(&stream, &values[0]);
+                }
+                if method == "write" {
+                    let bytes = stream_codec::write(self, &values)?;
+                    let mut data = stream.borrow_mut();
+                    if data.closed { return Err("stream closed".into()); }
+                    data.insert_text(&bytes)?;
+                    return Ok(Value::Null);
+                }
+                if method == "writeByte" {
+                    let byte = stream_read::integer(&values)? as u8;
+                    let mut data = stream.borrow_mut();
+                    if data.closed { return Err("stream closed".into()); }
+                    data.insert_text(&[byte])?;
+                    return Ok(Value::Bool(true));
+                }
                 if method=="close" && {let data=stream.borrow();data.native_memory || data.virtual_text} {return Err(Fault::api(7010,"Object doesn't have '' method"));}
                 if matches!(method.as_str(), "Print" | "PrintS" | "write") {
                     let bytes=values.iter().map(|value| {
-                        let text=value.text();let (bytes,_,bad)=encoding_rs::WINDOWS_1251.encode(&text);
+                        let text=value.text();
+                        let text = if method == "write" { text.as_str() }
+                            else { text.split('\0').next().unwrap_or("") };
+                        let (bytes,_,bad)=encoding_rs::WINDOWS_1251.encode(text);
                         if bad {return Err(Fault::from("stream encoding"));} Ok(bytes.into_owned())
                     }).collect::<Result<Vec<_>,Fault>>()?;
                     let mut s=stream.borrow_mut();
@@ -4771,9 +4805,6 @@ impl<'a> Runtime<'a> {
                     return Ok(Value::Null);
                 }
                 if method == "readByte" {
-                    if !values.is_empty() {
-                        return Err("readByte expects no arguments".into());
-                    }
                     let mut s = stream.borrow_mut();
                     if s.closed {
                         return Err("stream closed".into());
@@ -4783,7 +4814,7 @@ impl<'a> Runtime<'a> {
                     if b.is_some() {
                         s.position += 1;
                     }
-                    return Ok(Value::numeric(b.map(|b| b as f64).unwrap_or(-1.0)));
+                    return Ok(b.map_or(Value::Null, |b| Value::integer(i64::from(b))));
                 }
                 let mut s = stream.borrow_mut();
                 if s.closed {
@@ -4791,80 +4822,28 @@ impl<'a> Runtime<'a> {
                 }
                 match method.as_str() {
                     "skip" => {
-                        let [count] = values.as_slice() else {
-                            return Err("skip expects a byte count".into());
-                        };
-                        let n = count.number()?;
-                        if !n.is_finite()
-                            || n < 0.0
-                            || n.fract() != 0.0
-                            || n > 16.0 * 1024.0 * 1024.0
-                        {
-                            return Err("stream skip limit".into());
-                        }
-                        // Stored text length includes encoding markers. Seeking
-                        // that length advances to the end of the decoded stream.
-                        s.position = s.position.saturating_add(n as usize).min(s.data.len());
+                        let count = stream_read::integer(&values)? as u32 as usize;
+                        let skipped = count.min(s.data.len() - s.position);
+                        s.position += skipped;
                         s.copied_write_end = None;
-                        Ok(Value::Null)
+                        Ok(Value::integer(skipped as i64))
                     }
                     "readLine" => {
-                        if !values.is_empty() {
-                            return Err("readLine expects no arguments".into());
-                        }
-                        s.copied_write_end = None;
-                        if s.position >= s.data.len() {
-                            return Ok(Value::Null);
-                        }
-                        let end = s.data[s.position..]
-                            .iter()
-                            .position(|b| *b == 10)
-                            .map(|n| s.position + n)
-                            .unwrap_or(s.data.len());
-                        let mut line_end = end;
-                        if line_end > s.position && s.data[line_end - 1] == 13 {
-                            line_end -= 1;
-                        }
-                        let bytes = &s.data[s.position..line_end];
-                        let text = if s.charset == "utf-8" {
-                            std::str::from_utf8(bytes)
-                                .map_err(|_| "invalid UTF-8 stream")?
-                                .to_owned()
-                        } else {
-                            crate::db::decode(bytes)
-                        };
-                        s.position = (end + 1).min(s.data.len());
-                        Ok(Value::String(text.into()))
+                        let limit = stream_read::line_limit(&values)?;
+                        stream_read::line(&mut s, limit)
                     }
                     "read" => {
-                        let [count] = values.as_slice() else {
-                            return Err("read requires a byte count".into());
-                        };
-                        let n = count.number()?;
-                        if !n.is_finite()
-                            || n < 0.0
-                            || n.fract() != 0.0
-                            || n > 16.0 * 1024.0 * 1024.0
-                        {
-                            return Err("invalid stream read size".into());
-                        }
-                        let end = (s.position + n as usize).min(s.data.len());
-                        s.copied_write_end = None;
-                        let bytes = &s.data[s.position..end];
-                        let text = if s.charset == "utf-8" {
-                            std::str::from_utf8(bytes)
-                                .map_err(|_| "invalid UTF-8 stream")?
-                                .to_string()
-                        } else {
-                            crate::db::decode(bytes)
-                        };
+                        let count = stream_read::byte_count(&values)?;
+                        let end = s.position + count.min(s.data.len() - s.position);
+                        let value = stream_read::text(&s.data[s.position..end], &s.charset)?;
                         s.position = end;
-                        Ok(Value::String(text.into()))
+                        s.copied_write_end = None;
+                        Ok(value)
                     }
-                    "reset" if values.is_empty() => {
+                    "reset" => {
                         s.position = 0;
                         s.copied_write_end = None;
-                        Ok(Value::Null)
+                        Ok(Value::Bool(true))
                     }
                     "close" if values.is_empty() => {
                         s.closed = true;
@@ -5199,12 +5178,12 @@ impl<'a> Runtime<'a> {
                 let attr = match &values[0] {
                     Value::String(name) => {
                         if let Some(host) = &self.dbhost {
-                            host.borrow().attribute(scope, oid, name)? as f64
+                            host.borrow().attribute(scope, oid, &name.borrow())? as f64
                         } else {
                             self.attribute
                                 .as_ref()
                                 .ok_or("named Execute requires schema resolver")?(
-                                oid, name
+                                oid, &name.borrow()
                             )? as f64
                         }
                     }
@@ -5219,9 +5198,15 @@ impl<'a> Runtime<'a> {
                 if let (Some(scope), Some(database)) = (host.scope_handle(), &self.dbhost) {
                     database.borrow_mut().import_scope(&scope)?;
                 }
+                // SQL may run for a long time. Snapshot arguments before
+                // entering it rather than retaining shared string locks.
+                let texts: Vec<_> = values.iter().map(|v| match v {
+                    Value::String(s) => Some(s.to_string()), _ => None,
+                }).collect();
                 let args = values
                     .iter()
-                    .map(|v| match v {
+                    .zip(&texts)
+                    .map(|(v, text)| match v {
                         Value::Null => Ok(super::host::Arg::Null),
                         Value::Database(o) => {
                             let scope = Self::db_scope(o)?;
@@ -5230,7 +5215,7 @@ impl<'a> Runtime<'a> {
                             }
                             Ok(super::host::Arg::Database(scope))
                         }
-                        Value::String(s) => Ok(super::host::Arg::String(s)),
+                        Value::String(_) => Ok(super::host::Arg::String(text.as_deref().unwrap())),
                         Value::Number(n) => Ok(super::host::Arg::Number(n.as_f64())),
                         Value::List(list) => {
                             let list=list.borrow();Ok(super::host::Arg::List(super::host::BoundList{
@@ -5610,6 +5595,7 @@ impl<'a> Runtime<'a> {
                 }
             }
             Value::Native(n) => match n.as_str() {
+                "stream.unbound" => Err(Fault::api(3, "")),
                 "formList.SetContextString" | "formList.SetWhereObj" => {
                     let Some(Value::Object(part)) = receiver else { return Err("List node receiver missing".into()); };
                     let context = n.ends_with("SetContextString");
@@ -5818,7 +5804,7 @@ impl<'a> Runtime<'a> {
                     let Value::String(source) = source else {
                         return Ok(source.clone());
                     };
-                    if source.len() > 2 * 1024 * 1024 || self.eval_depth >= 64 {
+                    if source.borrow().len() > 2 * 1024 * 1024 || self.eval_depth >= 64 {
                         return Err("eval size/depth limit".into());
                     }
                     let ast = parser::parse_named(&format!("return {source};"), "eval")
@@ -6012,7 +5998,7 @@ impl<'a> Runtime<'a> {
                             super::scheduler::When::Delay(n.as_f64() as u32)
                         }
                         Some(Value::String(s)) => {
-                            let Some(w) = super::scheduler::parse_time(s) else {
+                            let Some(w) = super::scheduler::parse_time(&s.borrow()) else {
                                 return Ok(Value::Bool(false));
                             };
                             w
@@ -6069,6 +6055,9 @@ impl<'a> Runtime<'a> {
             Value::Null if receiver.is_none() && matches!(label.as_str(), "isNaN" | "isFinite") => {
                 Err(Fault::api(7010, "Unknown method"))
             }
+            Value::Null if matches!(&receiver, Some(Value::Date(_))) => {
+                Err(Fault::api(7010, "Unknown method"))
+            }
             Value::Null if matches!(&receiver, Some(Value::RegistryKey(_) | Value::RegistryValue(_))) => {
                 Err(Fault::api(7010, "Unknown registry method"))
             }
@@ -6097,6 +6086,26 @@ impl<'a> Runtime<'a> {
         })();
         if let Err(error) = &result { self.diagnostic_native(&label, &values, error); }
         result
+    }
+    // Both `new` and stream reconstruction use the current constructor and
+    // prototype. Stream data contains fields, not executable class definitions.
+    fn construct_user(&mut self, f: Rc<Function>, values: &[Value]) -> Result<Value, Fault> {
+        shared_graph::refresh(&f.properties)?;
+        let mut fields = HashMap::new();
+        if let Some(Value::Object(proto)) = f.properties.borrow().get("prototype") {
+            fields.insert("\0prototype".into(), Value::Object(proto.clone()));
+        }
+        fields.insert("\0constructor".into(), Value::Function(f.clone()));
+        if let Some(name) = f.name.clone()
+            .or_else(|| f.properties.borrow().get("\0name").map(Value::text))
+        {
+            fields.insert("\0typename".into(), Value::String(name.into()));
+        }
+        let object = Value::Object(Rc::new(RefCell::new(fields)));
+        // KS retains the constructed instance even if the constructor returns
+        // another object (unlike JavaScript). Side effects still take place.
+        self.invoke_values(f, values, Some(object.clone()), "constructor".into())?;
+        Ok(object)
     }
     fn invoke(
         &mut self,
@@ -6332,7 +6341,7 @@ fn field_equal(a: &Value, b: &Value) -> bool {
     for (doc, other) in [(a, b), (b, a)] {
         if let Some((_, oid)) = doc.document_identity() {
             match other { Value::Number(n) => return oid as f64 == *n,
-                Value::String(s) => return s.parse::<u32>().ok() == Some(oid), _ => {} }
+                Value::String(s) => return s.borrow().parse::<u32>().ok() == Some(oid), _ => {} }
         }
     }
     if comparison::has_field(a, b) {
@@ -6346,7 +6355,7 @@ fn field_equal(a: &Value, b: &Value) -> bool {
         (Value::CssRules(a,_),Value::CssRules(b,_))=>Arc::ptr_eq(a,b),
         (Value::Bool(_), Value::String(s)) | (Value::String(s), Value::Bool(_)) => {
             let boolean = if matches!(a, Value::Bool(_)) { a } else { b };
-            *boolean.text() == **s
+            *boolean.text() == *s.borrow().as_str()
         }
         (Value::Number(a), Value::Number(b)) => a == b,
         (Value::String(a), Value::String(b)) => a == b,
@@ -6362,12 +6371,12 @@ fn field_equal(a: &Value, b: &Value) -> bool {
         (Value::Date(date), Value::Number(n)) | (Value::Number(n), Value::Date(date)) => {
             date.borrow().millis as f64 == *n
         }
-        (Value::Number(n), Value::String(s)) | (Value::String(s), Value::Number(n)) => *n.to_string() == **s,
+        (Value::Number(n), Value::String(s)) | (Value::String(s), Value::Number(n)) => *n.to_string() == *s.borrow().as_str(),
         (Value::Document(oid, _, _), Value::Number(n))
         | (Value::Number(n), Value::Document(oid, _, _)) => *oid as f64 == *n,
         (Value::Document(oid, _, _), Value::String(s))
         | (Value::String(s), Value::Document(oid, _, _)) => {
-            s.trim().parse::<f64>().ok() == Some(*oid as f64)
+            s.borrow().trim().parse::<f64>().ok() == Some(*oid as f64)
         }
         _ => equal(a, b),
     }
@@ -6395,7 +6404,7 @@ fn equal(a: &Value, b: &Value) -> bool {
         (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
         (Value::Null, Value::Null) => true,
         (Value::Number(a), Value::Number(b)) => a.strict_equal(*b),
-        (Value::String(a), Value::String(b)) => Rc::ptr_eq(a, b),
+        (Value::String(a), Value::String(b)) => a.same(b),
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Object(a), Value::Object(b))
         | (Value::Array(a), Value::Array(b))

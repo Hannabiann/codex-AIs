@@ -98,7 +98,7 @@ END
 }
 
 fn build_xslt() {
-    for path in ["src/xslt", "vendor/libxml2", "vendor/libxslt"] {
+    for path in ["src/xslt", "vendor/libxml2", "vendor/libxslt", "vendor/duktape"] {
         println!("cargo:rerun-if-changed={path}");
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("xslt");

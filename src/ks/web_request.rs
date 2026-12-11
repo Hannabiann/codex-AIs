@@ -833,7 +833,7 @@ impl Runtime<'_> {
         // Stored URL names can differ in case from the name used at submission
         // (regLetters in the volume, regletters in the HTTP request).
         self.path.trim_end_matches('/') == "/20a"
-            && matches!(principal.get("sJobUrlName"), Some(Value::String(name)) if name.eq_ignore_ascii_case(script))
+            && matches!(principal.get("sJobUrlName"), Some(Value::String(name)) if name.borrow().eq_ignore_ascii_case(script))
             && match script.to_ascii_lowercase().as_str() {
                 "newjudandholiday" => mode == "3",
                 "regletters" => matches!(mode.as_str(), "3" | "5" | "7"),
@@ -874,7 +874,7 @@ impl Runtime<'_> {
             let Value::Object(job) = value else { return None };
             let data = job.borrow();
             (matches!(data.get("idJob"), Some(Value::Number(n)) if *n == id)
-                && matches!(data.get("sJobUrlName"), Some(Value::String(n)) if **n == *"newJudAndHoliday")
+                && matches!(data.get("sJobUrlName"), Some(Value::String(n)) if *n.borrow().as_str() == *"newJudAndHoliday")
                 && data.get("nJobPagemode").is_some_and(|mode| mode.text() == "3"))
                 .then(|| job.clone())
         });

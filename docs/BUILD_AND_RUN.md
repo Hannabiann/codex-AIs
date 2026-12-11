@@ -14,6 +14,13 @@
 
 С 0.37 `build.rs` собирает libxml2/libxslt из `vendor/` через CMake и статически связывает их с сервером. Устанавливать эти библиотеки или MSXML на машине запуска не нужно. Для сборки нужен CMake 3.18 или новее; проверена версия 4.2.0 с MSVC. Этот новый путь сборки пока проверен только на Windows x64.
 
+В 0.44 тем же способом собирается Duktape для функций XSLT. Разбор и
+исполнение VBScript также встроены в бинарник. Устанавливать JavaScript,
+VBScript, Windows COM или Node.js на сервер не требуется. Исходники
+`src/xslt/vb_parser.js` и `vb_runtime.js` включаются в сборку через CMake.
+Новый исполнитель проверен на Windows x64; полный запуск этой версии на
+Linux и FreeBSD пока не выполнен. [DTD и скрипты XSLT](KS_XML_DTD_SCRIPTS_0.44.md).
+
 1. Установите [Rust через rustup](https://rust-lang.org/tools/install/), [MSVC C++ Build Tools с Windows SDK](https://rust-lang.github.io/rustup/installation/windows-msvc.html) и CMake 3.18 или новее. Добавьте CMake в `PATH` либо задайте переменную `CMAKE` с полным путём к `cmake.exe`.
 2. Откройте новый PowerShell в каталоге исходников.
 

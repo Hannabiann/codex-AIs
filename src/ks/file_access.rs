@@ -21,34 +21,31 @@ impl WriteFile {
             _ => Err(Fault::api(7002, "Type mismatch")),
         }
     }
-    pub(super) fn read(file:&mut std::fs::File,method:&str,args:&[Value],utf8:bool)->Result<Value,Fault> {
-        use std::io::{BufRead,Read,Seek,SeekFrom};
-        let mut bytes=Vec::new();
-        if method=="readLine" {
-            if !args.is_empty(){return Err("readLine expects no arguments".into());}
-            let start=file.stream_position().map_err(|e|e.to_string())?;
-            let input=Read::take(&mut *file,16*1024*1024+1);
-            std::io::BufReader::new(input).read_until(b'\n',&mut bytes).map_err(|e|e.to_string())?;
-            // BufReader may have prefetched the next line; retain the native cursor.
-            file.seek(SeekFrom::Start(start+bytes.len() as u64)).map_err(|e|e.to_string())?;
-            if bytes.len()>16*1024*1024{return Err("file line size limit".into());}
-            if bytes.is_empty(){return Ok(Value::Null);}
-            if bytes.last()==Some(&b'\n'){bytes.pop();}
-            if bytes.last()==Some(&b'\r'){bytes.pop();}
-        } else {
-            let count=if method=="readByte" {
-                if !args.is_empty(){return Err("readByte expects no arguments".into());}1
-            } else {
-                let [count]=args else {return Err("read requires a byte count".into());};
-                let n=count.number()?;
-                if !n.is_finite()||n<0.0||n.fract()!=0.0||n>16.0*1024.0*1024.0{return Err("invalid file read size".into());}
-                n as u64
+    pub(super) fn read(file: &mut std::fs::File, method: &str, args: &[Value], utf8: bool) -> Result<Value, Fault> {
+        use std::io::{Read, Seek, SeekFrom};
+        let charset = if utf8 { "utf-8" } else { "windows-1251" };
+        if method == "readLine" {
+            let limit = stream_read::line_limit(args)?;
+            let mut input = std::io::BufReader::new(&mut *file);
+            let result = stream_read::line_bytes(&mut input, limit, 16 * 1024 * 1024);
+            let position = input.stream_position().map_err(|e| e.to_string())?;
+            drop(input);
+            // Discard the buffered look-ahead without advancing the file past
+            // the byte consumed by the KS line-reading contract.
+            file.seek(SeekFrom::Start(position)).map_err(|e| e.to_string())?;
+            return match result? {
+                Some(bytes) => stream_read::text(&bytes, charset),
+                None => Ok(Value::Null),
             };
-            Read::take(&mut *file,count).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
-            if method=="readByte" {return Ok(Value::integer(bytes.first().map(|b|*b as i64).unwrap_or(-1)));}
         }
-        let text=if utf8 {String::from_utf8(bytes).map_err(|_|"invalid UTF-8 file")?} else {crate::db::decode(&bytes)};
-        Ok(Value::String(text.into()))
+        let count = if method == "readByte" { 1 } else { stream_read::byte_count(args)? };
+        if count > 16 * 1024 * 1024 { return Err("file read size limit".into()); }
+        let mut bytes = Vec::new();
+        Read::take(&mut *file, count as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if method == "readByte" {
+            return Ok(bytes.first().map_or(Value::Null, |b| Value::integer(i64::from(*b))));
+        }
+        stream_read::text(&bytes, charset)
     }
     fn new(name: &str, file: std::fs::File) -> Arc<Self> {
         Arc::new(Self { name: name.into(), charset: crate::ks::shared_cell::Cell::new("windows-1251".into()), file: crate::ks::shared_cell::Cell::new(Some(file)), log_path: None, generation: std::sync::atomic::AtomicU64::new(0) })

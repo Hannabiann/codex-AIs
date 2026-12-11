@@ -2,11 +2,6 @@
 //! unload handshake. The initial about:blank unload listener is discarded
 //! during navigation in modern browsers. Results use same-origin postMessage.
 pub fn adapt(html: String, object: &str) -> String {
-    let html = if object == "ispravlenieForm" {
-        attribute_selection(html)
-    } else {
-        html
-    };
     let html = if matches!(object, "makeVacation" | "newJudAndHoliday") {
         // The native helper replaces an existing hidden input by default.
         // Each removed vacation row must append its OID instead.
@@ -134,34 +129,4 @@ pub fn adapt(html: String, object: &str) -> String {
         html = html.replace("window.close();", r#"{ if (window.opener) window.opener.postMessage({kind:'kodeks-calendar-result', value:window.returnValue}, location.origin); window.close(); }"#);
     }
     crate::distribution_html::adapt(html, object)
-}
-
-fn attribute_selection(html: String) -> String {
-    // Legacy KS renders all values in a multiple SELECT, then sets size=1
-    // for a single value. Without a selected OPTION Firefox shows an empty
-    // collapsed control. Only choose the displayed row; the hidden attribute
-    // inputs (the actual save payload) and option values remain unchanged.
-    use std::sync::LazyLock;
-    static SELECT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?is)<select\b[^>]*>.*?</select\s*>").unwrap()
-    });
-    static ID: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)\bid\s*=\s*(?:"a[0-9]+sel"|'a[0-9]+sel'|a[0-9]+sel(?:\s|$))"#).unwrap()
-    });
-    static OPTION: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?is)<option\b(?:[^>"']|"[^"]*"|'[^']*')*>"#).unwrap()
-    });
-    static SELECTED: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?is)^<option\b(?:\s+[\w:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*?\s+selected(?:\s|=|>)"#).unwrap()
-    });
-    SELECT.replace_all(&html, |c: &regex::Captures| {
-        let text = &c[0];
-        let head = text.split_once('>').map_or(text, |p| p.0);
-        if !ID.is_match(head) { return text.to_owned(); }
-        let options = OPTION.find_iter(text).collect::<Vec<_>>();
-        if options.iter().any(|o| SELECTED.is_match(o.as_str())) { return text.to_owned(); }
-        let Some(first) = options.first() else { return text.to_owned(); };
-        let at = first.end() - 1;
-        format!("{} selected{}", &text[..at], &text[at..])
-    }).into_owned()
 }

@@ -7,12 +7,27 @@ use std::sync::{Mutex, Once};
 #[path = "xml_xslt_nodes.rs"]
 mod param_nodes;
 
+// Automation strings cross the historical KS Windows-1251 boundary. Keep
+// Unicode in the DOM; only a string returned to KS uses this conversion.
+fn ks_text(text: String) -> String {
+    if !encoding_rs::WINDOWS_1251.encode(&text).2 { return text; }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let mut bytes = [0; 4];
+        if encoding_rs::WINDOWS_1251.encode(c.encode_utf8(&mut bytes)).2 {
+            for _ in 0..c.len_utf16() { out.push('?'); }
+        } else { out.push(c); }
+    }
+    out
+}
+
 #[repr(C)]
 struct Run {
     user: *mut c_void,
     cancelled: extern "C" fn(*mut c_void) -> c_int,
     load: extern "C" fn(*mut c_void, *const c_char, c_int) -> *mut c_char,
     free_text: extern "C" fn(*mut c_char),
+    allow_scripts: c_int,
     error: [c_char; 8192],
 }
 #[repr(C)]
@@ -102,6 +117,7 @@ struct Snapshot {
     resolve: bool,
     allow_document: bool,
     tree_key: usize,
+    allow_scripts: bool,
 }
 struct Transformed {
     text: String,
@@ -130,13 +146,14 @@ fn snapshot(object: &Handle) -> Result<Snapshot, Fault> {
 }
 fn snapshot_locked(object: &Handle) -> Result<Snapshot, Fault> {
     let n = dom::context(object).ok_or_else(|| dom::error("XML document or element expected"))?;
-    let (base, resolve, allow_document) = match &*n.owner.borrow() {
+    let (base, resolve, allow_document, allow_scripts) = match &*n.owner.borrow() {
         XmlObject::Document(d) => (
             d.source_path.clone().unwrap_or_default(),
             d.resolve_externals,
             d.allow_document_function,
+            d.allow_xslt_script,
         ),
-        _ => (String::new(), false, false),
+        _ => (String::new(), false, false, false),
     };
     let t = n.tree.borrow();
     let root = t.doc.root();
@@ -154,6 +171,7 @@ fn snapshot_locked(object: &Handle) -> Result<Snapshot, Fault> {
                 resolve,
                 allow_document,
                 tree_key: 0,
+                allow_scripts,
             });
         };
         let pos = t
@@ -174,6 +192,7 @@ fn snapshot_locked(object: &Handle) -> Result<Snapshot, Fault> {
         resolve,
         allow_document,
         tree_key: Arc::as_ptr(&n.tree) as usize,
+        allow_scripts,
     })
 }
 pub(super) fn file_base(rt: &Runtime, name: &str) -> String {
@@ -276,6 +295,7 @@ impl Run {
             cancelled,
             load: read_resource,
             free_text,
+            allow_scripts: 0,
             error: [0; 8192],
         }
     }
@@ -310,6 +330,7 @@ impl Compiled {
             allow_document: s.allow_document,
         };
         let mut run = Run::new(&mut state);
+        run.allow_scripts = s.allow_scripts as c_int;
         let style = unsafe { cx_compile(input.as_ptr(), base.as_ptr(), &mut run) };
         if style.is_null() {
             crate::execution::check()?;
@@ -582,7 +603,7 @@ pub(super) fn member(object: &Handle, key: &str) -> Option<Result<Value, Fault>>
                 .target
                 .clone()
                 .map(Value::Xml)
-                .unwrap_or_else(|| Value::String(std::mem::take(&mut p.output).into()))),
+                .unwrap_or_else(|| Value::String(ks_text(std::mem::take(&mut p.output)).into()))),
             "ownerTemplate" => Ok(Value::Xml(p.owner.clone())),
             "readyState" => Ok(Value::numeric(if p.ready {
                 4.0
@@ -647,7 +668,7 @@ pub(super) fn call(
             let compiled = Compiled::new(rt, &stylesheet, None)?;
             let text = compiled.transform(rt, &object, &[], "", "")?;
             if method == "transformNode" {
-                Ok(Value::String(text.text.into()))
+                Ok(Value::String(ks_text(text.text).into()))
             } else {
                 let Value::Xml(out) = &values[1] else {
                     return Err(dom::error("XSLT output must be a DOM document"));
@@ -782,6 +803,7 @@ impl Runtime<'_> {
         key: &str,
         value: Value,
     ) -> Result<(), Fault> {
+        let key = if sax::is_object(object) { key } else { properties::dispatch_name(key) };
         if key == "stylesheet" && matches!(&*object.borrow(), XmlObject::Template(_)) {
             let Value::Xml(doc) = value else {
                 return Err(dom::error("XML stylesheet expected"));
@@ -799,7 +821,7 @@ impl Runtime<'_> {
             let mut input_name = None;
             let new = match value {
                 Value::String(ref s) if key == "input" => {
-                    let path = local_name(s)?;
+                    let path = local_name(&s.borrow())?;
                     let source = self
                         .xml_file_text(&path)
                         .map_err(|e| dom::error(e.to_string()))?;

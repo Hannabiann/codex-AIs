@@ -29,6 +29,7 @@ pub(super) fn set_attribute(
         qname(name, "")?
     };
     put_attribute(tree, parent, &expanded, value)?;
+    if let Some(id)=tree.attr(parent,name){tree.default_attributes.remove(&id);tree.raw_attributes.remove(&id);}
     Ok(())
 }
 pub(super) fn is_method(method: &str) -> bool {
@@ -146,6 +147,8 @@ fn put_attribute(
         })
         .ok_or_else(|| error("Attribute was not created"))?;
     tree.names.insert(id, name.clone());
+    tree.default_attributes.remove(&id);
+    tree.raw_attributes.remove(&id);
     if !order.contains(&id) {
         order.push(id);
     }
@@ -174,10 +177,18 @@ fn detached_attribute(
     }
 }
 pub(super) fn detach_attribute(n: &Node, tree: &mut Tree, id: NodeId) -> Result<NodeId, Fault> {
+    let default = tree.default_values.get(&id).cloned();
+    let parent = tree.doc.parent(id);
+    let name = tree.name(id);
     let new = detached_attribute(tree, &tree.name(id), &tree.text(id))?;
     rebind(n, n, &[(id, new)]);
     tree.doc.remove(id).map_err(error)?;
     clear_metadata(tree, std::iter::once(id));
+    if let (Some(parent), Some(value)) = (parent, default) {
+        let replacement = put_attribute(tree, parent, &name, &value)?;
+        tree.default_attributes.insert(replacement);
+        tree.default_values.insert(replacement, value);
+    }
     Ok(new)
 }
 fn attribute_node(target: &Node, source: &Node) -> Result<Value, Fault> {
