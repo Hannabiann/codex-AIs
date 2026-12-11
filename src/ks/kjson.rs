@@ -280,7 +280,7 @@ pub(super) fn stringify(values: &[Value]) -> Result<String, Fault> {
                     write!(self.out, "{}", d.borrow().millis as i64).unwrap();
                     self.out.push_str(r#")\\/""#);
                 }
-                Value::String(s) => self.quote(s)?,
+                Value::String(s) => self.quote(&s.borrow())?,
                 Value::Document(_, _, _) | Value::TempDocument(_) | Value::EditDocument(_) => self.out.push_str("{}"),
                 Value::Native(name) if matches!(name.as_str(), "Array" | "Object" | "String" | "Number" | "Boolean") => self.out.push_str("{}"),
                 Value::Array(map) | Value::Object(map) | Value::ReadOnlyObject(map) => {

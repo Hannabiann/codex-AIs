@@ -24,7 +24,7 @@ enum Stored {
     Number(Number),
     Scalar(Arc<boxed_scalar::Scalar>),
     Decimal(decimal::Decimal),
-    Text(Arc<str>),
+    Text(Arc<super::super::shared_cell::Cell<String>>),
     Object(Id, Kind),
     Function(Id),
     Native(String),
@@ -180,8 +180,7 @@ struct Mirrors {
     objects: HashMap<Id, WeakObject>,
     functions: HashMap<Id, Weak<Function>>,
     function_ids: HashMap<usize, (Weak<Function>, Id)>,
-    texts: HashMap<usize, (std::sync::Weak<str>, Weak<str>)>,
-    exported_texts: HashMap<usize, (Weak<str>, Arc<str>)>,
+    texts: HashMap<usize, (std::sync::Weak<super::super::shared_cell::Cell<String>>, Weak<super::super::shared_cell::LocalCell<String>>)>,
     dates: HashMap<
         usize,
         (
@@ -452,24 +451,10 @@ impl Local {
             Value::Scalar(v) => Stored::Scalar(v.clone()),
             Value::Decimal(v) => Stored::Decimal(*v),
             Value::String(v) => {
-                let key = Rc::as_ptr(v) as *const () as usize;
-                let mut m = self.mirrors.borrow_mut();
-                let text = if let Some((old, shared)) = m
-                    .exported_texts
-                    .get(&key)
-                    .filter(|(old, _)| old.upgrade().is_some_and(|old| Rc::ptr_eq(&old, v)))
-                {
-                    let _ = old;
-                    shared.clone()
-                } else {
-                    let shared: Arc<str> = Arc::from(v.as_ref());
-                    m.exported_texts
-                        .insert(key, (Rc::downgrade(v), shared.clone()));
-                    shared
-                };
-                m.texts.insert(
-                    Arc::as_ptr(&text) as *const () as usize,
-                    (Arc::downgrade(&text), Rc::downgrade(v)),
+                let text = v.share();
+                self.mirrors.borrow_mut().texts.insert(
+                    Arc::as_ptr(&text) as usize,
+                    (Arc::downgrade(&text), Rc::downgrade(&v.0)),
                 );
                 Stored::Text(text)
             }
@@ -670,21 +655,14 @@ impl Local {
                 Value::Date(cell)
             }
             Stored::Text(v) => {
-                let key = Arc::as_ptr(v) as *const () as usize;
+                let key = Arc::as_ptr(v) as usize;
                 let mut m = self.mirrors.borrow_mut();
                 let text = m.texts.get(&key).and_then(|(owner, text)| {
-                    owner
-                        .upgrade()
-                        .filter(|owner| Arc::ptr_eq(owner, v))
+                    owner.upgrade().filter(|owner| Arc::ptr_eq(owner, v))
                         .and_then(|_| text.upgrade())
-                });
-                let text = text.unwrap_or_else(|| Rc::from(v.as_ref()));
-                m.texts
-                    .insert(key, (Arc::downgrade(v), Rc::downgrade(&text)));
-                m.exported_texts.insert(
-                    Rc::as_ptr(&text) as *const () as usize,
-                    (Rc::downgrade(&text), v.clone()),
-                );
+                }).map(super::super::ks_string::Text)
+                    .unwrap_or_else(|| super::super::ks_string::Text::from_shared(v.clone()));
+                m.texts.insert(key, (Arc::downgrade(v), Rc::downgrade(&text.0)));
                 Value::String(text)
             }
             Stored::Object(id, kind) => {
@@ -851,10 +829,6 @@ impl Local {
             .retain(|_, (a, b)| a.strong_count() > 0 && b.strong_count() > 0);
         self.mirrors
             .borrow_mut()
-            .exported_texts
-            .retain(|_, (s, _)| s.strong_count() > 0);
-        self.mirrors
-            .borrow_mut()
             .dates
             .retain(|_, (a, b)| a.strong_count() > 0 && b.strong_count() > 0);
         self.mirrors.borrow_mut().seen.clear();
@@ -1010,7 +984,7 @@ fn identical(a: &Value, b: &Value) -> bool {
             a.as_f64().to_bits() == b.as_f64().to_bits()
                 && std::mem::discriminant(a) == std::mem::discriminant(b)
         }
-        (Value::String(a), Value::String(b)) => Rc::ptr_eq(a, b),
+        (Value::String(a), Value::String(b)) => a.same(b),
         (Value::Object(a), Value::Object(b))
         | (Value::Array(a), Value::Array(b))
         | (Value::ReadOnlyObject(a), Value::ReadOnlyObject(b))

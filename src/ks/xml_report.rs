@@ -156,7 +156,7 @@ impl Runtime<'_> {
             Value::HttpOutput if !utf8 => self.write(&text)?,
             Value::HttpOutput | Value::LogFile(_) => {
                 let stream = InputStream::value(&bytes);
-                let copy = self.member(stream.clone(), "copyTo".into())?;
+                let copy = self.member_for_call(stream.clone(), "copyTo".into())?;
                 self.call_host(copy, vec![target], Some(stream), "XML.Write".into())?;
             },
             _ => return Err("XML writer target is not a stream".into()),

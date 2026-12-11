@@ -8,6 +8,8 @@ mod dom;
 mod xslt;
 #[path = "xml_sax_ole.rs"]
 mod sax;
+#[path = "xml_properties.rs"]
+mod properties;
 
 pub(super) type Handle = Arc<crate::ks::shared_cell::Cell<XmlObject>>;
 const NOT_WELL_FORMED: u32 = 0xc00ce223;
@@ -134,9 +136,12 @@ pub(super) struct XmlDocument {
     source_path: Option<String>,
     resolve_externals: bool,
     allow_document_function: bool,
+    allow_xslt_script: bool,
+    prohibit_dtd: bool,
     tree: dom::TreeHandle,
     preserve: bool,
     namespaces: String,
+    namespace_bindings: Vec<(String, String)>,
     schemas: Option<Handle>,
     validate_on_parse: bool,
     asynchronous: bool,
@@ -148,9 +153,12 @@ impl Default for XmlDocument {
             source_path: None,
             resolve_externals: false,
             allow_document_function: false,
+            allow_xslt_script: false,
+            prohibit_dtd: true,
             tree: dom::tree_handle(dom::Tree::new(oxml::Document::empty(), "", false)),
             preserve: false,
             namespaces: String::new(),
+            namespace_bindings: Vec::new(),
             schemas: None,
             validate_on_parse: true,
             asynchronous: true,
@@ -278,6 +286,11 @@ fn compile(source: &str, namespace: &str) -> Result<SchemaEntry, Fault> {
 
 fn validate(doc: &XmlDocument) -> ParseError {
     let tree = doc.tree.borrow();
+    if tree.has_dtd() {
+        return match dom::parse_dtd(None, &tree.file_xml(), doc.source_path.as_deref().unwrap_or(""), doc.preserve, true, doc.resolve_externals, tree.dtd_resources.clone()) {
+            Ok(_) => ParseError::default(), Err(e) => e,
+        };
+    }
     let parsed = &tree.doc;
     if parsed.root_element().is_none() {
         return ParseError::new(NOT_WELL_FORMED, "XML document has no valid root element");
@@ -374,6 +387,12 @@ fn validate(doc: &XmlDocument) -> ParseError {
 }
 
 fn load(doc: &mut XmlDocument, source: String) -> bool {
+    let prepared = if !doc.prohibit_dtd && dom::contains_dtd(&source) {
+        Some(dom::parse_dtd(None, &source, "", doc.preserve, doc.validate_on_parse, doc.resolve_externals, BTreeMap::new()))
+    } else { None };
+    load_prepared(doc, source, prepared)
+}
+fn load_prepared(doc: &mut XmlDocument, source: String, prepared: Option<Result<dom::Tree, ParseError>>) -> bool {
     doc.source_path = None;
     // Old element handles remain usable after loadXML, but cease to be children
     // of the document. Do not invalidate their arena IDs.
@@ -386,12 +405,12 @@ fn load(doc: &mut XmlDocument, source: String) -> bool {
     }
     doc.tree = dom::tree_handle(dom::Tree::new(oxml::Document::empty(), "", doc.preserve));
     doc.parse_error = ParseError::default();
-    match dom::Tree::parse(&source, doc.preserve) {
+    match prepared.unwrap_or_else(||dom::Tree::parse(&source, doc.preserve).map_err(|e|ParseError::new(NOT_WELL_FORMED,e))) {
         Ok(tree) => {
             doc.tree = dom::tree_handle(tree);
         }
         Err(e) => {
-            doc.parse_error = ParseError::new(NOT_WELL_FORMED, e);
+            doc.parse_error = e;
             return false;
         }
     }
@@ -435,7 +454,12 @@ pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
         | "msxml2.freethreadeddomdocument.3.0"
         | "msxml2.domdocument"
         | "msxml2.freethreadeddomdocument"
-        | "microsoft.xmldom" => XmlObject::Document(XmlDocument::default()),
+        | "microsoft.xmldom" => XmlObject::Document(XmlDocument {
+            resolve_externals: !id.ends_with(".6.0"),
+            allow_xslt_script: !id.ends_with(".6.0"),
+            prohibit_dtd: id.ends_with(".6.0"),
+            ..Default::default()
+        }),
         "msxml2.xmlschemacache.6.0" => XmlObject::Schemas(BTreeMap::new()),
         "msxml2.xsltemplate.6.0"
         | "msxml2.xsltemplate.4.0"
@@ -461,6 +485,7 @@ pub(super) fn member(object: &Handle, key: &str) -> Result<Value, Fault> {
     if sax::is_object(object) {
         return sax::member(object, key);
     }
+    let key = properties::dispatch_name(key);
     let _guard = dom::read_guard();
     member_inner(object, key)
 }
@@ -542,7 +567,15 @@ pub(super) fn member_for_call(object: &Handle, key: &str) -> Result<Value, Fault
     if sax::is_object(object) {
         return Ok(Value::XmlMethod(object.clone(), key.into()));
     }
+    let key = properties::dispatch_name(key);
+    if matches!(key, "getProperty" | "setProperty")
+        && !matches!(&*object.borrow(), XmlObject::Document(_))
+        && document_view(object).is_none()
+    {
+        return Err(Fault::api(7010, "Unknown Automation method"));
+    }
     if dom::is_method(key)
+        || xslt::is_method(key)
         || matches!(
             key,
             "transformNode"
@@ -563,17 +596,22 @@ pub(super) fn member_for_call(object: &Handle, key: &str) -> Result<Value, Fault
                 | "get"
                 | "remove"
                 | "namespaceURI"
+                // KS exposes this inherited call, but MSXML has no usable
+                // conversion implementation: Invoke fails with 7075. A truly
+                // unknown method fails during name lookup with 7010 instead.
+                | "toString"
         )
     {
         return Ok(Value::XmlMethod(object.clone(), key.into()));
     }
-    member(object, key)
+    Err(Fault::api(7010, format!("Unknown Automation method {key}")))
 }
 
 pub(super) fn set_property(object: &Handle, key: &str, value: Value) -> Result<(), Fault> {
     if sax::is_object(object) {
         return sax::set(object, key, value);
     }
+    let key = properties::dispatch_name(key);
     let _guard = dom::property_guard(object, key);
     if matches!(
         key,
@@ -627,13 +665,13 @@ fn set_property_inner(object: &Handle, key: &str, value: Value) -> Result<(), Fa
     };
     match key {
         "schemas" => doc.schemas = schemas,
-        "validateOnParse" => doc.validate_on_parse = value.truth(),
-        "async" => doc.asynchronous = value.truth(),
+        "validateOnParse" => doc.validate_on_parse = properties::boolean(&value)?,
+        "async" => doc.asynchronous = properties::boolean(&value)?,
         "preserveWhiteSpace" => {
-            doc.preserve = value.truth();
+            doc.preserve = properties::boolean(&value)?;
             doc.tree.borrow_mut().preserve = doc.preserve;
         }
-        "resolveExternals" => doc.resolve_externals = value.truth(),
+        "resolveExternals" => doc.resolve_externals = properties::boolean(&value)?,
         _ => {
             return Err(dom::error(format!(
                 "MSXML document property {key} is not supported with this value"
@@ -644,6 +682,12 @@ fn set_property_inner(object: &Handle, key: &str, value: Value) -> Result<(), Fa
 }
 
 impl Runtime<'_> {
+    fn xml_load_document(&mut self, object:&Handle, source:String, base:&str)->bool {
+        let (prohibit,preserve,validate,resolve)=match &*object.borrow(){XmlObject::Document(d)=>(d.prohibit_dtd,d.preserve,d.validate_on_parse,d.resolve_externals),_=>return false};
+        let prepared=if !prohibit && dom::contains_dtd(&source){Some(dom::parse_dtd(Some(self),&source,base,preserve,validate,resolve,BTreeMap::new()))}else{None};
+        let mut object=object.borrow_mut();let XmlObject::Document(doc)=&mut*object else{return false;};
+        load_prepared(doc,source,prepared)
+    }
     pub(super) fn xml_file_text(&self, name: &str) -> Result<String, Fault> {
         fn read(file: &mut std::fs::File) -> Result<Vec<u8>, Fault> {
             use std::io::Read;
@@ -681,6 +725,7 @@ impl Runtime<'_> {
         if sax::is_object(&object) {
             return sax::call(self, object, method, values);
         }
+        let method = properties::dispatch_name(method);
         if xslt::is_method(method)
             && (method != "reset" || matches!(&*object.borrow(), XmlObject::Processor(_)))
         {
@@ -732,7 +777,7 @@ impl Runtime<'_> {
             match (method, values) {
                 ("add", [namespace, source]) => {
                     let source = match source {
-                        Value::String(path) => self.xml_file_text(path)?,
+                        Value::String(path) => self.xml_file_text(&path.borrow())?,
                         Value::Xml(doc) if !Arc::ptr_eq(&object, doc) => match &*doc.borrow() {
                             XmlObject::Document(doc) => {
                                 let t = doc.tree.borrow();
@@ -806,21 +851,19 @@ impl Runtime<'_> {
         }
         match (method, values) {
             ("load", [Value::String(path)]) => {
-                let source = self.xml_file_text(path);
+                let source = self.xml_file_text(&path.borrow());
                 crate::execution::check()?;
-                let mut o = object.borrow_mut();
-                let XmlObject::Document(doc) = &mut *o else {
-                    unreachable!()
-                };
                 match source {
                     Ok(s) => {
-                        let loaded = load(doc, s);
+                        let base = xslt::file_base(self, &path.borrow());
+                        let loaded = self.xml_load_document(&object, s, &base);
                         if loaded {
-                            doc.source_path = Some(xslt::file_base(self, path));
+                            if let XmlObject::Document(doc) = &mut *object.borrow_mut() { doc.source_path = Some(base); }
                         }
                         Ok(Value::Bool(loaded))
                     }
                     Err(e) => {
+                        let mut o = object.borrow_mut();let XmlObject::Document(doc) = &mut *o else { unreachable!() };
                         load(doc, String::new());
                         doc.parse_error = ParseError::new(NOT_WELL_FORMED, e.to_string());
                         Ok(Value::Bool(false))
@@ -838,7 +881,7 @@ impl Runtime<'_> {
                 };
                 let bytes = encode_file(&source).map_err(dom::error)?;
                 crate::execution::check()?;
-                let Value::LogFile(file) = self.open_file(path, true).map_err(dom::error)? else {
+                let Value::LogFile(file) = self.open_file(&path.borrow(), true).map_err(dom::error)? else {
                     return Err(dom::error("XML.save expects an authorized writable file"));
                 };
                 let _log = file.lock_log().map_err(dom::error)?;
@@ -857,11 +900,8 @@ impl Runtime<'_> {
                 Ok(Value::Null)
             }
             ("loadXML", [Value::String(source)]) => {
-                let mut object = object.borrow_mut();
-                let XmlObject::Document(doc) = &mut *object else {
-                    unreachable!()
-                };
-                let loaded = load(doc, source.to_string());
+                let base = xslt::file_base(self, "document.xml");
+                let loaded = self.xml_load_document(&object, source.to_string(), &base);
                 crate::execution::check()?;
                 Ok(Value::Bool(loaded))
             }
@@ -876,28 +916,35 @@ impl Runtime<'_> {
                 Ok(result)
             }
             ("setProperty", [Value::String(name), value]) => {
-                match name.to_ascii_lowercase().as_str() {
-                    "selectionlanguage" if value.text().eq_ignore_ascii_case("XPath") => {}
-                    "selectionnamespaces" => {
-                        let text = value.text();
-                        parse(&format!("<n {text}/>")).map_err(dom::error)?;
+                // Copy before converting value: name and value may alias the
+                // same shared KS string. Do not nest its read locks.
+                let name = name.to_string();
+                match name.as_str() {
+                    "SelectionLanguage" if matches!(value, Value::String(s) if *s.borrow() == "XPath") => {}
+                    "SelectionNamespaces" => {
+                        let text = properties::text(value)?;
+                        // MSXML retains the supplied text even on failure and
+                        // clears the old prefix bindings before parsing it.
                         if let XmlObject::Document(d) = &mut *object.borrow_mut() {
                             d.namespaces = text;
+                            d.namespace_bindings.clear();
+                            d.namespace_bindings = properties::namespaces(&d.namespaces)?;
                         }
                     }
-                    "validateonparse" => {
-                        set_property_inner(&object, "validateOnParse", value.clone())?
+                    "ProhibitDTD" => {
+                        let enabled = properties::boolean(value)?;
+                        if let XmlObject::Document(d) = &mut *object.borrow_mut() { d.prohibit_dtd = enabled; }
                     }
-                    "resolveexternals" => {
-                        set_property_inner(&object, "resolveExternals", value.clone())?
-                    }
-                    "prohibitdtd" if value.truth() => {}
-                    "allowdocumentfunction" => {
+                    "AllowDocumentFunction" => {
+                        let enabled = properties::boolean(value)?;
                         if let XmlObject::Document(d) = &mut *object.borrow_mut() {
-                            d.allow_document_function = value.truth();
+                            d.allow_document_function = enabled;
                         }
                     }
-                    "allowxsltscript" if !value.truth() => {}
+                    "AllowXsltScript" => {
+                        let enabled = properties::boolean(value)?;
+                        if let XmlObject::Document(d) = &mut *object.borrow_mut() { d.allow_xslt_script = enabled; }
+                    }
                     _ => {
                         return Err(dom::error(format!(
                             "MSXML setProperty {name} is not supported"
@@ -906,20 +953,24 @@ impl Runtime<'_> {
                 }
                 Ok(Value::Null)
             }
-            ("getProperty", [Value::String(name)]) => match name.to_ascii_lowercase().as_str() {
-                "selectionlanguage" => Ok(Value::String("XPath".into())),
-                "selectionnamespaces" => match &*object.borrow() {
+            ("getProperty", [Value::String(name)]) => match name.to_string().as_str() {
+                "SelectionLanguage" => Ok(Value::String("XPath".into())),
+                "SelectionNamespaces" => match &*object.borrow() {
                     XmlObject::Document(d) => Ok(Value::String(d.namespaces.clone().into())),
                     _ => Err(dom::error("Document expected")),
                 },
-                "validateonparse" => member_inner(&object, "validateOnParse"),
-                "resolveexternals" => member_inner(&object, "resolveExternals"),
-                "prohibitdtd" => Ok(Value::Bool(true)),
-                "allowdocumentfunction" => match &*object.borrow() {
+                "ProhibitDTD" => match &*object.borrow() {
+                    XmlObject::Document(d) => Ok(Value::Bool(d.prohibit_dtd)),
+                    _ => Err(dom::error("Document expected")),
+                },
+                "AllowDocumentFunction" => match &*object.borrow() {
                     XmlObject::Document(d) => Ok(Value::Bool(d.allow_document_function)),
                     _ => Err(dom::error("Document expected")),
                 },
-                "allowxsltscript" => Ok(Value::Bool(false)),
+                "AllowXsltScript" => match &*object.borrow() {
+                    XmlObject::Document(d) => Ok(Value::Bool(d.allow_xslt_script)),
+                    _ => Err(dom::error("Document expected")),
+                },
                 _ => Err(dom::error(format!(
                     "MSXML getProperty {name} is not supported"
                 ))),

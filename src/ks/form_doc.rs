@@ -397,7 +397,7 @@ impl Runtime<'_> {
                     let html = self.rich_html_with_writer(&values[0], Some(&writer))?;
                     let target = writer.borrow().get("\0field").cloned();
                     if let Some(stream) = target {
-                        let print = self.member(stream.clone(), "Print".into())?;
+                        let print = self.member_for_call(stream.clone(), "Print".into())?;
                         self.call_host(
                             print,
                             vec![Value::String(html.into())],
@@ -778,7 +778,7 @@ impl Runtime<'_> {
                 for part in parts {
                     let m = part.borrow().clone();
                     if let Some(Value::String(html)) = m.get("\0html") {
-                        out.push_str(html);
+                        out.push_str(&html.borrow());
                     } else if let Some(Value::List(list)) = m.get("List") {
                         out.push_str(&self.form_list_html_at(&list.borrow(), writer, list_index)?);
                         list_index += 1;

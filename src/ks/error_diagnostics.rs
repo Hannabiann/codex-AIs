@@ -77,9 +77,12 @@ fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'stati
         Value::Number(_) => ("number", v.text()),
         Value::Scalar(v) => (v.kind(), v.text()),
         Value::Decimal(v) => ("LongDouble", v.text()),
-        Value::String(s) => ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
-            "[hidden]".into()
-        } else { atom(s) }),
+        Value::String(s) => {
+            let s = s.borrow();
+            ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
+                "[hidden]".into()
+            } else { atom(&s) })
+        },
         Value::ScriptException(s) | Value::ApiException(_, s) => ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
             "[hidden]".into()
         } else { atom(s) }),
@@ -124,7 +127,7 @@ fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'stati
 fn function_name(f: &Function) -> String {
     if let Some(name) = &f.name { return atom(name); }
     f.properties.try_borrow().ok().and_then(|p| match p.get("\0name") {
-        Some(Value::String(s)) => Some(atom(s)), _ => None,
+        Some(Value::String(s)) => Some(atom(&s.borrow())), _ => None,
     }).unwrap_or_else(|| "anonymous".into())
 }
 fn table(out: &mut String, name: &str, scope: &Object) {
@@ -283,7 +286,7 @@ impl Runtime<'_> {
         if let Some(report) = &mut self.diagnostics.fault {
             let out = Rc::make_mut(report);
             let _ = writeln!(out, "\nFailing host function: {}\nArguments:", atom(label));
-            let sensitive = values.iter().any(|v| matches!(v, Value::String(s) if secret(s)));
+            let sensitive = values.iter().any(|v| matches!(v, Value::String(s) if secret(&s.borrow())));
             for (i, v) in values.iter().enumerate().take(128) {
                 let (kind, text) = value(v, if sensitive { "secret" } else { label }, 0, &mut vec![]);
                 let _ = writeln!(out, "{i}\t{kind}\t{text}");

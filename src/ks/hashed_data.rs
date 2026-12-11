@@ -54,7 +54,7 @@ fn hex(bytes: &[u8]) -> String {
 // String, Bool and undefined conversions are verified separately.
 fn automation_text(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::String(s) => Cow::Borrowed(s),
+        Value::String(s) => Cow::Owned(s.to_string()),
         Value::Null | Value::Number(Number::Real(_)) => Cow::Borrowed(""),
         _ => Cow::Owned(value.text()),
     }
@@ -64,7 +64,7 @@ fn automation_i32(value: &Value) -> Result<i32, Fault> {
         Value::Number(Number::Integer(n)) => i32::try_from(*n).map_err(|_| error("integer overflow")),
         Value::Number(Number::Real(_)) | Value::Null => Ok(0),
         Value::Bool(v) => Ok(if *v { -1 } else { 0 }),
-        Value::String(s) => s.trim().parse().map_err(|_| error("integer value required")),
+        Value::String(s) => s.borrow().trim().parse().map_err(|_| error("integer value required")),
         _ => Err(error("integer value required")),
     }
 }

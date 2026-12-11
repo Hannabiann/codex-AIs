@@ -290,7 +290,7 @@ impl Runtime<'_> {
         let [Value::String(script), Value::String(time)] = args else {
             return Err("Directory At expects script and time".into());
         };
-        let Some(when) = super::super::scheduler::parse_time(time) else {
+        let Some(when) = super::super::scheduler::parse_time(&time.borrow()) else {
             return Ok(Value::Bool(false));
         };
         let path = o

@@ -65,6 +65,7 @@ impl Runtime<'_> {
         let [Value::String(stem), Value::ReadStream(input)] = values else {
             return Err("BRAS export expects a filename stem and XML stream".into());
         };
+        let stem = stem.to_string();
         if stem.is_empty()
             || stem.len() > 180
             || !stem
@@ -114,7 +115,7 @@ impl Runtime<'_> {
         let bytes = compressed.finish().map_err(|e| e.to_string())?;
         for dir in destinations {
             crate::execution::check()?;
-            publish(&dir, stem, &bytes)?;
+            publish(&dir, &stem, &bytes)?;
         }
         let end = input.borrow().data.len();
         input.borrow_mut().position = end;

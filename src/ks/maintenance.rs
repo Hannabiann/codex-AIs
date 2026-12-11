@@ -216,11 +216,11 @@ impl Runtime<'_> {
         let [Value::String(name), Value::String(temp)] = args else {
             return Err("Выберите ZIP с файлами .kod".into());
         };
-        let mut name = super::super::path::script_path(name).replace('\\', "/");
+        let mut name = super::super::path::script_path(&name.borrow()).replace('\\', "/");
         // CMultiFileClassifier submits the staging token returned by
         // savetempfile, not the client filename or an absolute server path.
         if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
-            let staged = format!("{}/{}", temp.trim_end_matches(['/', '\\']), name);
+            let staged = format!("{}/{}", temp.borrow().trim_end_matches(['/', '\\']), name);
             let directory = self
                 .attachment_destination(&staged)?
                 .ok_or("Неизвестный каталог временной загрузки")?;

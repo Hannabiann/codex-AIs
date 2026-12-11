@@ -101,7 +101,7 @@ impl Runtime<'_> {
             result = encoder.finish().map_err(|e| e.to_string())?;
         }
         let stream = InputStream::value(&result);
-        let copy = self.member(stream.clone(), "copyTo".into())?;
+        let copy = self.member_for_call(stream.clone(), "copyTo".into())?;
         self.call_host(
             copy,
             vec![output.clone()],
@@ -110,7 +110,7 @@ impl Runtime<'_> {
         )?;
         if let Some(diagnostic) = diagnostic {
             let stream = InputStream::value(diagnostic.as_bytes());
-            let copy = self.member(stream.clone(), "copyTo".into())?;
+            let copy = self.member_for_call(stream.clone(), "copyTo".into())?;
             self.call_host(
                 copy,
                 vec![errors.clone()],

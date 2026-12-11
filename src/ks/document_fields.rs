@@ -138,7 +138,7 @@ impl Runtime<'_> {
         if self.document_write_allowed
             && self.path.trim_end_matches('/') == "/99"
             && area == 7341
-            && matches!(key, Value::String(s) if **s==*"Наим.классиф.")
+            && matches!(key, Value::String(s) if *s.borrow().as_str()==*"Наим.классиф.")
         {
             if let Some(host) = &self.dbhost {
                 let schema = host.borrow().shared_schema(scope)?;
@@ -168,7 +168,7 @@ impl Runtime<'_> {
         }
         if let Value::String(name) = key {
             // String arguments are names, including digit-only strings.
-            if *self.member(field.clone(), "Name".into())?.text() != **name {
+            if *self.member(field.clone(), "Name".into())?.text() != *name.borrow().as_str() {
                 return Ok(None);
             }
         }

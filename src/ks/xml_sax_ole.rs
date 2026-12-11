@@ -144,7 +144,7 @@ pub(super) fn set(h: &Handle, key: &str, value: Value) -> Result<(), Fault> {
                 Some(other)
             }
             Value::Null => None,
-            Value::String(s) if key == "output" && s.is_empty() => None,
+            Value::String(s) if key == "output" && s.borrow().is_empty() => None,
             _ => {
                 return Err(invalid(
                     "SAX output requires an empty string or XML DOM; handler requires a writer",
@@ -544,7 +544,7 @@ fn parse_input(
             .map_err(invalid);
     }
     match value {
-        Value::String(s) => dom::Tree::parse(s, true).map_err(invalid),
+        Value::String(s) => dom::Tree::parse(&s.borrow(), true).map_err(invalid),
         Value::Xml(h) => {
             let _guard = dom::read_guard();
             let n = dom::context(h).ok_or_else(|| invalid("SAX parse requires XML text or DOM"))?;

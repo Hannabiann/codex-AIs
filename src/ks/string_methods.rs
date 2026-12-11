@@ -5,7 +5,7 @@ use std::borrow::Cow;
 pub(super) fn argument(value: Option<&Value>) -> Result<Cow<'_, str>, Fault> {
     match value {
         None | Some(Value::Null) => Ok(Cow::Borrowed("")),
-        Some(Value::String(s)) => Ok(Cow::Borrowed(s)),
+        Some(Value::String(s)) => Ok(Cow::Owned(s.to_string())),
         Some(value) if class::name(value).is_some() => Ok(Cow::Owned(value.text())),
         Some(
             Value::Object(_)

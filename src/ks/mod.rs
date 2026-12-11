@@ -9,6 +9,7 @@ pub(crate) mod portable_binding;
 
 pub mod host;
 pub(crate) mod shared_cell;
+mod ks_string;
 pub mod scheduler;
 
 pub mod date;

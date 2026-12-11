@@ -107,7 +107,7 @@ impl Runtime<'_> {
     }
     pub(super) fn list_area(&self, value: &Value, scope: u32) -> Result<u16, Fault> {
         let area = match value {
-            Value::String(name) if !name.is_empty() && name.parse::<f64>().is_err() => {
+            Value::String(name) if { let name = name.borrow(); !name.is_empty() && name.parse::<f64>().is_err() } => {
                 let structure = self.member(self.database_for(scope)?, "Struct".into())?;
                 let definition = self.member(structure, name.to_string())?;
                 if matches!(definition, Value::Null) {
@@ -334,7 +334,7 @@ impl Runtime<'_> {
             return Ok(Value::Null);
         };
         let field = match &values[0] {
-            Value::String(name) => area.fields.values().find(|f| *f.name == **name),
+            Value::String(name) => area.fields.values().find(|f| *f.name == *name.borrow().as_str()),
             v => area.fields.get(&(v.number()? as u16)),
         }
         .ok_or("List field absent")?;

@@ -226,7 +226,7 @@ fn kind(value: &Value) -> Option<&'static str> {
         | Value::LogFile(_)
         | Value::HttpOutput => "Stream",
         Value::Application(_) => "Application",
-        Value::ReadOnlyObject(o) if matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if &**n=="Request") => {
+        Value::ReadOnlyObject(o) if matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if &*n.borrow().as_str()=="Request") => {
             "Request"
         }
         Value::Native(n) if n == "Application" => "Application",
@@ -257,6 +257,7 @@ fn builtin(base: &Value, key: &str) -> bool {
     }
     match base {
         Value::String(_) => key == "length",
+        Value::Date(_) => super::super::date::method(key),
         Value::Array(_) | Value::Arguments(_) => key == "length" || key.parse::<usize>().is_ok(),
         Value::Number(_) | Value::Scalar(_) if kind(base) == Some("number") => true,
         Value::Document(..) | Value::EditDocument(_) | Value::TempDocument(_) => {

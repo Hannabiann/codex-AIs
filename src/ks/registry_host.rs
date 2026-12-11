@@ -20,9 +20,9 @@ impl Key {
     }
 }
 
-pub(super) fn string_argument(values: &[Value]) -> Result<Option<&str>, Fault> {
+pub(super) fn string_argument(values: &[Value]) -> Result<Option<String>, Fault> {
     match values.first() {
-        Some(Value::String(s)) => Ok(Some(s)),
+        Some(Value::String(s)) => Ok(Some(s.to_string())),
         None | Some(Value::Null | Value::Bool(_) | Value::Number(_)) => Ok(None),
         // Native reads an invalid string pointer for some object arguments.
         // Keep a catchable error instead of reproducing memory corruption.
