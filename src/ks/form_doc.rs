@@ -1005,16 +1005,6 @@ impl Runtime<'_> {
         let present = !result.is_empty();
         Ok((result.join(", "), present))
     }
-    fn expand_form(
-        &mut self,
-        oid: u32,
-        scope: u32,
-        source: &str,
-        depth: usize,
-    ) -> Result<String, Fault> {
-        self.render_parts(oid, scope, &template(source, false)?, depth, None, &mut None)
-            .map(|p| p.0)
-    }
     fn render_parts(
         &mut self,
         oid: u32,

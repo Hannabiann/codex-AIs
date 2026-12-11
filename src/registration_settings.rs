@@ -10,41 +10,6 @@ fn token() -> Result<&'static str, String> {
         .map_err(Clone::clone)
 }
 
-pub(crate) fn controls(html: String) -> Result<String, String> {
-    let field = |name| {
-        let pattern = format!("name=\"{name}\" value=\"");
-        let (_, tail) = html.split_once(&pattern)?;
-        let (value, _) = tail.split_once('"')?;
-        value.parse::<u32>().ok()
-    };
-    let (Some(case), Some(incoming)) = (field("regdoc_numberdelo"), field("regdoc_numbervhod"))
-    else {
-        return Ok(html);
-    };
-    let start = html.find("name=\"regdoc_numbervhod\"").unwrap();
-    let end = start
-        + html[start..]
-            .find('>')
-            .ok_or("incomplete registration field")?
-        + 1;
-    let form_end = end
-        + html[end..]
-            .find("</form>")
-            .ok_or("registration form missing its end")?
-        + "</form>".len();
-    // The all-settings page includes hundreds of unrelated and repeated
-    // controls. Submit just the two edited numbers and their original values.
-    let form = format!(
-        "<form id='codex_numbers' method='post' action='/20a?saveRegistrationNumbers'><input type=hidden name=regdoc_numberdelo><input type=hidden name=regdoc_numbervhod><input type=hidden name=codex_previous_case value='{case}'><input type=hidden name=codex_previous_incoming value='{incoming}'><input type=hidden name=codex_counter_token value='{}'></form>",
-        token()?
-    );
-    let button = r#"<button type="button" onclick="var f=document.getElementById('codex_numbers');f.regdoc_numberdelo.value=this.form.regdoc_numberdelo.value;f.regdoc_numbervhod.value=this.form.regdoc_numbervhod.value;f.submit()">Сохранить только номера</button>"#;
-    let mut html = html;
-    html.insert_str(form_end, &form);
-    html.insert_str(end, button);
-    Ok(html)
-}
-
 pub(super) fn save(
     engine: &Db4Engine,
     request: &RequestContext,

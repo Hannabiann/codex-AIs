@@ -68,7 +68,7 @@ impl Reachable {
                 }
                 Value::WritableField(f) => self.scope(f.doc.borrow().scope, runtime),
                 Value::List(l) | Value::ListMethod(l, _) => self.scope(l.borrow().scope, runtime),
-                Value::FormTab(t) | Value::FormTabMethod(t, _) => self.scope(t.scope, runtime),
+                Value::FormTab(t) | Value::FormTabMethod(t) => self.scope(t.scope, runtime),
                 Value::Host(h) | Value::HostMethod(h, _) => {
                     if let Some(s) = h.database_scope() {
                         self.scope(s, runtime);
@@ -121,7 +121,7 @@ impl Reachable {
                 | Value::FilePath(_)
                 | Value::PathMethod(_, _)
                 | Value::TextField(_)
-                | Value::FieldMethod(_, _)
+                | Value::FieldMethod(_)
                 | Value::TextStream(_)
                 | Value::RichStream(_)
                 | Value::StreamMethod(_, _)

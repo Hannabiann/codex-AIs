@@ -28,7 +28,6 @@ pub fn decode(bytes: &[u8]) -> String {
 #[derive(Debug, Clone)]
 pub struct Location {
     pub volume: usize,
-    pub offset: u64,
     pub oid: u32,
 }
 #[derive(Debug, Clone, Default)]
@@ -223,7 +222,6 @@ fn catalog_from_reader(
         }
         let loc = Location {
             volume: v,
-            offset: off,
             oid: entry.oid,
         };
         result.oids.insert(entry.oid, Some(loc.clone()));
@@ -507,47 +505,6 @@ impl Db4Engine {
             .volume_id(&dir.mapped_to)?
             .ok_or("mapped volume missing")?;
         self.cached_schema(v).map(|schema| (*schema).clone())
-    }
-    pub fn execute_attr(&self, dir: &VirtualDir, oid: u32, name: &str) -> Result<u16, String> {
-        for volume in std::iter::once(&dir.mapped_to).chain(dir.bases.iter()) {
-            let Some(v) = self.volume_id(volume)? else {
-                continue;
-            };
-            if let Some(rec) = self.read_oid(oid, volume)? {
-                let schema = self.cached_schema(v)?;
-                return schema
-                    .areas
-                    .get(&rec.area)
-                    .and_then(|a| a.fields.values().find(|f| f.name == name))
-                    .map(|f| f.id)
-                    .ok_or_else(|| format!("Document({oid}): unknown attribute {name}"));
-            }
-        }
-        Err(format!("Document({oid}) not found"))
-    }
-    pub fn query_scripts(&self, dir: &VirtualDir, sql: &str) -> Result<Vec<u32>, String> {
-        let q = crate::ks::host::script_query(sql)?;
-        let mut result = Vec::new();
-        for volume in std::iter::once(&dir.mapped_to).chain(dir.bases.iter()) {
-            let Some(v) = self.volume_id(volume)? else {
-                continue;
-            };
-            let schema = self.cached_schema(v)?;
-            let Some(area) = schema.area(&q.area) else {
-                continue;
-            };
-            q.fields(area)?;
-            let candidates = self.predicate_candidates(v, area, &q.predicate.bind(area)?)?;
-            for oid in candidates {
-                if !result.contains(&oid) {
-                    result.push(oid);
-                }
-            }
-            if result.len() > 10000 {
-                return Err("SQL row limit".into());
-            }
-        }
-        Ok(result)
     }
     pub fn query_indexed(
         &self,
@@ -1235,14 +1192,6 @@ impl Db4Engine {
         for volume in std::iter::once(&dir.mapped_to).chain(dir.bases.iter()) {
             if let Some(record) = self.read_oid(oid, volume)? {
                 return Ok(Some(record));
-            }
-        }
-        Ok(None)
-    }
-    pub fn object_for_dir(&self, dir: &VirtualDir, name: &str) -> Result<Option<Record>, String> {
-        for volume in std::iter::once(&dir.mapped_to).chain(dir.bases.iter()) {
-            if let Some(r) = self.named(volume, name)? {
-                return Ok(Some(r));
             }
         }
         Ok(None)

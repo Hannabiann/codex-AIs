@@ -211,9 +211,9 @@ pub(super) struct Tree {
     pub(super) dtd_resources: BTreeMap<String, String>,
 }
 #[derive(Clone)]
-pub(super) struct Node {
+pub(in crate::ks::runtime) struct Node {
     pub owner: Handle,
-    pub tree: TreeHandle,
+    pub(super) tree: TreeHandle,
     pub id: NodeId,
 }
 pub(super) enum Selection {
@@ -222,7 +222,7 @@ pub(super) enum Selection {
     Declarations(NodeId, usize),
     Fixed(Vec<NodeId>),
 }
-pub(super) struct Nodes {
+pub(in crate::ks::runtime) struct Nodes {
     selection: Collection,
     cursor: usize,
 }

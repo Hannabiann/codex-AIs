@@ -886,7 +886,7 @@ impl Mutation {
         let Some((local, id)) = link(object) else {
             return Ok(Self { link: None, key: None });
         };
-        let mut lock = super::super::mutex::NamedMutex::new(&format!(
+        let lock = super::super::mutex::NamedMutex::new(&format!(
             "codex-KS-object:{}:{id}",
             local.graph.serial
         ))?;

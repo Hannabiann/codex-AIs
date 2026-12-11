@@ -17,7 +17,6 @@ struct View {
     root: String,
     epoch: u64,
     generations: BTreeMap<String, u64>,
-    sizes: BTreeMap<String, u64>,
     pins: Mutex<BTreeMap<String, Pin>>,
 }
 impl View {
@@ -58,7 +57,6 @@ impl Guard {
             root: format!("{}/", path_key(&root).trim_end_matches('/')),
             epoch: EPOCH.load(Ordering::Acquire),
             generations: state.generations.clone(),
-            sizes: state.sizes.clone(),
             pins: Mutex::new(BTreeMap::new()),
         });
         drop(state);
@@ -118,24 +116,6 @@ pub(crate) fn generation(path: &Path) -> Option<u64> {
         let key = path_key(path);
         v.contains(&key)
             .then(|| v.generations.get(&key).copied().unwrap_or(0))
-    })
-}
-pub(crate) fn committed_size(path: &Path) -> Option<Option<u64>> {
-    CURRENT.with(|s| {
-        let s = s.borrow();
-        let v = s.as_ref()?;
-        let key = path_key(path);
-        if !v.contains(&key) {
-            return None;
-        }
-        let size = v
-            .pins
-            .lock()
-            .ok()?
-            .get(&key)
-            .map(|p| p.size)
-            .or_else(|| v.sizes.get(&key).copied());
-        Some(size)
     })
 }
 pub(super) fn writable() -> Result<(), String> {
