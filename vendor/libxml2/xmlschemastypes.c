@@ -1882,6 +1882,9 @@ xmlSchemaValidateDates (xmlSchemaValType type,
             cur = rewnd;
         }
 
+        /* XML Schema 1.0's original gMonth spelling used a trailing "--".
+         * MSXML accepts it alongside the later erratum spelling. */
+        if (cur[0] == '-' && cur[1] == '-') cur += 2;
 	RETURN_TYPE_IF_VALID(XML_SCHEMAS_GMONTH);
 
 	goto error;
@@ -3343,7 +3346,7 @@ xmlSchemaValAtomicType(xmlSchemaTypePtr type, const xmlChar * value,
                     int decc;
 
                     decc = _xmlSchemaBase64Decode(*cur);
-                    if (decc < 0) ;
+                    if (decc < 0) { if (!IS_BLANK_CH(*cur)) goto return1; }
                     else if (decc < 64)
                         i++;
                     else
@@ -3353,7 +3356,7 @@ xmlSchemaValAtomicType(xmlSchemaTypePtr type, const xmlChar * value,
                     int decc;
 
                     decc = _xmlSchemaBase64Decode(*cur);
-                    if (decc < 0) ;
+                    if (decc < 0) { if (!IS_BLANK_CH(*cur)) goto return1; }
                     else if (decc < 64)
                         goto return1;
                     if (decc == 64)

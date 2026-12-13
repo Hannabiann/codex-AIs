@@ -1,6 +1,6 @@
 //! Read-only view of the active config.db4 Web registry branch.
 use super::{decode, fields::Record};
-use std::collections::{BTreeMap, HashSet};
+use std::{collections::{BTreeMap, HashMap, HashSet}, sync::Arc};
 
 /// Registry strings are stored as consecutive 255-byte attribute-4 chunks.
 /// Unlike an ordinary multivalued document field, QueryValue joins them.
@@ -57,13 +57,16 @@ pub struct Key {
 #[derive(Debug, Clone, Default)]
 pub struct Registry {
     pub root: u32,
-    keys: BTreeMap<u32, Key>,
+    // KS views and clean DB4 transactions share the decoded tree. The first
+    // change in a transaction detaches it from every other view.
+    keys: Arc<BTreeMap<u32, Key>>,
 }
 impl Registry {
     pub(crate) fn contains(&self, id: u32) -> bool { self.keys.contains_key(&id) }
     pub(crate) fn remove_keys(&mut self, ids: &HashSet<u32>) {
-        self.keys.retain(|id, _| !ids.contains(id));
-        for key in self.keys.values_mut() { key.children.retain(|id| !ids.contains(id)); }
+        let keys = Arc::make_mut(&mut self.keys);
+        keys.retain(|id, _| !ids.contains(id));
+        for key in keys.values_mut() { key.children.retain(|id| !ids.contains(id)); }
     }
     pub(crate) fn child(&self, parent:u32, name:&str) -> Result<Option<u32>,String> {
         let mut found=None;
@@ -76,17 +79,18 @@ impl Registry {
     }
     pub(crate) fn insert_key(&mut self,parent:u32,id:u32,name:&str)->Result<(),String>{
         if self.keys.contains_key(&id){return Err("registry key already exists".into());}
-        let children = &mut self.keys.get_mut(&parent).ok_or("registry parent absent")?.children;
+        let keys = Arc::make_mut(&mut self.keys);
+        let children = &mut keys.get_mut(&parent).ok_or("registry parent absent")?.children;
         children.push(id); children.sort_unstable();
-        self.keys.insert(id,Key{name:name.into(),children:Vec::new(),values:Vec::new()});
+        keys.insert(id,Key{name:name.into(),children:Vec::new(),values:Vec::new()});
         Ok(())
     }
     pub(crate) fn remove_value(&mut self,parent:u32,name:&str)->Result<(),String>{
-        self.keys.get_mut(&parent).ok_or("registry parent absent")?.values.retain(|e|e.name.to_lowercase()!=name.to_lowercase()); Ok(())
+        Arc::make_mut(&mut self.keys).get_mut(&parent).ok_or("registry parent absent")?.values.retain(|e|e.name.to_lowercase()!=name.to_lowercase()); Ok(())
     }
     pub(crate) fn insert_value(&mut self,parent:u32,value:Entry)->Result<(),String>{
         self.remove_value(parent,&value.name)?;
-        let key=self.keys.get_mut(&parent).ok_or("registry parent absent")?;
+        let key=Arc::make_mut(&mut self.keys).get_mut(&parent).ok_or("registry parent absent")?;
         key.values.push(value);key.values.sort_by_key(|e|e.oid);Ok(())
     }
     pub fn from_records(records: &[Record], root: u32) -> Result<Self, String> {
@@ -94,10 +98,19 @@ impl Registry {
         // result index zero. DB4 result OIDs are ascending.
         let mut records: Vec<_> = records.iter().collect();
         records.sort_by_key(|r| r.integer(0x400));
-        let mut result = Self {
-            root,
-            ..Default::default()
-        };
+        // Keep the first record for each OID and the stable OID order within
+        // each parent, without rescanning all records for every child key.
+        let mut by_oid = HashMap::with_capacity(records.len());
+        let mut children: HashMap<u32, Vec<&Record>> = HashMap::new();
+        for record in records {
+            if let Some(oid) = record.integer(0x400) {
+                by_oid.entry(oid).or_insert(record);
+            }
+            if let Some(parent) = record.integer(3) {
+                children.entry(parent).or_default().push(record);
+            }
+        }
+        let mut keys = BTreeMap::new();
         let mut pending = vec![root];
         let mut seen = HashSet::new();
         while let Some(id) = pending.pop() {
@@ -107,10 +120,7 @@ impl Registry {
             if seen.len() > 10000 {
                 return Err("registry key limit".into());
             }
-            let source = records
-                .iter()
-                .find(|r| r.integer(0x400) == Some(id))
-                .ok_or("registry key absent")?;
+            let source = by_oid.get(&id).ok_or("registry key absent")?;
             let name = source
                 .string(1)
                 .map(decode)
@@ -120,7 +130,7 @@ impl Registry {
                 children: Vec::new(),
                 values: Vec::new(),
             };
-            for r in records.iter().filter(|r| r.integer(3) == Some(id)) {
+            for r in children.remove(&id).unwrap_or_default() {
                 let name = r
                     .string(1)
                     .map(decode)
@@ -142,9 +152,9 @@ impl Registry {
                     pending.push(child);
                 }
             }
-            result.keys.insert(id, key);
+            keys.insert(id, key);
         }
-        Ok(result)
+        Ok(Self { root, keys: Arc::new(keys) })
     }
     pub fn key(&self, id: u32) -> Result<&Key, String> {
         self.keys

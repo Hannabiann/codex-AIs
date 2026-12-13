@@ -98,6 +98,7 @@ static void debug_step(xmlNodePtr cur, xmlNodePtr node, xsltTemplatePtr templ,
 static int add_call(xsltTemplatePtr templ, xmlNodePtr node) { (void)templ; (void)node; return 0; }
 static void drop_call(void) {}
 #include "script.c"
+#include "schema.c"
 void cx_initialize(void) {
     struct { xsltHandleDebuggerCallback handler; xsltAddCallCallback add; xsltDropCallCallback drop; }
         callbacks = {debug_step,add_call,drop_call};

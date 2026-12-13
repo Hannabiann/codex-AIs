@@ -12,6 +12,7 @@ const KINDS: &[&str] = &[
     "Boolean",
     "Object",
     "Array",
+    "OLEarray",
     "Date",
     "LongDouble",
     "Document",
@@ -117,7 +118,7 @@ impl State {
         *self.cache.borrow_mut() = Cache { revision, fields };
         Ok(())
     }
-    fn class(&self, kind: &str) -> Option<Value> {
+    pub(super) fn class(&self, kind: &str) -> Option<Value> {
         self.root.borrow().get(kind).cloned()
     }
     pub(super) fn member(&self, base: &Value, key: &str) -> Result<Option<Value>, Fault> {
@@ -256,6 +257,7 @@ fn builtin(base: &Value, key: &str) -> bool {
         return true;
     }
     match base {
+        Value::OleArray(_) => key.parse::<u32>().is_ok(),
         Value::String(_) => key == "length",
         Value::Date(_) => super::super::date::method(key),
         Value::Array(_) | Value::Arguments(_) => key == "length" || key.parse::<usize>().is_ok(),

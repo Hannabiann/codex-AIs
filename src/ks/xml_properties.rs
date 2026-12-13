@@ -18,6 +18,9 @@ pub(super) fn dispatch_name(name: &str) -> &str {
         "parseError",
         "schemas",
         "validateOnParse",
+        "validateOnLoad",
+        "getSchema",
+        "targetNamespace",
         "async",
         "resolveExternals",
         "readyState",
@@ -177,8 +180,26 @@ pub(super) fn text(value: &Value) -> Result<String, Fault> {
 // Node values pass through the native Automation VARIANT conversion, not the
 // KS string conversion. In particular VARIANT_BOOL is -1/0, and a KS real or
 // ordinary object is supplied as an empty Automation value by kodweb.
+#[path = "xml_codepage.rs"]
+mod codepage;
+pub(super) fn ks_text(text: String) -> String {
+    // XML retains Unicode. The native Automation bridge exposes BSTR values
+    // as KS strings in the legacy code page, replacing unmappable characters.
+    // Narrow only at the property boundary, never the stored XML tree.
+    if !encoding_rs::WINDOWS_1251.encode(&text).2 { return text; }
+    let mut result = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let mut buffer = [0; 4];
+        if encoding_rs::WINDOWS_1251.encode(ch.encode_utf8(&mut buffer)).2 {
+            let mut units = [0; 2];
+            for unit in ch.encode_utf16(&mut units) { result.push(codepage::best_fit(*unit)); }
+        } else { result.push(ch); }
+    }
+    result
+}
 pub(super) fn node_text(value: &Value, variant: bool) -> Result<String, Fault> {
     match value {
+        Value::OleArray(array) => ole_array::text(&ole_array::bytes(array)?),
         Value::String(s) => Ok(s.to_string()),
         Value::Number(Number::Integer(_)) => Ok(value.text()),
         Value::Bool(v) => Ok(if *v { "-1" } else { "0" }.into()),

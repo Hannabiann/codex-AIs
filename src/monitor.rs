@@ -69,6 +69,7 @@ struct Inner {
 }
 pub struct Monitor {
     inner: Mutex<Inner>,
+    profile: bool,
     resources: crate::resource_monitor::Resources,
     settings: crate::settings::Settings,
     workers: crate::worker_config::Selection,
@@ -142,6 +143,7 @@ impl Monitor {
     ) -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
+            profile: std::env::var_os("KODEKS_PROFILE").is_some_and(|s| s == "1"),
             resources: crate::resource_monitor::Resources::default(),
             settings,
             workers,
@@ -264,12 +266,19 @@ impl Monitor {
         }
     }
     pub fn state(&self, id: u64, state: State) {
+        let mut sample = None;
         if let Some(e) = self.inner.lock().unwrap().active.get_mut(&id) {
             e.state = if e.disconnected && matches!(state, State::Running | State::Retrying) {
                 State::Cancelling
             } else {
                 state
             };
+            if self.profile && matches!(state, State::Admission | State::Queued | State::Running | State::Writing) {
+                sample = Some((e.group, e.tick.elapsed().as_micros()));
+            }
+        }
+        if let Some((group, us)) = sample {
+            eprintln!("HTTP profile: id={id} group={group} state={state:?} elapsed_us={us}");
         }
     }
     pub fn retry(&self, id: u64, attempt: u32) {

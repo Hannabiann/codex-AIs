@@ -121,7 +121,6 @@
 | windows_x86_64_gnu | 0.52.6 | MIT OR Apache-2.0 | [Тексты](docs/licenses/windows_x86_64_gnu-0.52.6/) |
 | windows_x86_64_gnullvm | 0.52.6 | MIT OR Apache-2.0 | [Тексты](docs/licenses/windows_x86_64_gnullvm-0.52.6/) |
 | windows_x86_64_msvc | 0.52.6 | MIT OR Apache-2.0 | [Тексты](docs/licenses/windows_x86_64_msvc-0.52.6/) |
-| xmlschema | 0.0.14 | MIT OR Apache-2.0 | [Тексты](docs/licenses/xmlschema-0.0.14/) |
 | zeroize | 1.9.2 | Apache-2.0 OR MIT | [Тексты](docs/licenses/zeroize-1.9.2/) |
 | zeroize_derive | 1.5.0 | Apache-2.0 OR MIT | [Тексты](docs/licenses/zeroize_derive-1.5.0/) |
 | zip | 9.8.2 | MIT | [Тексты](docs/licenses/zip-9.8.2/) |

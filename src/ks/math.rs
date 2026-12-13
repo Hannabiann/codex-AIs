@@ -1,8 +1,10 @@
 //! Math host operations of the KS VM (not JavaScript Math).
 use super::{Fault, Number, Value};
 
+// ABI values verified against KS Math. Full-precision Rust constants change
+// script comparisons and computed values (including the reciprocal).
+#[expect(clippy::approx_constant, reason = "match kodweb's decimal Math constants")]
 pub(super) fn property(key: &str) -> Value {
-    // Native constants include deliberately limited decimal precision.
     let value = match key {
         "PI" => 3.14159265359,
         "E" => std::f64::consts::E,

@@ -1004,6 +1004,10 @@ struct _xmlSchemaValidCtxt {
     /* Locator for error reporting in streaming mode */
     xmlSchemaValidityLocatorFunc locFunc;
     void *locCtxt;
+    /* Keep the xmlSchemaAbstractCtxt-compatible prefix above unchanged. */
+    void (*typeObserver)(void *, xmlNode *, void *, const xmlChar *);
+    void *typeObserverData;
+    int typeObserverSuppress;
 };
 
 typedef struct _xmlSchemaSubstGroup xmlSchemaSubstGroup;
@@ -24081,6 +24085,13 @@ xmlSchemaVCheckCVCSimpleType(xmlSchemaAbstractCtxtPtr actxt,
     /* xmlSchemaWhitespaceValueType ws; */
     xmlChar *normValue = NULL;
 
+    /* MSXML resolves IDREF closure for atomic and list types, but not for
+     * members selected through a union. Keep that distinction observable. */
+    xmlSchemaValidCtxtPtr observerContext =
+        actxt->type == XML_SCHEMA_CTXT_VALIDATOR ? (xmlSchemaValidCtxtPtr)actxt : NULL;
+    int observerSuppression = observerContext ? observerContext->typeObserverSuppress : 0;
+    if (observerContext && WXS_IS_UNION(type)) observerContext->typeObserverSuppress++;
+
 #define NORMALIZE(atype) \
     if ((! isNormalized) && \
     (normalize || (type->flags & XML_SCHEMAS_TYPE_NORMVALUENEEDED))) { \
@@ -24227,6 +24238,12 @@ xmlSchemaVCheckCVCSimpleType(xmlSchemaAbstractCtxtPtr actxt,
 	}
 	else if (fireErrors && (ret > 0))
 	    xmlSchemaSimpleTypeErr(actxt, ret, node, value, type, 1);
+        if (ret == 0 && actxt->type == XML_SCHEMA_CTXT_VALIDATOR) {
+            xmlSchemaValidCtxtPtr valid = (xmlSchemaValidCtxtPtr) actxt;
+            xmlNodePtr instance = node ? node : (valid->inode ? valid->inode->node : NULL);
+            if (instance != NULL && valid->typeObserver != NULL && !valid->typeObserverSuppress)
+                valid->typeObserver(valid->typeObserverData, instance, biType, value);
+        }
     } else if (WXS_IS_LIST(type)) {
 
 	xmlSchemaTypePtr itemType;
@@ -24290,6 +24307,19 @@ xmlSchemaVCheckCVCSimpleType(xmlSchemaAbstractCtxtPtr actxt,
 	    cur = end;
 	} while (*cur != 0);
 	FREE_AND_NULL(tmpValue);
+	if (ret == 0 && len == 0) {
+            xmlSchemaTypePtr base = type;
+            while (base != NULL) {
+                if (base->builtInType == XML_SCHEMAS_NMTOKENS ||
+                    base->builtInType == XML_SCHEMAS_IDREFS ||
+                    base->builtInType == XML_SCHEMAS_ENTITIES) {
+                    ret = XML_SCHEMAV_CVC_MINLENGTH_VALID;
+                    break;
+                }
+                if (base->baseType == base) break;
+                base = base->baseType;
+            }
+        }
 	if ((ret == 0) && (type->flags & XML_SCHEMAS_TYPE_HAS_FACETS)) {
 	    /*
 	    * Apply facets (pattern, enumeration).
@@ -24398,8 +24428,10 @@ xmlSchemaVCheckCVCSimpleType(xmlSchemaAbstractCtxtPtr actxt,
 	    xmlSchemaFreeValue(val);
     } else if (val != NULL)
 	xmlSchemaFreeValue(val);
+    if (observerContext) observerContext->typeObserverSuppress = observerSuppression;
     return (ret);
 internal_error:
+    if (observerContext) observerContext->typeObserverSuppress = observerSuppression;
     if (normValue != NULL)
 	xmlFree(normValue);
     if (val != NULL)
@@ -27739,6 +27771,16 @@ xmlSchemaValidateOneElement(xmlSchemaValidCtxt *ctxt, xmlNode *elem)
  * @returns 0 if the document is schemas valid, a positive error code
  *     number otherwise and -1 in case of internal or API error.
  */
+void
+xmlSchemaSetValidTypeObserver(xmlSchemaValidCtxt *ctxt,
+    void (*observer)(void *, xmlNode *, void *, const xmlChar *), void *data)
+{
+    if (ctxt != NULL) {
+        ctxt->typeObserver = observer;
+        ctxt->typeObserverData = data;
+    }
+}
+
 int
 xmlSchemaValidateDoc(xmlSchemaValidCtxt *ctxt, xmlDoc *doc)
 {

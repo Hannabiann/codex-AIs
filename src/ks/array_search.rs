@@ -1,5 +1,5 @@
 //! Scalar Array.search used by the original mp_addArray helper.
-use super::{array_index, Fault, Object, Runtime, Value};
+use super::{array_index, shared_graph, Fault, Object, Runtime, Value};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -22,12 +22,35 @@ fn integer_value(v: &Value) -> Option<i64> {
         _ => None,
     }
 }
+fn position(found: Option<usize>) -> Value {
+    found.map_or(Value::Null, |i| Value::numeric(i as f64))
+}
+fn matches_text(item: &Value, text: &str) -> Result<bool, Fault> {
+    if !search_scalar(item) {
+        return Err(
+            "Array.search string conversion of host/object values is not implemented".into(),
+        );
+    }
+    Ok(item.text() == text)
+}
 fn search_scalar(v: &Value) -> bool {
     // The document's lifecycle does not change its native string conversion.
     // New/draft documents must participate just like mounted documents.
-    matches!(v, Value::Number(_) | Value::Scalar(_) | Value::String(_) | Value::Date(_)
-        | Value::Null | Value::Bool(_) | Value::StoredField(_) | Value::WritableField(_) | Value::Decimal(_)
-        | Value::Document(..) | Value::TempDocument(_) | Value::EditDocument(_))
+    matches!(
+        v,
+        Value::Number(_)
+            | Value::Scalar(_)
+            | Value::String(_)
+            | Value::Date(_)
+            | Value::Null
+            | Value::Bool(_)
+            | Value::StoredField(_)
+            | Value::WritableField(_)
+            | Value::Decimal(_)
+            | Value::Document(..)
+            | Value::TempDocument(_)
+            | Value::EditDocument(_)
+    )
 }
 impl NumericSearchCache {
     pub(super) fn indexed_values(&self) -> usize {
@@ -68,7 +91,15 @@ impl NumericSearchCache {
         self.keys += entry.first.len() - before;
         entry.len += values.len();
     }
-    fn find(&mut self, array: &Object, len: usize, needle: i64) -> Option<Option<usize>> {
+    // None selects the scalar walk. Some(undefined) is a cached miss.
+    fn find(&mut self, array: &Object, len: usize, needle: i64) -> Result<Option<Value>, Fault> {
+        if !(128..=1_000_000).contains(&len) {
+            return Ok(None);
+        }
+        if shared_graph::is_shared(array) {
+            self.invalidate(array);
+            return Ok(None);
+        }
         let id = Rc::as_ptr(array) as usize;
         if let Some(entry) = self.entries.get(&id) {
             if entry.len == len
@@ -77,22 +108,27 @@ impl NumericSearchCache {
                     .upgrade()
                     .is_some_and(|owner| Rc::ptr_eq(&owner, array))
             {
-                return Some(entry.first.get(&needle).copied());
+                return Ok(Some(position(entry.first.get(&needle).copied())));
             }
         }
         self.invalidate(array);
-        if !(128..=1_000_000).contains(&len) {
-            return None;
-        }
         // Only dense, purely numeric arrays qualify. Sparse arrays and native
         // conversions retain the original search path. Cache capacity only
         // controls retention, never the number of values scripts can hold.
         let map = array.borrow();
+        if map.len() <= len {
+            return Ok(None);
+        }
         let mut first = HashMap::new();
         let mut count = 0;
-        for (key, value) in map.iter() {
+        for (slot, (key, value)) in map.iter().enumerate() {
+            if slot & 255 == 0 {
+                crate::execution::check()?;
+            }
             if let Some(i) = array_index(key, len) {
-                let n = integer_value(value)?;
+                let Some(n) = integer_value(value) else {
+                    return Ok(None);
+                };
                 first
                     .entry(n)
                     .and_modify(|old: &mut usize| *old = (*old).min(i))
@@ -101,7 +137,7 @@ impl NumericSearchCache {
             }
         }
         if count != len {
-            return None;
+            return Ok(None);
         }
         if self.entries.len() >= 128 || self.keys + first.len() > 1_000_000 {
             self.clear();
@@ -116,17 +152,19 @@ impl NumericSearchCache {
                 first,
             },
         );
-        Some(result)
+        Ok(Some(position(result)))
     }
 }
 
 impl Runtime<'_> {
-    pub(super) fn array_search(&mut self, array: Object, args: Vec<Value>) -> Result<Value, Fault> {
-        let needle = args.first().ok_or("Array.search requires a value")?;
+    pub(super) fn array_search(&mut self, array: Object, args: &[Value]) -> Result<Value, Fault> {
+        let needle = args
+            .first()
+            .ok_or_else(|| Fault::api(7010, "Unknown method"))?;
         // ScriptArrayObject integer needles compare the integer
         // payload; other needles compare string representations. Extra
         // arguments are ignored by the native one-argument operation.
-        let integer = integer_value(needle).is_some();
+        let integer = integer_value(needle);
         if !search_scalar(needle) {
             return Err("Array.search conversion of this value is not implemented".into());
         }
@@ -136,17 +174,17 @@ impl Runtime<'_> {
         // Inspect existing scalar values directly: no temporary string/index
         // allocation for each visited object. Missing slots are null, so they
         // cannot match a nonzero integer. Keep the lowest canonical index.
-        if let Value::Number(n) = needle {
-            if integer && *n != 0.0 {
-                if let Some(found) = self.numeric_arrays.find(&array, len, n.integer().unwrap()) {
-                    return Ok(found.map_or(Value::Null, |i| Value::numeric(i as f64)));
-                }
+        if let Some(n) = integer {
+            if let Some(result) = self.numeric_arrays.find(&array, len, n)? {
+                return Ok(result);
+            }
+            if n != 0 {
                 let mut first: Option<usize> = None;
                 for (key, value) in map.iter() {
                     self.tick()?;
                     let same = match value {
-                        Value::Number(v) => v.strict_equal(*n),
-                        Value::Bool(v) => u8::from(*v) as f64 == *n,
+                        Value::Number(v) => v.integer() == Some(n),
+                        Value::Bool(v) => i64::from(*v) == n,
                         _ => false,
                     };
                     if same {
@@ -155,24 +193,42 @@ impl Runtime<'_> {
                         }
                     }
                 }
-                return Ok(first.map_or(Value::Null, |i| Value::numeric(i as f64)));
+                return Ok(position(first));
             }
+        }
+        let text = integer.is_none().then(|| needle.text());
+        // A nonempty string can never match a hole. Keep conversion in
+        // index order, even when the keys are OIDs hundreds of millions apart.
+        if let Some(target) = text
+            .as_deref()
+            .filter(|s| !s.is_empty() && len > map.len().saturating_mul(4))
+        {
+            let mut slots = Vec::with_capacity(map.len());
+            for (key, item) in map.iter() {
+                self.tick()?;
+                if let Some(i) = array_index(key, len) {
+                    slots.push((i, item));
+                }
+            }
+            slots.sort_unstable_by_key(|(i, _)| *i);
+            for (i, item) in slots {
+                self.tick()?;
+                if matches_text(item, target)? {
+                    return Ok(position(Some(i)));
+                }
+            }
+            return Ok(Value::Null);
         }
         for i in 0..len {
             self.tick()?;
             let item = map.get(&i.to_string()).unwrap_or(&Value::Null);
-            let found =
-                match (needle, item) {
-                    (Value::Number(a), Value::Number(b)) if integer => a.strict_equal(*b),
-                    (Value::Number(a), Value::Bool(b)) if integer => *a == u8::from(*b) as f64,
-                    (Value::Number(a), Value::Null) if integer => *a == 0.0,
-                    (Value::Number(_), _) if integer => false,
-                    (_, _) if search_scalar(item) => needle.text() == item.text(),
-                    _ => return Err(
-                        "Array.search string conversion of host/object values is not implemented"
-                            .into(),
-                    ),
-                };
+            let found = match (&text, item) {
+                (None, Value::Number(b)) => b.integer() == Some(0),
+                (None, Value::Bool(b)) => !b,
+                (None, Value::Null) => true,
+                (None, _) => false,
+                (Some(s), _) => matches_text(item, s)?,
+            };
             if found {
                 return Ok(Value::numeric(i as f64));
             }

@@ -1,6 +1,6 @@
 # codex-AIs
 
-Текущий выпуск — **0.45.1**: удалён неиспользуемый код, Windows-сборка проходит без предупреждений. Карточки, 56 шаблонов Word и отчёт 1АС проверены на полной копии базы; содержимое контрольных ответов не изменилось.
+В **0.46** ускорены первый вход в систему и подключение Word. Исправлена обработка журнала восстановления DB4. Расширена поддержка [массивов KS](docs/KS_ARRAYS_0.46.md), [типов XML, схем XSD/XDR и массивов Automation](docs/KS_XML_DATATYPES_0.46.md). [Все изменения](CHANGELOG.md).
 
 Названия объектов, ролей и примеры поисковых запросов в описании условны. Результаты замеров относятся к исходным данным и запросам. Для выбора формы используйте её код и адрес.
 
@@ -126,7 +126,7 @@ codex-AIs сохраняет существующие данные и формы
 
 ## Быстрый запуск на Windows
 
-Готовая сборка для **Windows x64**: [скачать codex-AIs.exe версии 0.45.1](https://github.com/Hannabiann/codex-AIs/releases/download/v0.45.1/codex-AIs.exe). Также доступны [ZIP-архив](https://github.com/Hannabiann/codex-AIs/releases/download/v0.45.1/codex-AIs-0.45.1-windows-x86_64.zip) и [страница Releases](https://github.com/Hannabiann/codex-AIs/releases). Rust и средства сборки для запуска не нужны.
+Для **Windows x64** можно [скачать codex-AIs.exe версии 0.46](https://github.com/Hannabiann/codex-AIs/releases/download/v0.46/codex-AIs.exe). Также доступны [ZIP-архив](https://github.com/Hannabiann/codex-AIs/releases/download/v0.46/codex-AIs-0.46-windows-x86_64.zip) и [страница Releases](https://github.com/Hannabiann/codex-AIs/releases). Rust и средства сборки для запуска не нужны.
 
 1. Сделайте независимую копию полного комплекта КОДЕКС, например `C:\kodeks-test`. Скопируйте `codex-AIs.exe` в её корень, рядом с `config.db4` и оригинальными EXE.
 2. Остановите другой сервер, работающий с этим комплектом, дождитесь завершения процесса и освобождения порта 8070. Откройте PowerShell и выполните команды ниже, заменив путь к копии на свой.

@@ -504,15 +504,10 @@ pub(super) fn expand(template: &[u8], values: &BTreeMap<String, String>) -> Resu
                 replace_cell(r, values.get(path).map(String::as_str).unwrap_or(""))?;
                 replacements += 1;
             }
-        } else if r.kind == 0x0d && r.data.len() == 2 {
+        } else if matches!(r.kind, 0x0d | 0x5e) && r.data.len() == 2 {
+            // CALCMODE: automatic. SAVERECALC: recalculate before saving.
             put16(&mut r.data, 0, 1)?;
-        }
-        // automatic calculation
-        else if r.kind == 0x5e && r.data.len() == 2 {
-            put16(&mut r.data, 0, 1)?;
-        }
-        // recalculate before saving
-        else if r.kind == 0x1c1 && r.data.len() == 8 {
+        } else if r.kind == 0x1c1 && r.data.len() == 8 {
             put32(&mut r.data, 4, 0)?;
         }
         // RecalcId engine mismatch

@@ -132,21 +132,9 @@ pub(super) fn pack(access: &Access, oid: u32, extension: &str) -> Result<(), Fau
                     .into(),
             );
         }
-        let files = xml
-            .into_iter()
-            .map(|name| std::fs::read(work.join(&name)).map(|data| (name, data)))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        let bytes = super::pkg::encode(&files)?;
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(work.join(target))
-            .map_err(|e| e.to_string())?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+        return publish_file(&work.join(target), |out| {
+            super::pkg::encode(work, &xml, out)
+        });
     }
     let mut args = vec!["a".into(), "-t7z".into(), "-y".into()];
     if let Some(size) = access.packet_size {
@@ -229,7 +217,8 @@ pub(super) fn unpack(access: &Access, name: &str) -> Result<(), Fault> {
     }
     let path = work.join(name);
     let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 512 * 1024 * 1024 {
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > super::wire::MAX_FILE as u64
+    {
         return Err("Недопустимый файл пакета обмена".into());
     }
     if name.to_ascii_lowercase().ends_with(".pkg") {
@@ -314,21 +303,8 @@ fn validate_xml(data: &[u8]) -> Result<(), Fault> {
     Ok(())
 }
 pub(super) fn deliver(source: &Path, target: &Path) -> Result<(), Fault> {
-    if target.exists() {
-        return Err("Файл доставки уже существует".into());
-    }
-    let temp = target.with_extension(format!(
-        "{}.{}.part",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| -> Result<(), Fault> {
+    publish_file(target, |out| {
         let mut input = File::open(source).map_err(|e| e.to_string())?;
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .map_err(|e| e.to_string())?;
         let mut buffer = [0; 65536];
         loop {
             crate::execution::check()?;
@@ -338,6 +314,30 @@ pub(super) fn deliver(source: &Path, target: &Path) -> Result<(), Fault> {
             }
             out.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
         }
+        Ok(())
+    })
+}
+fn publish_file(
+    target: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), Fault>,
+) -> Result<(), Fault> {
+    if target.exists() {
+        return Err("Файл доставки уже существует".into());
+    }
+    let temp = target.with_extension(format!(
+        "{}.{}.part",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    // Only clean up a temporary file we created ourselves.
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), Fault> {
+        write(&mut out)?;
+        crate::execution::check()?;
         out.sync_all().map_err(|e| e.to_string())?;
         drop(out);
         super::super::bras_export::publish_complete(&temp, target).map_err(|e| e.to_string())?;

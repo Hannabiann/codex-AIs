@@ -16,7 +16,7 @@ use fields::{parse_record, Record};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 const MAX_CANDIDATE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_INDEX_ENTRIES: usize = 50_000;
@@ -53,11 +53,16 @@ struct VolumeIndex {
     stats: ScanStats,
 }
 #[derive(Debug)]
+struct Catalog {
+    generation: u64,
+    index: Arc<VolumeIndex>,
+}
+#[derive(Debug, Clone)]
 pub struct Volume {
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
-    index: OnceLock<Result<Arc<VolumeIndex>, String>>,
+    index: Arc<Mutex<Option<Catalog>>>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigValue {
@@ -73,7 +78,7 @@ pub struct Db4Engine {
     pub mount_report: Vec<String>,
     pub web_config: BTreeMap<String, ConfigValue>,
     pub registry: registry::Registry,
-    scan_lock: Mutex<usize>,
+    cached_entries: Arc<Mutex<usize>>,
     schemas: Mutex<BTreeMap<usize, std::sync::Arc<schema::Schema>>>,
     // At most 64 read-only handles, 64 MiB of MainKey nodes and 64 MiB of
     // index directories. Original and replacement servers must remain
@@ -195,6 +200,9 @@ fn catalog_from_reader(
     );
     // This catalog is shared for the engine lifetime. Never seed it from a
     // deletion's private images; object reads use the transaction-aware reader.
+    let profile = std::env::var_os("KODEKS_PROFILE")
+        .is_some_and(|s| s == "1")
+        .then(std::time::Instant::now);
     let entries = tree.entries(MAX_INDEX_ENTRIES)?;
     let hdr = tree.read(0, 289)?;
     let size = tree.snapshot_size();
@@ -251,6 +259,9 @@ fn catalog_from_reader(
         "MainKey {}: {} decoded records, {} unsupported records",
         volume.name, result.stats.accepted, result.stats.rejected
     );
+    if let Some(started) = profile {
+        eprintln!("MainKey profile: {} load_us={}", volume.name, started.elapsed().as_micros());
+    }
     Ok(result)
 }
 /// Read one explicitly requested OID from one file; never creates a named catalog.
@@ -260,7 +271,7 @@ pub fn read_file_oid(path: &Path, oid: u32) -> Result<Option<Record>, String> {
         path: path.to_owned(),
         name: "requested-volume".into(),
         size,
-        index: OnceLock::new(),
+        index: Default::default(),
     };
     let engine = Db4Engine {
         volumes: vec![volume],
@@ -280,6 +291,21 @@ pub(crate) fn script_volume_path(root: &Path, name: &str) -> std::path::PathBuf 
     root.join(normalized)
 }
 impl Db4Engine {
+    /// Only the configured, identically ordered volumes may share Location
+    /// indices. Each executor owns its readers, dynamic mounts and KS state.
+    pub(crate) fn for_worker(&self) -> Self {
+        Self {
+            volumes: self.volumes.clone(),
+            virtual_dirs: self.virtual_dirs.clone(),
+            mount_report: self.mount_report.clone(),
+            web_config: self.web_config.clone(),
+            registry: self.registry.clone(),
+            cached_entries: self.cached_entries.clone(),
+            queries: self.queries.clone(),
+            ..Self::default()
+        }
+    }
+
     fn cached_schema(&self, volume: usize) -> Result<std::sync::Arc<schema::Schema>, String> {
         let mut schemas = self.schemas.lock().map_err(|_| "schema cache poisoned")?;
         if let Some(schema) = schemas.get(&volume) {
@@ -326,6 +352,7 @@ impl Db4Engine {
         engine.register(&root, &root.join("config.db4"), &mut seen)?;
         let config_v = 0;
         let mut config = Vec::new();
+        let config_generation = writer::committed_generation(&engine.volumes[config_v].path);
         let config_index = indexed_catalog(&engine.volumes[config_v], config_v, |r| {
             config.push(r.clone())
         })?;
@@ -342,14 +369,11 @@ impl Db4Engine {
                 r.area != 621 || r.integer(0x400).is_some_and(|id| value_ids.contains(&id))
             });
         }
-        *engine
-            .scan_lock
-            .get_mut()
-            .map_err(|_| "scan lock poisoned")? = config_index.stats.accepted;
-        engine.volumes[config_v]
-            .index
-            .set(Ok(Arc::new(config_index)))
-            .map_err(|_| "config index already initialized")?;
+        engine.cached_entries = Arc::new(Mutex::new(config_index.stats.accepted));
+        engine.volumes[config_v].index = Arc::new(Mutex::new(Some(Catalog {
+            generation: config_generation,
+            index: Arc::new(config_index),
+        })));
         let web = web_node(&config)?;
         engine.web_config = registry_config(&config, web);
         engine.registry = registry::Registry::from_records(&config, web)?;
@@ -454,7 +478,7 @@ impl Db4Engine {
             path: canonical,
             name,
             size: meta.len(),
-            index: OnceLock::new(),
+            index: Default::default(),
         });
         Ok(())
     }
@@ -467,22 +491,25 @@ impl Db4Engine {
     }
     fn index(&self, v: usize) -> Result<Arc<VolumeIndex>, String> {
         if writer::report::active() { return writer::report::catalog(&self.volumes[v], v); }
-        self.volumes[v]
-            .index
-            .get_or_init(|| {
-                // Single scan in flight; cap the total cached index, not just each file.
-                let mut total = self.scan_lock.lock().map_err(|_| "scan lock poisoned")?;
-                if *total + MAX_INDEX_ENTRIES > MAX_TOTAL_ENTRIES {
-                    return Err("total cached index limit reached".into());
-                }
-                let index = indexed_catalog(&self.volumes[v], v, |_| {})
-                    .map_err(|e| format!("{}: {e}", self.volumes[v].name))?;
-                *total += index.stats.accepted;
-                Ok(Arc::new(index))
-            })
-            .as_ref()
-            .cloned()
-            .map_err(Clone::clone)
+        // Build once per committed generation, without serialising scans of
+        // unrelated catalogues. A failed or cancelled scan is never cached.
+        let volume = &self.volumes[v];
+        let mut slot = crate::execution::lock(&volume.index)?;
+        let generation = writer::committed_generation(&volume.path);
+        if let Some(cached) = slot.as_ref().filter(|c| c.generation == generation) {
+            return Ok(cached.index.clone());
+        }
+        let index = Arc::new(indexed_catalog(volume, v, |_| {})
+            .map_err(|e| format!("{}: {e}", volume.name))?);
+        let mut total = self.cached_entries.lock().map_err(|_| "catalog counter poisoned")?;
+        let previous = slot.as_ref().map_or(0, |c| c.index.stats.accepted);
+        let retained = total.checked_sub(previous).ok_or("invalid catalog accounting")?;
+        if retained + index.stats.accepted > MAX_TOTAL_ENTRIES {
+            return Err("total cached index limit reached".into());
+        }
+        *total = retained + index.stats.accepted;
+        *slot = Some(Catalog { generation, index: index.clone() });
+        Ok(index)
     }
     pub fn resolve_virtual_dir(&self, path: &str) -> Option<&VirtualDir> {
         let request = path_key(path);

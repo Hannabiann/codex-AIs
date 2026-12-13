@@ -204,6 +204,12 @@ XMLPUBFUN void
 XMLPUBFUN int
 	    xmlSchemaValidateDoc	(xmlSchemaValidCtxt *ctxt,
 					 xmlDoc *instance);
+/* Codex-AIs: observe resolved instance types without exposing validator state.
+ * Used for ID/IDREF closure, which this validator does not check itself. */
+XMLPUBFUN void
+            xmlSchemaSetValidTypeObserver(xmlSchemaValidCtxt *ctxt,
+                void (*observer)(void *, xmlNode *, void *, const xmlChar *),
+                void *data);
 XMLPUBFUN int
             xmlSchemaValidateOneElement (xmlSchemaValidCtxt *ctxt,
 			                 xmlNode *elem);

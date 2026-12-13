@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "codex-ais"
-version = "0.45.1"
+version = "0.46.0"
 dependencies = [
  "cmake",
  "crc32fast",
@@ -134,6 +134,7 @@ dependencies = [
  "flate2",
  "gif",
  "gost94",
+ "indexmap",
  "libc",
  "mailparse",
  "md-5",
@@ -147,7 +148,6 @@ dependencies = [
  "sysinfo",
  "tokio",
  "webpki-roots",
- "xmlschema",
  "zip",
 ]
 
@@ -1026,15 +1026,6 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
-
-[[package]]
-name = "xmlschema"
-version = "0.0.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6484575f41d368f0b14ff14898915418ba6c977af90b10a030b20d2a7b71853c"
-dependencies = [
- "oxml",
-]
 
 [[package]]
 name = "zeroize"

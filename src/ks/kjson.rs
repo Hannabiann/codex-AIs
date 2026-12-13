@@ -283,13 +283,13 @@ pub(super) fn stringify(values: &[Value]) -> Result<String, Fault> {
                 Value::String(s) => self.quote(&s.borrow())?,
                 Value::Document(_, _, _) | Value::TempDocument(_) | Value::EditDocument(_) => self.out.push_str("{}"),
                 Value::Native(name) if matches!(name.as_str(), "Array" | "Object" | "String" | "Number" | "Boolean") => self.out.push_str("{}"),
-                Value::Array(map) | Value::Object(map) | Value::ReadOnlyObject(map) => {
+                Value::Array(map) | Value::OleArray(map) | Value::Object(map) | Value::ReadOnlyObject(map) => {
                     let identity = Rc::as_ptr(map) as usize;
                     if self.parents.contains(&identity) { return Err("KJSON.stringify circular reference".into()); }
                     shared_graph::refresh(map)?;
                     self.parents.push(identity);
                     let fields = map.borrow();
-                    if matches!(value, Value::Array(_)) {
+                    if matches!(value, Value::Array(_) | Value::OleArray(_)) {
                         let length = fields.get("length").map(Value::number).transpose()?.unwrap_or(0.0);
                         if !length.is_finite() || length < 0.0 || length.fract() != 0.0 || length > 1_000_000.0 {
                             return Err("KJSON.stringify array length".into());

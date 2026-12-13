@@ -98,7 +98,7 @@ fn qname(name: &str, uri: &str) -> Result<(String, String, String, String), Faul
     let prefix = if pieces.len() == 2 { pieces[0] } else { "" }.to_string();
     Ok((name.into(), local, prefix, uri.into()))
 }
-fn put_attribute(
+pub(super) fn put_attribute(
     tree: &mut Tree,
     parent: NodeId,
     name: &(String, String, String, String),
@@ -147,6 +147,7 @@ fn put_attribute(
         })
         .ok_or_else(|| error("Attribute was not created"))?;
     tree.names.insert(id, name.clone());
+    datatypes::invalidate(tree, id);
     tree.replace_attribute_child(id, value)?;
     tree.default_attributes.remove(&id);
     tree.raw_attributes.remove(&id);
@@ -182,6 +183,7 @@ pub(super) fn detach_attribute(n: &Node, tree: &mut Tree, id: NodeId) -> Result<
     let parent = tree.doc.parent(id);
     let name = tree.name(id);
     let new = detached_attribute(tree, &tree.name(id), &tree.text(id))?;
+    datatypes::invalidate(tree, id);
     if let Some(children) = tree.dtd.children.remove(&id) {
         for child in &children { tree.dtd.parents.insert(*child, new); }
         tree.dtd.children.insert(new, children);
@@ -453,11 +455,13 @@ fn character(n: &Node, method: &str, values: &[Value]) -> Result<Value, Fault> {
                 t.doc.detach(new).map_err(error)?;
             }
             t.doc.set_text(n.id, &before).map_err(error)?;
+            datatypes::invalidate(&mut t, n.id);
             return Ok(node(&n.owner, &n.tree, Some(new)));
         }
         _ => return Err(error("Invalid character data arguments")),
     }
-    set(n, "nodeValue", &string(decode(&chars)?))?;
+    let updated = decode(&chars)?;
+    if updated != text { set(n, "nodeValue", &string(updated))?; }
     Ok(Value::Null)
 }
 
@@ -473,6 +477,7 @@ fn normalize(tree: &mut Tree, id: NodeId) -> Result<(), Fault> {
             if !group.is_empty() {
                 let text = group.iter().map(|c| tree.text(*c)).collect::<String>();
                 if group.len() > 1 || text.is_empty() {
+                    datatypes::invalidate(tree, id);
                     let at = tree
                         .doc
                         .children(id)
@@ -506,15 +511,18 @@ pub(super) fn clone_document(n: &Node, values: &[Value]) -> Result<Value, Fault>
     };
     // A DOM can contain qualified names without a bound URI, or several roots
     // after replaceChild(fragment). Serializing and reparsing would lose it.
-    let (tree, preserve) = {
+    let (tree, preserve, legacy_datatypes) = {
         let t = n.tree.borrow();
         (
             if deep.truth() { Some(t.clone()) } else { None },
             t.preserve,
+            t.legacy_datatypes,
         )
     };
     let mut doc = XmlDocument::default();
     doc.preserve = preserve;
+    doc.legacy_datatypes = legacy_datatypes;
+    doc.tree.borrow_mut().legacy_datatypes = legacy_datatypes;
     doc.validate_on_parse = false;
     if let Some(mut tree) = tree {
         tree.dtd.unparsed.clear();
@@ -681,6 +689,7 @@ pub(super) fn insert_fragment(
         t.doc
             .insert_fragment_at(target.id, pos, &children)
             .map_err(error)?;
+        datatypes::invalidate(&mut t, target.id);
         return Ok(node(
             &target.owner,
             &target.tree,
@@ -689,6 +698,7 @@ pub(super) fn insert_fragment(
     }
     let mut src = source.tree.borrow_mut();
     let mut dst = target.tree.borrow_mut();
+    if src.legacy_datatypes != dst.legacy_datatypes { return Err(error("Nodes belong to different MSXML generations")); }
     let kinds = src
         .doc
         .children(source.id)
@@ -717,6 +727,7 @@ pub(super) fn insert_fragment(
     dst.doc
         .insert_fragment_at(target.id, pos, &children)
         .map_err(error)?;
+    datatypes::invalidate(&mut dst, target.id);
     rebind(source, target, &mapping);
     src.doc.remove(source.id).map_err(error)?;
     clear_metadata(&mut src, mapping.iter().map(|(id, _)| *id));

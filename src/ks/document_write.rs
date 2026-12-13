@@ -412,7 +412,7 @@ impl Runtime<'_> {
             else {
                 let Value::Date(date)=value else {return Err("FileDate requires a Date".into());};
                 let p=date.borrow().parts();if !(1980..=2107).contains(&p[0]) {return Err("FileDate outside DOS timestamp range".into());}
-                metadata.timestamp=((p[0]-1980) as u32)<<25 | ((p[1]+1) as u32)<<21 | (p[2] as u32)<<16 | (p[3] as u32)<<11 | (p[4] as u32)<<5 | p[5] as u32/2;
+                metadata.timestamp=((p[0]-1980) as u32)<<25 | ((p[1]+1) as u32)<<21 | (p[2] as u32)<<16 | (p[3] as u32)<<11 | (p[4] as u32)<<5 | (p[5] as u32/2);
             }
             *kind=Some(0);*file=Some(metadata);return Ok(());
         }

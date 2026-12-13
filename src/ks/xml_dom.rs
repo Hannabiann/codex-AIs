@@ -10,6 +10,8 @@ mod extra;
 mod dtd;
 #[path = "xml_declarations.rs"]
 mod declarations;
+#[path = "xml_datatypes.rs"]
+mod datatypes;
 pub(super) use dtd::{contains as contains_dtd, parse as parse_dtd};
 pub(super) use declarations::interface_name;
 
@@ -170,6 +172,34 @@ pub(super) fn property_guard(object: &Handle, key: &str) -> OperationGuard {
         OperationGuard::Read { _guard: read }
     }
 }
+pub(super) fn schema_lexical(name:&str,text:&str)->Result<(),Fault>{datatypes::check_lexical(name,text,true)}
+pub(super) fn schema_type_known(name:&str)->bool{datatypes::known(name)}
+pub(super) fn schema_attribute(tree:&mut Tree,id:NodeId,name:&str,value:&str)->Result<(),Fault>{
+    let attr=extra::put_attribute(tree,id,&(name.into(),name.into(),String::new(),String::new()),value)?;
+    tree.default_attributes.insert(attr);tree.default_values.insert(attr,value.into());Ok(())
+}
+pub(super) fn schema_defaults(tree:&mut Tree,source:&str)->Result<(),Fault>{
+    if source.is_empty(){return Ok(());}
+    let doc=oxml::parse(source).map_err(error)?;
+    let elements=tree.doc.descendants().filter(|i|tree.kind(*i)==1).collect::<Vec<_>>();
+    for node in doc.descendants().filter(|i|doc.element_name(*i).is_some_and(|n|matches!(n.local.as_str(),"attribute"|"type"))){
+        let i=doc.attribute(node,"element").ok_or_else(||error("Default attribute index missing"))?.parse::<usize>().map_err(error)?;
+        let id=*elements.get(i).ok_or_else(||error("Default attribute element missing"))?;
+        let name=doc.attribute(node,"name").unwrap_or("");let ns=doc.attribute(node,"namespace").unwrap_or("");let prefix=doc.attribute(node,"prefix").unwrap_or("");
+        if doc.element_name(node).unwrap().local=="type" {
+            let target=if name.is_empty(){Some(id)}else{tree.doc.attribute_nodes(id).iter().copied().find(|i|{let n=tree.name(*i);n.1==name&&n.3==ns})};
+            if let Some(id)=target{tree.schema_types.insert(id,doc.text(node));}continue;
+        }
+        if tree.doc.attribute_ns(id,(!ns.is_empty()).then_some(ns),name).is_some(){continue;}
+        let qualified=if prefix.is_empty(){name.into()}else{format!("{prefix}:{name}")};
+        // MSXML normalizes each whitespace character when materializing
+        // an XSD default, including character references from the schema.
+        let value=doc.text(node).replace(['\t','\r','\n'], " ");
+        let attr=extra::put_attribute(tree,id,&(qualified,name.into(),prefix.into(),ns.into()),&value)?;
+        tree.default_attributes.insert(attr);tree.default_values.insert(attr,value);
+    }
+    Ok(())
+}
 pub(super) fn set_root(object: &Handle, value: &Value) -> Result<(), Fault> {
     let n = context(object).ok_or_else(|| error("Document expected"))?;
     let Value::Xml(root) = value else {
@@ -195,8 +225,18 @@ pub(super) fn set_root(object: &Handle, value: &Value) -> Result<(), Fault> {
 pub(super) struct Tree {
     pub doc: oxml::Document,
     cdata: HashSet<NodeId>,
+    explicit_empty: HashSet<NodeId>,
+    // Stripped whitespace belongs to the preceding node (or the opening
+    // element), and moves with it. It is not a request to indent every child.
+    space_after: HashSet<NodeId>,
+    space_start: HashSet<NodeId>,
+    // MSXML3 retains a typed Automation date even when its XML text is less
+    // precise. Store a value copy, never an alias of the KS Date object.
+    date_values: HashMap<NodeId, (String, crate::ks::date::Date)>,
+    untyped_values: HashMap<NodeId, String>,
+    pub(super) schema_types: HashMap<NodeId,String>,
     pub preserve: bool,
-    pretty: bool,
+    pub legacy_datatypes: bool,
     scratch: Option<NodeId>,
     declaration: Option<(NodeId, String, String)>,
     names: HashMap<NodeId, (String, String, String, String)>,
@@ -235,15 +275,22 @@ enum Collection {
 pub(super) fn error(message: impl std::fmt::Display) -> Fault {
     Fault::api(7075, format!("MSXML: {message}"))
 }
-fn wrap(object: XmlObject) -> Value {
+pub(super) fn wrap(object: XmlObject) -> Value {
     Value::Xml(Arc::new(crate::ks::shared_cell::Cell::new(object)))
 }
 fn string(s: impl Into<String>) -> Value {
-    Value::String(s.into().into())
+    Value::String(properties::ks_text(s.into()).into())
 }
 fn number(n: usize) -> Value {
     Value::numeric(n as f64)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XmlFormat {
+    Compact,
+    File,
+    Automation,
+}
+
 impl Tree {
     pub fn file_xml(&self) -> String {
         let mut xml = self.xml(self.doc.root(), true);
@@ -256,12 +303,25 @@ impl Tree {
         }
         xml
     }
-    pub fn new(doc: oxml::Document, _source: &str, preserve: bool) -> Self {
+    pub fn new(doc: oxml::Document, source: &str, preserve: bool) -> Self {
+        let source = if source.contains('\r') {
+            std::borrow::Cow::Owned(source.replace("\r\n", "\n").replace('\r', "\n"))
+        } else { std::borrow::Cow::Borrowed(source) };
+        let explicit_empty = doc.nodes().filter(|id| {
+            matches!(doc.kind(*id), Some(NodeKind::Element { .. })) && doc.children(*id).is_empty()
+                && doc.range(*id).and_then(|r| source.get(r)).is_some_and(|s| !s.ends_with("/>"))
+        }).collect();
         let mut tree = Self {
             doc,
             cdata: HashSet::new(),
+            explicit_empty,
+            space_after: HashSet::new(),
+            space_start: HashSet::new(),
+            date_values: HashMap::new(),
+            untyped_values: HashMap::new(),
+            schema_types: HashMap::new(),
             preserve,
-            pretty: false,
+            legacy_datatypes: false,
             scratch: None,
             declaration: None,
             names: HashMap::new(),
@@ -301,8 +361,14 @@ impl Tree {
                     at = tree.doc.parent(p);
                 }
                 if !keep {
+                    if let Some(parent) = tree.doc.parent(id) {
+                        let children = tree.doc.children(parent);
+                        let previous = children.iter().position(|c| *c == id)
+                            .and_then(|pos| pos.checked_sub(1)).and_then(|pos| children.get(pos)).copied();
+                        if let Some(previous) = previous { tree.space_after.insert(previous); }
+                        else { tree.space_start.insert(parent); }
+                    }
                     let _ = tree.doc.detach(id);
-                    tree.pretty = true;
                 }
             }
         }
@@ -330,6 +396,9 @@ impl Tree {
         match self.doc.kind(id) {
             Some(NodeKind::Comment(s)) => s.into(),
             Some(NodeKind::ProcessingInstruction { data, .. }) => data.into(),
+            Some(NodeKind::Attr(a)) if a.value.contains('\r') => {
+                a.value.replace("\r\n", "\n").replace('\r', "\n")
+            }
             _ => self.doc.text(id),
         }
     }
@@ -390,7 +459,7 @@ impl Tree {
         if !values.is_empty() {
             doc = super::parse(&transformed)?;
         }
-        let mut tree = Self::new(doc, source, preserve);
+        let mut tree = Self::new(doc, if values.is_empty() { source } else { &transformed }, preserve);
         let placeholders: Vec<_> = tree
             .doc
             .nodes()
@@ -417,6 +486,7 @@ impl Tree {
                 .insert_at(parent, pos, id)
                 .map_err(|e| e.to_string())?;
             tree.doc.detach(old).map_err(|e| e.to_string())?;
+            if tree.space_after.remove(&old) { tree.space_after.insert(id); }
             if values[i].1 {
                 tree.cdata.insert(id);
             }
@@ -588,27 +658,27 @@ impl Tree {
         &self,
         id: NodeId,
         depth: usize,
-        pretty: bool,
+        format: XmlFormat,
         scope: &BTreeMap<String, String>,
         out: &mut String,
     ) {
         if self.fragments.contains(&id) {
             for child in self.doc.children(id) {
-                self.serialize(*child, depth, pretty, scope, out);
+                self.serialize(*child, depth, format, scope, out);
             }
             return;
         }
         // Iterative parser already bounds depth. Avoid unbounded native recursion
         // for programmatically assembled trees as well.
         stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
-            self.serialize_inner(id, depth, pretty, scope, out)
+            self.serialize_inner(id, depth, format, scope, out)
         });
     }
     fn serialize_inner(
         &self,
         id: NodeId,
         depth: usize,
-        pretty: bool,
+        format: XmlFormat,
         scope: &BTreeMap<String, String>,
         out: &mut String,
     ) {
@@ -624,7 +694,7 @@ impl Tree {
         match self.doc.kind(id) {
             Some(NodeKind::Root) => {
                 for (i, &child) in self.doc.children(id).iter().enumerate() {
-                    self.serialize(child, depth, pretty, scope, out);
+                    self.serialize(child, depth, format, scope, out);
                     if matches!(self.kind(child), 7 | 8)
                         || (self.kind(child) == 10 && !self.preserve)
                         || (!self.preserve
@@ -652,9 +722,10 @@ impl Tree {
                         scope.insert(prefix.into(), uri.into());
                     }
                 }
-                let mut automatic = String::new();
-                for node in std::iter::once(id).chain(self.doc.attribute_nodes(id).iter().copied())
+                let mut automatic: HashMap<NodeId, String> = HashMap::new();
+                for node in std::iter::once(id).chain(attributes.iter().copied())
                 {
+                    if self.default_attributes.contains(&node) || matches!(self.doc.kind(node), Some(NodeKind::Namespace { .. })) { continue; }
                     let (_, _, prefix, uri) = self.name(node);
                     if node != id && prefix.is_empty() {
                         continue;
@@ -666,7 +737,7 @@ impl Tree {
                         continue;
                     }
                     if scope.get(&prefix).map(String::as_str).unwrap_or("") != uri {
-                        namespace(&mut automatic, &prefix, &uri);
+                        namespace(automatic.entry(node).or_default(), &prefix, &uri);
                         scope.insert(prefix, uri);
                     }
                 }
@@ -676,33 +747,31 @@ impl Tree {
                         continue;
                     }
                     if self.default_attributes.contains(&a) { continue; }
-                    out.push_str(&automatic);
-                    automatic.clear();
+                    if let Some(ns) = automatic.remove(&id) { out.push_str(&ns); }
+                    if let Some(ns) = automatic.remove(&a) { out.push_str(&ns); }
                     out.push(' ');
                     out.push_str(&self.name(a).0);
                     out.push_str("=\"");
                     if let Some((raw, old)) = self.raw_attributes.get(&a).filter(|(_, old)| *old == self.doc.text(a)) {
                         let _ = old; out.push_str(raw);
-                    } else { out.push_str(&escape(&self.doc.text(a), true)); }
+                    } else { out.push_str(&self.attribute_xml(a, format)); }
                     out.push('"');
                 }
-                out.push_str(&automatic);
+                if let Some(ns) = automatic.remove(&id) { out.push_str(&ns); }
                 let children = self.doc.children(id);
-                if children.is_empty() {
+                if children.is_empty() && !self.explicit_empty.contains(&id) {
                     out.push_str("/>");
                     return;
                 }
                 out.push('>');
-                let indent = pretty
-                    && !children
-                        .iter()
-                        .any(|n| matches!(self.doc.kind(*n), Some(NodeKind::Text(_))));
+                let mut indent = format != XmlFormat::Compact && self.space_start.contains(&id);
                 for &child in children {
                     if indent {
                         out.push_str("\r\n");
                         out.push_str(&"\t".repeat(depth + 1));
                     }
-                    self.serialize(child, depth + 1, pretty, &scope, out);
+                    self.serialize(child, depth + 1, format, &scope, out);
+                    indent = format != XmlFormat::Compact && self.space_after.contains(&child);
                 }
                 if indent {
                     out.push_str("\r\n");
@@ -735,16 +804,29 @@ impl Tree {
             Some(NodeKind::Attr(_) | NodeKind::Namespace { .. }) => {
                 out.push_str(&self.name(id).0);
                 out.push_str("=\"");
-                out.push_str(&escape(&self.doc.text(id), true));
+                out.push_str(&self.attribute_xml(id, format));
                 out.push('"');
             }
             _ => {}
         }
     }
+    fn attribute_xml(&self, id: NodeId, format: XmlFormat) -> String {
+        // The Automation xml property and the lossless serialization used
+        // for validation differ for whitespace inside attributes.
+        if format != XmlFormat::Automation { return escape(&self.doc.text(id), true); }
+        let value = self.text(id);
+        let escaped = escape(&value, true);
+        if !value.contains(['\n', '\t']) { return escaped; }
+        let escaped = escaped.replace("&#x9;", "\t");
+        if self.legacy_datatypes { escaped.replace("&#xA;", "\r\n") } else { escaped }
+    }
     pub fn xml(&self, id: NodeId, document: bool) -> String {
+        self.formatted_xml(id, document, XmlFormat::File)
+    }
+    fn formatted_xml(&self, id: NodeId, document: bool, format: XmlFormat) -> String {
         let mut s = String::new();
-        self.serialize(id, 0, self.pretty, &BTreeMap::new(), &mut s);
-        if document && !self.preserve && !s.is_empty() && !s.ends_with("\r\n") {
+        self.serialize(id, 0, format, &BTreeMap::new(), &mut s);
+        if document && (!self.preserve || self.legacy_datatypes) && !s.is_empty() && !s.ends_with("\r\n") {
             s.push_str("\r\n");
         }
         s
@@ -784,7 +866,7 @@ fn namespace(out: &mut String, prefix: &str, uri: &str) {
     out.push_str(&escape(uri, true));
     out.push('"');
 }
-fn escape(s: &str, attr: bool) -> String {
+pub(super) fn escape(s: &str, attr: bool) -> String {
     let s = s
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -889,7 +971,7 @@ impl Tree {
             if self.declaration.as_ref().is_some_and(|(n, _, _)| *n == id) {
                 continue;
             }
-            self.serialize(id, 0, false, &BTreeMap::new(), &mut out);
+            self.serialize(id, 0, XmlFormat::Compact, &BTreeMap::new(), &mut out);
         }
         out
     }
@@ -911,7 +993,7 @@ impl Tree {
                     ));
                 }
                 let mut xml = String::new();
-                self.serialize(at, 0, false, &BTreeMap::new(), &mut xml);
+                self.serialize(at, 0, XmlFormat::Compact, &BTreeMap::new(), &mut xml);
                 detached = Some((at, format!("<codex-xslt-root>{xml}</codex-xslt-root>")));
                 break;
             };
@@ -991,10 +1073,11 @@ pub(super) fn member(n: &Node, key: &str) -> Result<Value, Fault> {
         "specified" => Value::Bool(!tree.default_attributes.contains(&id)),
         "parsed" => Value::Bool(!tree.dtd.unparsed.contains(&id)),
         "definition" => node(&n.owner, &n.tree, tree.definition(id)),
-        "dataType" => Value::Null,
+        "dataType" => datatypes::data_type(&tree, id),
         "publicId" | "systemId" | "notationName" => tree.declaration_property(id, key),
         "nodeTypedValue" if matches!(tree.kind(id), 5 | 6 | 9 | 10 | 11 | 12) => Value::Null,
-        "nodeTypedValue" | "text" => string(tree.text(id)),
+        "nodeTypedValue" => datatypes::read(&tree, id)?,
+        "text" => string(datatypes::display_text(&tree, id)),
         "value" if tree.kind(id) == 2 => string(tree.text(id)),
         "data" if matches!(tree.kind(id), 3 | 4 | 7 | 8) => string(tree.text(id)),
         "target" if tree.kind(id) == 7 => string(tree.name(id).0),
@@ -1008,7 +1091,7 @@ pub(super) fn member(n: &Node, key: &str) -> Result<Value, Fault> {
                 string(tree.text(id))
             }
         }
-        "xml" => string(tree.xml(id, tree.kind(id) == 9)),
+        "xml" => string(tree.formatted_xml(id, tree.kind(id) == 9, XmlFormat::Automation)),
         "ownerDocument" => {
             if tree.kind(id) == 9 {
                 Value::Null
@@ -1059,17 +1142,7 @@ pub(super) fn set(n: &Node, key: &str, value: &Value) -> Result<(), Fault> {
     if key == "dataType" {
         let text = properties::node_text(value, false)?;
         let mut tree = n.tree.borrow_mut();
-        if matches!(tree.kind(n.id), 1 | 2) && text.is_empty() {
-            if tree.kind(n.id) == 1 {
-                let datatype = tree.doc.attribute_nodes(n.id).iter().copied().find(|id| {
-                    let (_, local, _, ns) = tree.name(*id);
-                    local == "dt" && ns == "urn:schemas-microsoft-com:datatypes"
-                });
-                if let Some(id) = datatype { extra::detach_attribute(n, &mut tree, id)?; }
-            }
-            return Ok(());
-        }
-        return Err(error("This node data type cannot be assigned"));
+        return datatypes::set_type(n, &mut tree, &text);
     }
     if !matches!(
         key,
@@ -1077,16 +1150,33 @@ pub(super) fn set(n: &Node, key: &str, value: &Value) -> Result<(), Fault> {
     ) {
         return Err(error(format!("property {key} is read-only or unsupported")));
     }
-    let s = properties::node_text(value, matches!(key, "nodeValue" | "nodeTypedValue"))?;
+    // Coerce before acquiring the tree lock and validate before detaching any
+    // children. An unsuccessful typed assignment leaves the old value intact.
+    let bytes = if key == "nodeTypedValue" {
+        if let Value::OleArray(array) = value { Some(ole_array::bytes(array)?) } else { None }
+    } else { None };
+    let mut s = if bytes.is_some() { String::new() }
+        else { properties::node_text(value, matches!(key, "nodeValue" | "nodeTypedValue"))? };
+    let date_input = if let Value::Date(date) = value { Some(date.borrow()) } else { None };
     let mut tree = n.tree.borrow_mut();
     let id = n.id;
     if key == "nodeTypedValue" && !matches!(tree.kind(id), 1 | 2 | 3 | 4 | 7 | 8) {
         return Err(error("This node has no typed value"));
     }
+    let date = if key == "nodeTypedValue" {
+        let result = datatypes::write_value(&tree, id, value, s, bytes.as_deref(), date_input)?;
+        s = result.0;
+        result.1
+    } else {
+        if key == "text" { datatypes::validate_text(&tree, id, &s)?; }
+        None
+    };
     tree.default_attributes.remove(&id);
     tree.raw_attributes.remove(&id);
     match tree.kind(id) {
         1 if matches!(key, "text" | "nodeTypedValue") => {
+            datatypes::invalidate(&mut tree, id);
+            tree.space_start.remove(&id);
             for c in tree.doc.children(id).to_vec() {
                 tree.doc.detach(c).map_err(error)?;
             }
@@ -1096,12 +1186,15 @@ pub(super) fn set(n: &Node, key: &str, value: &Value) -> Result<(), Fault> {
             if tree.cdata.contains(&id) && s.contains("]]>") {
                 return Err(error("Invalid CDATA content"));
             }
+            datatypes::validate_child_text(&tree, id, &s)?;
             tree.doc.set_text(id, &s).map_err(error)?;
+            datatypes::invalidate(&mut tree, id);
             if let Some(attr) = tree.dtd.parents.get(&id).copied().filter(|a| tree.kind(*a) == 2) {
                 tree.set_attribute_value(attr, &s)?;
             }
         }
         2 => {
+            datatypes::invalidate(&mut tree, id);
             tree.set_attribute_value(id, &s)?;
             tree.replace_attribute_child(id, &s)?;
         }
@@ -1110,6 +1203,8 @@ pub(super) fn set(n: &Node, key: &str, value: &Value) -> Result<(), Fault> {
         }
         _ => return Err(error("This node value cannot be assigned")),
     }
+    datatypes::written(&mut tree, id);
+    if let Some(date) = date { tree.date_values.insert(id, date); }
     Ok(())
 }
 pub(super) fn list_member(list: &Nodes, key: &str) -> Result<Value, Fault> {
@@ -1302,7 +1397,7 @@ pub(super) fn call(n: &Node, method: &str, values: &[Value]) -> Result<Value, Fa
         ("getAttribute", [name]) => {
             return Ok(tree
                 .attr(id, &name.text())
-                .map(|a| string(tree.doc.text(a)))
+                .map(|a| string(tree.text(a)))
                 .unwrap_or(Value::Null))
         }
         ("setAttribute", [name, value]) => {
@@ -1353,11 +1448,15 @@ pub(super) fn call(n: &Node, method: &str, values: &[Value]) -> Result<Value, Fa
                     return Err(error("Not a child of this node"));
                 }
                 tree.doc.detach(c).map_err(error)?;
+                datatypes::invalidate(&mut tree, id);
                 c
             } else if method == "appendChild"
                 || (method == "insertBefore" && matches!(values.get(1), Some(Value::Null)))
             {
+                let old_parent = tree.doc.parent(c);
                 tree.doc.reparent(c, id).map_err(error)?;
+                if let Some(parent) = old_parent { datatypes::invalidate(&mut tree, parent); }
+                datatypes::invalidate(&mut tree, id);
                 c
             } else {
                 let r = reference.ok_or_else(|| error("Reference node expected"))?;
@@ -1380,6 +1479,7 @@ pub(super) fn call(n: &Node, method: &str, values: &[Value]) -> Result<Value, Fa
                     && tree.kind(id) == 9
                     && tree.kind(c) == 1
                     && tree.doc.root_element() == Some(r.id);
+                let old_parent = tree.doc.parent(c);
                 if root_replace {
                     tree.doc.detach(r.id).map_err(error)?;
                 }
@@ -1389,10 +1489,13 @@ pub(super) fn call(n: &Node, method: &str, values: &[Value]) -> Result<Value, Fa
                     }
                     return Err(error(e));
                 }
+                if let Some(parent) = old_parent { datatypes::invalidate(&mut tree, parent); }
                 if method == "replaceChild" {
                     tree.doc.detach(r.id).map_err(error)?;
+                    datatypes::invalidate(&mut tree, id);
                     r.id
                 } else {
+                    datatypes::invalidate(&mut tree, id);
                     c
                 }
             }
@@ -1434,6 +1537,12 @@ struct CopyPlan {
     default: bool,
     default_value: Option<String>,
     raw_attribute: Option<(String, String)>,
+    explicit_empty: bool,
+    space_after: bool,
+    space_start: bool,
+    date_value: Option<(String, crate::ks::date::Date)>,
+    untyped_value: Option<String>,
+    schema_type: Option<String>,
 }
 impl CopyPlan {
     fn capture(tree: &Tree, id: NodeId, deep: bool) -> Result<Self, Fault> {
@@ -1448,6 +1557,12 @@ impl CopyPlan {
                 default: tree.default_attributes.contains(&id),
                 default_value: tree.default_values.get(&id).cloned(),
                 raw_attribute: tree.raw_attributes.get(&id).cloned(),
+                explicit_empty: tree.explicit_empty.contains(&id),
+                space_after: tree.space_after.contains(&id),
+                space_start: deep && tree.space_start.contains(&id),
+                date_value: if deep { tree.date_values.get(&id).cloned() } else { None },
+                untyped_value: tree.untyped_values.get(&id).cloned(),
+                schema_type: tree.schema_types.get(&id).cloned(),
                 attribute_order: tree.ids(&Selection::Attributes(id)),
                 old: id,
                 kind,
@@ -1530,6 +1645,9 @@ impl CopyPlan {
             if self.default { tree.default_attributes.insert(id); }
             if let Some(value) = &self.default_value { tree.default_values.insert(id, value.clone()); }
             if let Some(raw) = &self.raw_attribute { tree.raw_attributes.insert(id, raw.clone()); }
+            if self.explicit_empty { tree.explicit_empty.insert(id); }
+            if self.space_after { tree.space_after.insert(id); }
+            if self.space_start { tree.space_start.insert(id); }
             if self.kind == 11 {
                 tree.fragments.insert(id);
             }
@@ -1565,6 +1683,9 @@ impl CopyPlan {
             for c in &self.children {
                 c.build(tree, id, mapping)?;
             }
+            if let Some(date) = &self.date_value { tree.date_values.insert(id, date.clone()); }
+            if let Some(name) = &self.untyped_value { tree.untyped_values.insert(id, name.clone()); }
+            if let Some(name) = &self.schema_type { tree.schema_types.insert(id,name.clone()); }
             if matches!(self.kind, 6 | 12) { tree.refresh_declaration(id); }
             Ok(id)
         })
@@ -1580,6 +1701,12 @@ fn clear_metadata(tree: &mut Tree, ids: impl Iterator<Item = NodeId>) {
         tree.raw_attributes.remove(&id);
         tree.names.remove(&id);
         tree.cdata.remove(&id);
+        tree.explicit_empty.remove(&id);
+        tree.space_after.remove(&id);
+        tree.space_start.remove(&id);
+        tree.date_values.remove(&id);
+        tree.untyped_values.remove(&id);
+        tree.schema_types.remove(&id);
         tree.fragments.remove(&id);
         tree.detached_attributes.remove(&id);
         tree.attribute_order.remove(&id);
@@ -1622,6 +1749,7 @@ fn transfer(
     }
     let mut src = source.tree.borrow_mut();
     let mut dst = target.tree.borrow_mut();
+    if src.legacy_datatypes != dst.legacy_datatypes { return Err(error("Nodes belong to different MSXML generations")); }
     let kind = src.kind(source.id);
     let parent_kind = dst.kind(target.id);
     if !matches!(kind, 1 | 3 | 4 | 7 | 8) || !matches!(parent_kind, 1 | 9) {
@@ -1693,6 +1821,8 @@ fn transfer(
         clear_metadata(&mut dst, mapping.into_iter().map(|(_, id)| id));
         return Err(error(e));
     }
+    datatypes::invalidate(&mut dst, target.id);
+    if let Some(parent) = src.doc.parent(source.id) { datatypes::invalidate(&mut src, parent); }
     // Source has already been checked to be a live removable child kind.
     src.doc.remove(source.id).map_err(error)?;
     clear_metadata(&mut src, mapping.iter().map(|(id, _)| *id));

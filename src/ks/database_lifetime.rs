@@ -43,6 +43,8 @@ impl Reachable {
                 }
                 Value::Object(o)
                 | Value::Array(o)
+                | Value::OleArray(o)
+                | Value::OleArrayMethod(o, _)
                 | Value::Arguments(o)
                 | Value::ArrayMethod(o, _)
                 | Value::ReadOnlyObject(o)

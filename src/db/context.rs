@@ -1940,7 +1940,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                         let rarity = if *count == 0 {
                             0
                         } else {
-                            (31 - (64 - count.leading_zeros())).max(0)
+                            31u32.saturating_sub(u64::BITS - count.leading_zeros())
                         };
                         weight.saturating_mul(rarity)
                     })

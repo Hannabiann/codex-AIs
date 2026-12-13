@@ -54,7 +54,7 @@ impl Date {
     // KS dates pass through OLE Automation's double precision day value.
     // Keep that rounding, including fractions of a millisecond. Before the
     // OLE epoch, the fractional part is the *absolute* time of day.
-    fn from_ole(ole: f64) -> Self { Self { millis: (ole - OLE_EPOCH) * DAY as f64 } }
+    pub(super) fn from_ole(ole: f64) -> Self { Self { millis: (ole - OLE_EPOCH) * DAY as f64 } }
     pub(super) fn ole(&self) -> f64 { self.millis / DAY as f64 + OLE_EPOCH }
 
     pub(super) fn from_script_text(text: &str) -> Result<Self, u32> {

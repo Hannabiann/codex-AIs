@@ -987,12 +987,6 @@ fn start_dispatcher(
     settings: &crate::settings::Settings,
     worker_count: usize,
 ) -> std::io::Result<Arc<Dispatcher>> {
-    let root = engine
-        .volumes
-        .first()
-        .and_then(|v| v.path.parent())
-        .ok_or_else(|| std::io::Error::other("data root missing"))?
-        .to_owned();
     let (warm_tx, warm_rx) = tokio::sync::mpsc::channel(32);
     let mut warm_rx = Some(warm_rx);
     let shared_catalogs = vm::SharedCatalogs::default();
@@ -1011,7 +1005,7 @@ fn start_dispatcher(
         let search = if index >= layout.bulk && worker_count >= 4 { search.clone() } else { None };
         let interface_busy = interface_busy.clone();
         let search_busy = search_busy.clone();
-        let root = root.clone();
+        let engine = Arc::new(engine.for_worker());
         let monitor = monitor.clone();
         let owner = if index == 0 {
             None
@@ -1025,13 +1019,6 @@ fn start_dispatcher(
             .spawn(move || {
                 // Rc-based KS values stay on this thread. Startup objects,
                 // closures, signals and timers use synchronized shared state.
-                let engine = match Db4Engine::init_from_config_root(root) {
-                    Ok(e) => Arc::new(e),
-                    Err(e) => {
-                        crate::runtime_logs::error("worker initialization", &format!("worker={}: {e}", index + 1));
-                        return;
-                    }
-                };
                 let mut sessions = match owner {
                     Some(owner) => vm::Sessions::replica(owner, shared_catalogs),
                     None => vm::Sessions::with_catalogs(shared_catalogs),

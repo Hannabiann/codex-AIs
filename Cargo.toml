@@ -1,6 +1,6 @@
 [package]
 name = "codex-ais"
-version = "0.45.1"
+version = "0.46.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Portable Rust compatibility server for Kodeks applications"
@@ -21,7 +21,6 @@ tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "net", "
 encoding_rs = "=0.8.35"
 stacker = "=0.1.25"
 sysinfo = { version = "=0.37.2", default-features = false, features = ["system"] }
-xmlschema = "=0.0.14"
 oxml = { version = "=0.0.13", default-features = false, features = ["std", "xpath"] }
 
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
@@ -32,6 +31,7 @@ rustls = { version = "=0.23.46", default-features = false, features = ["ring", "
 webpki-roots = "=1.0.12"
 streebog = "=0.10.2"
 gost94 = "=0.10.4"
+indexmap = "=2.14.2"
 sha1 = "=0.10.6"
 sha2 = "=0.10.9"
 md-5 = "=0.10.6"

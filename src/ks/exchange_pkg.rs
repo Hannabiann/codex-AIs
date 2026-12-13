@@ -2,6 +2,11 @@
 //! Blocks use a CRC-16/0x1021 recurrence and Cx modes 4..7: LZ references,
 //! optional ranked lengths, and adaptive Shannon–Fano symbol tables.
 use super::Fault;
+use std::io::{Read, Write};
+
+const MAX_ENTRIES: usize = 10_000;
+const MAX_XML: usize = 64 * 1024 * 1024;
+const BLOCK: usize = 32_768;
 const MAGIC: &[u8] = b"666 Kodeks archive \x1a";
 fn u16_at(b: &[u8], p: usize) -> Result<u16, Fault> {
     Ok(u16::from_le_bytes(
@@ -232,7 +237,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Fault> {
         }
         let size = u32_at(header, 6)? as usize;
         total = usize::checked_add(total, size).ok_or("Переполнение размера .pkg")?;
-        if size > 64 * 1024 * 1024 || total > 512 * 1024 * 1024 || files.len() >= 10000 {
+        if size > MAX_XML || total > super::wire::MAX_FILE || files.len() >= MAX_ENTRIES {
             return Err("Превышен размер XML/пакета .pkg".into());
         }
         let len = usize::from(header[22]);
@@ -285,42 +290,76 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Fault> {
     }
     Ok(files)
 }
-pub(super) fn encode(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, Fault> {
-    let mut result = vec![0; 66];
-    result[..MAGIC.len()].copy_from_slice(MAGIC);
-    result[38] = 1;
-    result[39] = 1;
-    result[40..44].copy_from_slice(&[0xb8, 0x89, 0xb8, 0x89]);
-    result[44] = 3;
+/// Measure the exact container (including block headers) before writing.
+pub(super) fn encode(
+    work: &std::path::Path,
+    files: &[String],
+    output: &mut impl Write,
+) -> Result<(), Fault> {
+    if files.is_empty() || files.len() > MAX_ENTRIES {
+        return Err("Недопустимое количество XML в .pkg".into());
+    }
+    let mut names = std::collections::HashSet::with_capacity(files.len());
+    let mut sizes = Vec::with_capacity(files.len());
     let mut total = 0usize;
-    for (name, bytes) in files {
-        if !super::archive::xml_name(name) || name.len() > 199 || bytes.len() > 64 * 1024 * 1024 {
+    let mut length = 66 + 23; // archive header and final empty entry
+    for name in files {
+        crate::execution::check()?;
+        if !super::archive::xml_name(name) || name.len() > 199 || !names.insert(name) {
+            return Err("Недопустимое или повторное имя XML в .pkg".into());
+        }
+        let meta = std::fs::symlink_metadata(work.join(name)).map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() > MAX_XML as u64 {
             return Err("Недопустимый XML для .pkg".into());
         }
-        total += bytes.len();
-        if total > 512 * 1024 * 1024 {
+        let size = meta.len() as usize;
+        total += size;
+        length += 23 + name.len() + 1 + size + 6 * (size.div_ceil(BLOCK) + 1);
+        if length > super::wire::MAX_FILE {
             return Err("Пакет .pkg превышает 512 МиБ".into());
         }
-        let mut header = [0u8; 23];
-        header[0] = 0x20;
-        header[6..10].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-        header[22] = (name.len() + 1) as u8;
-        result.extend(header);
-        result.extend(name.to_ascii_uppercase().bytes());
-        result.push(0);
-        for block in bytes.chunks(32768) {
-            crate::execution::check()?;
-            let length = (block.len() as u16).to_le_bytes();
-            result.extend(length);
-            result.extend(length);
-            result.extend(crc(block).to_le_bytes());
-            result.extend(block);
-        }
-        result.extend([0; 6]);
+        sizes.push(size);
     }
-    result.extend([0; 23]);
-    let length = result.len() as u32;
-    result[34..38].copy_from_slice(&length.to_le_bytes());
-    result[46..50].copy_from_slice(&(total as u32).to_le_bytes());
-    Ok(result)
+    let mut header = [0u8; 66];
+    header[..MAGIC.len()].copy_from_slice(MAGIC);
+    header[34..38].copy_from_slice(&(length as u32).to_le_bytes());
+    header[38] = 1;
+    header[39] = 1;
+    header[40..44].copy_from_slice(&[0xb8, 0x89, 0xb8, 0x89]);
+    header[44] = 3;
+    header[46..50].copy_from_slice(&(total as u32).to_le_bytes());
+    let mut out = std::io::BufWriter::new(output);
+    out.write_all(&header).map_err(|e| e.to_string())?;
+    let mut block = vec![0u8; BLOCK];
+    for (name, mut size) in files.iter().zip(sizes) {
+        let mut input = std::fs::File::open(work.join(name)).map_err(|e| e.to_string())?;
+        let mut entry = [0u8; 23];
+        entry[0] = 0x20;
+        entry[6..10].copy_from_slice(&(size as u32).to_le_bytes());
+        entry[22] = (name.len() + 1) as u8;
+        out.write_all(&entry)
+            .and_then(|_| out.write_all(name.to_ascii_uppercase().as_bytes()))
+            .and_then(|_| out.write_all(&[0]))
+            .map_err(|e| e.to_string())?;
+        while size > 0 {
+            crate::execution::check()?;
+            let part = &mut block[..size.min(BLOCK)];
+            input.read_exact(part).map_err(|e| e.to_string())?;
+            let n = (part.len() as u16).to_le_bytes();
+            out.write_all(&n)
+                .and_then(|_| out.write_all(&n))
+                .and_then(|_| out.write_all(&crc(part).to_le_bytes()))
+                .and_then(|_| out.write_all(part))
+                .map_err(|e| e.to_string())?;
+            size -= part.len();
+        }
+        if input.read(&mut block[..1]).map_err(|e| e.to_string())? != 0 {
+            return Err("Размер XML изменился при упаковке".into());
+        }
+        out.write_all(&[0; 6]).map_err(|e| e.to_string())?;
+    }
+    out.write_all(&[0; 23])
+        .and_then(|_| out.flush())
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }

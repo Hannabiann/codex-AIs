@@ -302,10 +302,16 @@ pub(crate) fn epoch() -> u64 {
 pub(crate) fn generation(path: &Path) -> u64 {
     if let Some(generation) = cascade::generation(path) { return generation; }
     if let Some(generation) = report::generation(path) { return generation; }
+    committed_generation(path)
+}
+/// For indexes built with MainKey::open_committed, never private images.
+pub(super) fn committed_generation(path: &Path) -> u64 {
+    if EPOCH.load(Ordering::Acquire) == 0 { return 0; }
+    let key = path_key(path);
     writes()
         .lock()
         .ok()
-        .and_then(|s| s.generations.get(&path_key(path)).copied())
+        .and_then(|s| s.generations.get(&key).copied())
         .unwrap_or(0)
 }
 /// Call before releasing PUBLICATION: readers and shared query caches must

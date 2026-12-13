@@ -9,12 +9,16 @@ use call_arguments::CallArguments;
 mod array_search;
 #[path = "array_mutation.rs"]
 mod array_mutation;
+#[path = "array_sort.rs"]
+mod array_sort;
 #[path = "math.rs"]
 mod math;
 #[path = "boxed_scalar.rs"]
 mod boxed_scalar;
 #[path = "string_methods.rs"]
 mod string_methods;
+#[path = "ole_array.rs"]
+mod ole_array;
 #[path = "class.rs"]
 mod class;
 #[path = "base64.rs"]
@@ -353,6 +357,8 @@ enum Value {
     HashedDataMethod(hashed_data::Handle, String),
     Xml(xml_ole::Handle),
     XmlMethod(xml_ole::Handle, String),
+    OleArray(Object),
+    OleArrayMethod(Object, String),
     EditDocument(document_write::Edit),
     EditMethod(document_write::Edit, String),
     WritableField(Rc<document_write::WritableField>),
@@ -439,7 +445,7 @@ fn native_number_text(n: f64) -> String {
     let exp: i32 = exp.parse().unwrap();
     if !(-4..20).contains(&exp) {
         return format!(
-            "{}e{}{abs:02}",
+            "{}e{}{abs:03}",
             mantissa.trim_end_matches('0').trim_end_matches('.'),
             if exp < 0 { "-" } else { "+" },
             abs = exp.unsigned_abs()
@@ -463,7 +469,7 @@ impl Value {
             Self::Number(n) => Ok(*n),
             Self::Scalar(n) => n.integer(),
             Self::Null => Ok(Number::Integer(0)),
-            Self::RegistryKey(_) | Self::RegistryValue(_) => Err(Fault::api(7002, "Registry object is not numeric")),
+            Self::RegistryKey(_) | Self::RegistryValue(_) | Self::OleArray(_) => Err(Fault::api(7002, "Object is not numeric")),
             Self::StoredField(f) => f.value()?.arithmetic_number(),
             Self::WritableField(f) => f.value()?.arithmetic_number(),
             Self::Date(d) => Ok(Number::host(d.borrow().millis)),
@@ -487,7 +493,7 @@ impl Value {
             Self::DirectoryProbe(p) => p.to_string_lossy().into_owned(),
             Self::FilePath(s) => super::path::file_path_text(&s.borrow()),
             Self::Null => "".into(),
-            Self::Array(_) | Self::Arguments(_) => String::new(),
+            Self::Array(_) | Self::Arguments(_) | Self::OleArray(_) => String::new(),
             Self::Function(f) => if f.activation_args.is_some() { String::new() } else {
                 f.name.clone().or_else(|| f.properties.borrow().get("\0name").map(Value::text)).unwrap_or_default()
             },
@@ -912,8 +918,7 @@ impl<'a> Runtime<'a> {
         let request = self.preview_request.clone();
         let cached = request.as_ref().filter(|r|!r.token.is_empty());
         let mut html = String::new();
-        let ids = if *table && cached.is_some() {
-            let request = cached.unwrap();
+        let ids = if let Some(request) = cached.filter(|_| *table) {
             if let Some(job) = request.job().filter(|j| j.oid==*oid && j.scope==*scope && j.cascade==*cascade && j.all==*all) {
                 let (ids,controls) = job.page(request); html=controls; ids
             } else {
@@ -1084,7 +1089,7 @@ impl<'a> Runtime<'a> {
         if let Value::EditDocument(d)=&obj { self.synchronize_shared_database(d.borrow().scope)?; }
         if let Value::WritableField(f)=&obj { self.synchronize_shared_database(f.doc.borrow().scope)?; }
         let document_properties = obj.document_properties().or_else(|| match &obj {Value::ReadStream(s)=>Some(s.properties.clone()),_=>None});
-        let tracked = match &obj { Value::Object(o) | Value::Array(o) | Value::Document(_, _, o) => Some(o), Value::Function(f)=>Some(&f.properties), _ => document_properties.as_ref() };
+        let tracked = match &obj { Value::Object(o) | Value::Array(o) | Value::OleArray(o) | Value::Document(_, _, o) => Some(o), Value::Function(f)=>Some(&f.properties), _ => document_properties.as_ref() };
         let mutation = shared_graph::Mutation::begin(tracked, Some(&key))?;
         let result = self.assign_member_inner(obj, key, v);
         let result = mutation.finish(result);
@@ -1092,6 +1097,7 @@ impl<'a> Runtime<'a> {
         result
     }
     fn assign_member_inner(&mut self, obj: Value, key: String, v: Value) -> Result<(), Fault> {
+        if let Value::OleArray(array) = &obj { ole_array::set(array, &key, v); return Ok(()); }
         if let Value::Document(oid, scope, props) = &obj {
             if key == "NumDoc" || props.borrow().contains_key("\0read_draft") {
                 return self.edit_set(self.stored_draft(*oid, *scope, props.clone())?, &key, v);
@@ -1538,6 +1544,7 @@ impl<'a> Runtime<'a> {
             }
         }
         let value: Result<Value, Fault> = match n {
+            "OLEarray" => Ok(self.classes.class("OLEarray").expect("OLEarray Class")),
             "Shell" => Ok(Value::Object(Rc::new(RefCell::new(HashMap::from([
                 ("Execute".into(), Value::Native("attachment.shell".into())),
                 ("ExecuteStart".into(), Value::Native("shell.stream".into())),
@@ -1959,11 +1966,11 @@ impl<'a> Runtime<'a> {
         Ok(Flow::Next)
     }
     fn enumerate(&mut self, value: Value) -> Result<Enumeration, Fault> {
-        if let Value::Array(o) | Value::Object(o) = &value {shared_graph::refresh(o)?;}
+        if let Value::Array(o) | Value::OleArray(o) | Value::Object(o) = &value {shared_graph::refresh(o)?;}
         // Enumerate numeric positions, including holes, against the current
         // length. Growing an array inside the loop adds iterations in KS 5.3.
         // Keep a cursor, not a Vec with one allocation per empty position.
-        if let Value::Array(object) | Value::Arguments(object) = value {
+        if let Value::Array(object) | Value::OleArray(object) | Value::Arguments(object) = value {
             return Ok(Enumeration::Array { object, next: 0 });
         }
         self.enumeration_keys(value).map(|keys| Enumeration::Keys(keys.into_iter()))
@@ -1972,7 +1979,7 @@ impl<'a> Runtime<'a> {
         if let Value::WritableField(f) = &value {
             return self.enumeration_keys(Value::StoredField(Arc::new(f.snapshot()?)));
         }
-        if let Value::Array(o) | Value::Object(o) = &value {shared_graph::refresh(o)?;}
+        if let Value::Array(o) | Value::OleArray(o) | Value::Object(o) = &value {shared_graph::refresh(o)?;}
         let numeric_keys = matches!(
             &value,
             Value::Array(_) | Value::Arguments(_) | Value::List(_) | Value::StoredField(_)
@@ -2233,7 +2240,7 @@ impl<'a> Runtime<'a> {
         // Native Array treats an empty/undefined subscript as index zero and
         // accepts leading zeroes in decimal indices. Keep nonnumeric names
         // for method dispatch; do not trim or parse fractions/hex as indices.
-        if matches!(base, Value::Array(_)) {
+        if matches!(base, Value::Array(_) | Value::OleArray(_)) {
             if key.is_empty() {
                 return "0".into();
             }
@@ -2246,7 +2253,7 @@ impl<'a> Runtime<'a> {
         key
     }
     fn member(&self, base: Value, key: String) -> Result<Value, Fault> {
-        if let Value::Array(o) | Value::Object(o) | Value::ReadOnlyObject(o) | Value::Document(_, _, o) = &base { shared_graph::refresh(o)?; }
+        if let Value::Array(o) | Value::OleArray(o) | Value::Object(o) | Value::ReadOnlyObject(o) | Value::Document(_, _, o) = &base { shared_graph::refresh(o)?; }
         if let Some(value) = self.classes.member(&base, &key)? { return Ok(value); }
         match &base {
             Value::Database(o) => self.synchronize_shared_database(Self::db_scope(o)?)?,
@@ -2261,6 +2268,7 @@ impl<'a> Runtime<'a> {
             let draft = props.borrow().get("\0read_draft").cloned();
             if let Some(Value::EditDocument(d)) = draft { return self.edit_property(d, key); }
         }
+        if let Value::OleArray(array) = &base { return Ok(ole_array::member(array, &key)); }
         if let Value::HashedData(object) = &base {
             return hashed_data::member(object, &key);
         }
@@ -2856,9 +2864,13 @@ impl<'a> Runtime<'a> {
         }
         let class = class::name(&base).is_some();
         let properties = base.document_properties();
-        let tracked = match &base { Value::Object(o) | Value::Array(o) | Value::Document(_, _, o) => Some(o), Value::Function(f)=>Some(&f.properties), _ => properties.as_ref() };
+        let tracked = match &base { Value::Object(o) | Value::Array(o) | Value::OleArray(o) | Value::Document(_, _, o) => Some(o), Value::Function(f)=>Some(&f.properties), _ => properties.as_ref() };
         let mutation = shared_graph::Mutation::begin(tracked, Some(&key))?;
         match base {
+            Value::OleArray(array) => {
+                ole_array::delete(&array, &key);
+                return mutation.finish(Ok(Value::Null));
+            }
             Value::Arguments(_) => return Ok(Value::Null),
             Value::Array(o) => {
                 self.numeric_arrays.invalidate(&o);
@@ -2929,7 +2941,8 @@ impl<'a> Runtime<'a> {
                 "read" | "readByte" | "readLine" | "reset" | "copyTo") =>
                 return self.member_for_call(self.http_input.clone(), key),
             Value::Native(n) if n == "Math" => return Ok(Value::Native(format!("Math.{key}"))),
-            Value::Array(o) if matches!(key.as_str(), "push" | "unshift" | "pop" | "join" | "sort" | "search" | "concat" | "Remove" | "Delete" | "toString" | "splice" | "slice" | "shift" | "reverse") => return Ok(Value::ArrayMethod(o.clone(), key)),
+            Value::Array(o) if matches!(key.as_str(), "push" | "unshift" | "pop" | "join" | "sort" | "search" | "concat" | "Delete" | "toString" | "splice" | "slice" | "shift" | "reverse") => return Ok(Value::ArrayMethod(o.clone(), key)),
+            Value::OleArray(v) => return Ok(Value::OleArrayMethod(v.clone(),key)),
             Value::Xml(v) => return xml_ole::member_for_call(v,&key),
             Value::List(v) if matches!(key.as_str(), "AddCondition" | "Add" | "Find" | "AddEmptyCondition" | "Delete" | "IsInArray" | "CRC" | "NumDocByOrder") => return Ok(Value::ListMethod(v.clone(),key)),
             Value::Css(v) if matches!(key.as_str(),"insertRule"|"deleteRule") => return Ok(Value::CssMethod(v.clone(),key)),
@@ -2972,6 +2985,7 @@ impl<'a> Runtime<'a> {
             }
         }
         if let Some(result) = registry_host::binary(op, &x, &y) { return result; }
+        if let Some(result) = ole_array::binary(op, &x, &y) { return result; }
         // Keep ordinary integer/OID arithmetic on the existing fast path.
         if matches!(x, Value::Scalar(_)) || matches!(y, Value::Scalar(_)) {
             if let Some(result) = boxed_scalar::binary(op, &x, &y) { return result; }
@@ -3116,13 +3130,6 @@ impl<'a> Runtime<'a> {
             },
             "," | "&&" | "||" => Ok(y),
             "+" if matches!(x, Value::String(_) | Value::Bool(_)) || matches!(y, Value::String(_) | Value::Bool(_)) => {
-                let invalid = |v: &Value| match v {
-                    Value::Array(_) => true,
-                    Value::Native(n) if n == "stream.unbound" => true,
-                    Value::Object(o) => class::name(v).is_none() && (matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if &*n.borrow().as_str()=="Connection") || !o.borrow().contains_key("\0typename")),
-                    _ => false,
-                };
-                if invalid(&x) || invalid(&y) { return Err(Fault::api(7002, "")); }
                 // Native concatenation rejects non-finite scalar numbers;
                 // explicit String construction/toString uses CRT spellings.
                 if matches!(&x, Value::Number(n) if !n.is_finite())
@@ -3134,7 +3141,7 @@ impl<'a> Runtime<'a> {
                         date.borrow().check_calendar().map_err(|e| Fault::api(786, e))?;
                     }
                 }
-                let text = x.text() + &y.text();
+                let text = self.required_text(&x)? + &self.required_text(&y)?;
                 if text.len() > 4 * 1024 * 1024 {
                     return Err("KS string limit".into());
                 }
@@ -3207,6 +3214,10 @@ impl<'a> Runtime<'a> {
                     };
                     if let Expr::Name(n) = f.as_ref() {
                         match n.as_str() {
+                            "OLEarray" => {
+                                let values = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>, _>>()?;
+                                return ole_array::construct(&values);
+                            }
                             "OLEobject" | "SynchronousOLEobject" => {
                                 let values = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>, _>>()?;
                                 return xml_ole::construct(&values);
@@ -3540,7 +3551,7 @@ impl<'a> Runtime<'a> {
                         // through a variable. Evaluate every argument before
                         // construction; only the first supplies the text.
                         let values = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>, _>>()?;
-                        if matches!(values.first(), Some(Value::Array(_) | Value::Object(_) | Value::RegistryKey(_) | Value::RegistryValue(_))) {
+                        if matches!(values.first(), Some(Value::Array(_) | Value::OleArray(_) | Value::Object(_) | Value::RegistryKey(_) | Value::RegistryValue(_))) {
                             return Err(Fault::api(7002, "Type mismatch"));
                         }
                         return Ok(Value::String(values.first().map(Value::text).unwrap_or_default().into()));
@@ -3640,6 +3651,10 @@ impl<'a> Runtime<'a> {
                     });
                 }
                 let v = self.eval(e)?;
+                if matches!(v, Value::OleArray(_)) {
+                    if op == "+" { return Ok(v); }
+                    if op == "typeof" { return Ok(Value::String("OLEarray".into())); }
+                }
                 if let Value::Scalar(scalar) = &v {
                     if op == "+" { return Ok(v); }
                     if op == "typeof" { return Ok(Value::String(scalar.kind().into())); }
@@ -3771,9 +3786,18 @@ impl<'a> Runtime<'a> {
             Value::EditMethod(d, _) => { self.synchronize_shared_database(d.borrow().scope)?; Some(d.properties.clone()) },
             _ => None,
         };
-        let tracked = match &f { Value::ArrayMethod(o, _) => Some(o), _ => properties.as_ref() };
+        // A read must not publish the entire shared array back to other KS
+        // workers. Local mutation paths invalidate or extend their own index.
+        let tracked = match &f {
+            Value::ArrayMethod(o, method) if matches!(method.as_str(),
+                "search" | "slice" | "concat" | "join" | "toString") => {
+                shared_graph::refresh(o)?;
+                None
+            }
+            Value::ArrayMethod(o, _) => Some(o),
+            _ => properties.as_ref(),
+        };
         let mutation = shared_graph::Mutation::begin(tracked, None)?;
-        if let Value::ArrayMethod(array, _) = &f { self.numeric_arrays.invalidate(array); }
         let result = self.call_host_inner(f, values, receiver, label);
         mutation.finish(result)
     }
@@ -3802,6 +3826,8 @@ impl<'a> Runtime<'a> {
             }
         }
         match f {
+            Value::OleArray(_) => Err(Fault::api(7010, "OLEarray is not callable")),
+            Value::OleArrayMethod(array, method) => ole_array::call(&array, &method, &values),
             Value::HashedDataMethod(object, method) => hashed_data::call(&object, &method, &values),
             Value::XmlMethod(object, method) => self.xml_ole_call(object, &method, &values),
             Value::EditMethod(doc, method) => self.edit_call(doc, &method, &values),
@@ -4267,158 +4293,16 @@ impl<'a> Runtime<'a> {
                 .map_err(map_err)?;
                 Ok(Self::database(&schema, scope))
             }
-            Value::ArrayMethod(o, name) if name == "Remove" || name == "Delete" => {
-                self.numeric_arrays.invalidate(&o);
-                if values.len() != 1 {
-                    return Err(format!("Array.{name} expects index").into());
-                }
-                let n = values[0].number()?;
-                let mut a = o.borrow_mut();
-                let len = a.get("length").ok_or("array length missing")?.number()? as usize;
-                if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n as usize >= len {
-                    return Err(format!("Array.{name} index outside array").into());
-                }
-                let removed = a.remove(&(n as usize).to_string()).unwrap_or(Value::Null);
-                // A registry may use OIDs as sparse array indices. Shift only
-                // present elements rather than iterating hundreds of millions
-                // of holes, preserving non-index properties.
-                let shifted = a
-                    .iter()
-                    .filter_map(|(key, value)| {
-                        let i = array_index(key, len)?;
-                        (i > n as usize).then(|| (key.clone(), i - 1, value.clone()))
-                    })
-                    .collect::<Vec<_>>();
-                for (key, _, _) in &shifted {
-                    a.remove(key);
-                }
-                for (_, i, value) in shifted {
-                    a.insert(i.to_string(), value);
-                }
-                a.remove(&(len - 1).to_string());
-                a.insert("length".into(), Value::numeric((len - 1) as f64));
-                // KS Delete is also used as pop by mp_CMtArray. Keep the
-                // existing Remove result while returning Delete's removed item.
-                Ok(if name == "Delete" {
-                    removed
-                } else {
-                    Value::Null
-                })
-            }
-            Value::ArrayMethod(o, name) if name == "search" => self.array_search(o, values.clone()),
-            Value::ArrayMethod(o, name) if matches!(name.as_str(), "splice" | "slice" | "shift" | "reverse") => self.array_mutation(o, &name, &values),
-            Value::ArrayMethod(o, name) if name == "concat" => {
-                let mut items = Vec::new();
-                for value in std::iter::once(Value::Array(o)).chain(values.iter().cloned()) {
-                    if let Value::Array(array) = value {
-                        let a = array.borrow();
-                        let len = a["length"].number()? as usize;
-                        if len > u32::MAX as usize - items.len() {
-                            return Err("KS concat array limit".into());
-                        }
-                        for i in 0..len {
-                            items.push(a.get(&i.to_string()).cloned().unwrap_or(Value::Null));
-                        }
-                    } else {
-                        if items.len() >= u32::MAX as usize {
-                            return Err("KS concat array limit".into());
-                        }
-                        items.push(value);
-                    }
-                }
-                let len = items.len();
-                let mut map: HashMap<_, _> = items
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| (i.to_string(), v))
-                    .collect();
-                map.insert("length".into(), Value::numeric(len as f64));
-                Ok(Value::Array(Rc::new(RefCell::new(map))))
-            }
-            Value::ArrayMethod(o, name) if name == "sort" => {
-                if values.len() > 1 {
-                    return Err("sort expects at most one comparator".into());
-                }
-                let comparator = match values.first() {
-                    None => None,
-                    Some(Value::Function(f)) => Some(f.clone()),
-                    _ => return Err(Fault::api(7002, "sort comparator must be a function")),
-                };
-                let len = o
-                    .borrow()
-                    .get("length")
-                    .ok_or("array length missing")?
-                    .number()? as usize;
-                let mut items = (0..len)
-                    .map(|i| {
-                        o.borrow()
-                            .get(&i.to_string())
-                            .cloned()
-                            .unwrap_or(Value::Null)
-                    })
-                    .collect::<Vec<_>>();
-                // Native splits at n/2 before merging. The default comparator
-                // compares Integer pairs only; other pairs choose the right
-                // element. A bottom-up merge changes mixed-array results.
-                let mut ranges = vec![(0, len, false)];
-                while let Some((start, end, merge)) = ranges.pop() {
-                    if end - start < 2 { continue; }
-                    let mid = start + (end - start) / 2;
-                    if !merge {
-                        ranges.push((start, end, true));
-                        ranges.push((mid, end, false));
-                        ranges.push((start, mid, false));
-                        continue;
-                    }
-                    {
-                        let old = items[start..end].to_vec();
-                        let (mut a, mut b) = (start, mid);
-                        for target in start..end {
-                            self.tick()?;
-                            let left = if b == end {
-                                true
-                            } else if a == mid {
-                                false
-                            } else if let Some(f) = &comparator {
-                                let n = self
-                                    .invoke(
-                                        f.clone(),
-                                        vec![old[a-start].clone(), old[b-start].clone()],
-                                        None,
-                                        "Array.sort comparator".into(),
-                                    )?
-                                    .number()?;
-                                n.is_nan() || n <= 0.0
-                            } else {
-                                match (&old[a-start], &old[b-start]) {
-                                    (Value::Number(Number::Integer(a)), Value::Number(Number::Integer(b))) => a <= b,
-                                    _ => false,
-                                }
-                            };
-                            if left {
-                                items[target] = old[a-start].clone();
-                                a += 1;
-                            } else {
-                                items[target] = old[b-start].clone();
-                                b += 1;
-                            }
-                        }
-                    }
-                }
-                {
-                    self.numeric_arrays.invalidate(&o);
-                    let mut map = o.borrow_mut();
-                    for (i, v) in items.into_iter().enumerate() {
-                        map.insert(i.to_string(), v);
-                    }
-                }
-                Ok(Value::Array(o))
-            }
+            Value::ArrayMethod(o, name) if name == "search" => self.array_search(o, &values),
+            Value::ArrayMethod(o, name) if matches!(name.as_str(), "splice" | "slice" | "shift" | "reverse" | "Delete") => self.array_mutation(o, &name, &values),
+            Value::ArrayMethod(o, name) if name == "concat" => self.array_concat(o, &values),
+            Value::ArrayMethod(o, name) if name == "sort" => self.array_sort(o, &values),
+            Value::ArrayMethod(o, name) if name == "join" => self.array_join(o, &values),
+            Value::ArrayMethod(_, name) if name == "toString" => Ok(Value::Null),
             Value::ArrayMethod(o, name) => {
                 let mut map = o.borrow_mut();
                 let len = map.get("length").unwrap().number()? as usize;
                 match name.as_str() {
-                    "toString" if values.is_empty() => Ok(Value::Null),
                     "unshift" => {
                         let count = values.len();
                         let next = len.checked_add(count)
@@ -4464,9 +4348,6 @@ impl<'a> Runtime<'a> {
                     }
                     "pop" => {
                         self.numeric_arrays.invalidate(&o);
-                        if !values.is_empty() {
-                            return Err("pop takes no arguments".into());
-                        }
                         if len == 0 {
                             return Ok(Value::Null);
                         }
@@ -4474,60 +4355,7 @@ impl<'a> Runtime<'a> {
                         map.insert("length".into(), Value::numeric((len - 1) as f64));
                         Ok(v)
                     }
-                    "join" => {
-                        if values.len() > 1 {
-                            return Err("join takes at most one separator".into());
-                        }
-                        // KS defaults to an empty separator (e.g. the native
-                        // exchange filename joins court-number fragments).
-                        let sep = values.first().map(Value::text).unwrap_or_default();
-                        let mut out = String::new();
-                        let mut present = map
-                            .iter()
-                            .filter_map(|(key, value)| array_index(key, len).map(|i| (i, value)))
-                            .collect::<Vec<_>>();
-                        present.sort_unstable_by_key(|(i, _)| *i);
-                        let mut separators = 0;
-                        for (i, value) in present {
-                            self.tick()?;
-                            let item = value.text();
-                            let gap = i - separators;
-                            let extra = gap
-                                .checked_mul(sep.len())
-                                .and_then(|n| n.checked_add(item.len()))
-                                .ok_or("KS string length overflow")?;
-                            if out
-                                .len()
-                                .checked_add(extra)
-                                .filter(|n| *n <= 4 * 1024 * 1024)
-                                .is_none()
-                            {
-                                return Err("KS string limit".into());
-                            }
-                            if !sep.is_empty() {
-                                out.push_str(&sep.repeat(gap));
-                            }
-                            out.push_str(&item);
-                            separators = i;
-                        }
-                        let tail = len.saturating_sub(1).saturating_sub(separators);
-                        let extra = tail
-                            .checked_mul(sep.len())
-                            .ok_or("KS string length overflow")?;
-                        if out
-                            .len()
-                            .checked_add(extra)
-                            .filter(|n| *n <= 4 * 1024 * 1024)
-                            .is_none()
-                        {
-                            return Err("KS string limit".into());
-                        }
-                        if !sep.is_empty() {
-                            out.push_str(&sep.repeat(tail));
-                        }
-                        Ok(Value::String(out.into()))
-                    }
-                    _ => unreachable!(),
+                    _ => Err(Fault::api(7010, "Unknown method")),
                 }
             }
             Value::StringMethod(receiver, name) => {
@@ -5980,7 +5808,7 @@ impl<'a> Runtime<'a> {
             Value::Null if receiver.is_none() && matches!(label.as_str(), "isNaN" | "isFinite") => {
                 Err(Fault::api(7010, "Unknown method"))
             }
-            Value::Null if matches!(&receiver, Some(Value::Date(_))) => {
+            Value::Null if matches!(&receiver, Some(Value::Date(_) | Value::Array(_))) => {
                 Err(Fault::api(7010, "Unknown method"))
             }
             Value::Null if matches!(&receiver, Some(Value::RegistryKey(_) | Value::RegistryValue(_))) => {
@@ -6333,6 +6161,7 @@ fn equal(a: &Value, b: &Value) -> bool {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Object(a), Value::Object(b))
         | (Value::Array(a), Value::Array(b))
+        | (Value::OleArray(a), Value::OleArray(b))
         | (Value::Arguments(a), Value::Arguments(b))
         | (Value::ReadOnlyObject(a), Value::ReadOnlyObject(b)) => Rc::ptr_eq(a, b),
         (Value::Xml(a), Value::Xml(b)) => Arc::ptr_eq(a, b),

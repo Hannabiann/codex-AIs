@@ -15,6 +15,7 @@ type WeakObject = Weak<RefCell<HashMap<String, Value>>>;
 enum Kind {
     Object,
     Array,
+    OleArray,
     ReadOnly,
 }
 #[derive(Clone)]
@@ -285,7 +286,7 @@ impl Local {
                     f.borrow().local_parts().iter().all(|p| visit(local, &Value::Object(p.clone()), seen))
                 }
                 Value::Host(h) => h.transferable(),
-                Value::Object(object) | Value::Array(object) | Value::ReadOnlyObject(object) => {
+                Value::Object(object) | Value::Array(object) | Value::OleArray(object) | Value::ReadOnlyObject(object) => {
                     if let Some((owner, _)) = link(object) {
                         return Arc::ptr_eq(&owner.graph, &local.graph);
                     }
@@ -460,6 +461,7 @@ impl Local {
             }
             Value::Object(o) => Stored::Object(self.export_object(o)?, Kind::Object),
             Value::Array(o) => Stored::Object(self.export_object(o)?, Kind::Array),
+            Value::OleArray(o) => Stored::Object(self.export_object(o)?, Kind::OleArray),
             Value::ReadOnlyObject(o) => Stored::Object(self.export_object(o)?, Kind::ReadOnly),
             Value::ReadStream(s) => Stored::InputStream(self.export_object(&s.properties)?,s.identity.clone(),s.core.clone(),s.text_cursor.clone()),
             Value::File(f) => Stored::ReadFile(self.export_object(&f.properties)?,f.path.clone()),
@@ -671,6 +673,7 @@ impl Local {
                 match kind {
                     Kind::Object => Value::Object(object),
                     Kind::Array => Value::Array(object),
+                    Kind::OleArray => Value::OleArray(object),
                     Kind::ReadOnly => Value::ReadOnlyObject(object),
                 }
             }
@@ -862,6 +865,11 @@ impl Drop for Local {
         }
     }
 }
+// Shared maps can be replaced at the same length by another executor. Local
+// caches that depend on the contents must not treat a mirror as a local map.
+pub(super) fn is_shared(object: &Object) -> bool {
+    link(object).is_some()
+}
 pub(super) fn refresh(object: &Object) -> Result<(), Fault> {
     if let Some((local, id)) = link(object) {
         local.refresh(id, object)?;
@@ -987,6 +995,7 @@ fn identical(a: &Value, b: &Value) -> bool {
         (Value::String(a), Value::String(b)) => a.same(b),
         (Value::Object(a), Value::Object(b))
         | (Value::Array(a), Value::Array(b))
+        | (Value::OleArray(a), Value::OleArray(b))
         | (Value::ReadOnlyObject(a), Value::ReadOnlyObject(b))
         | (Value::Database(a), Value::Database(b))
         | (Value::Application(a), Value::Application(b)) => Rc::ptr_eq(a, b),

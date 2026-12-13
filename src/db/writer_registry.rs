@@ -4,17 +4,33 @@ use crate::db::{
     mainkey::MainKey,
     registry::{Entry, Registry},
 };
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, sync::Arc};
+
+// CreateKey is also how KS libraries open existing settings. Keep at most
+// one decoded base image, never a transaction's edits or its publication state.
+const MAX_CACHED_IMAGE: usize = 8 * 1024 * 1024;
+static LAST_CONFIG: Mutex<Option<Decoded>> = Mutex::new(None);
+
+struct Decoded {
+    path: PathBuf,
+    image: Arc<Vec<u8>>,
+    records: Arc<BTreeMap<u32, Record>>,
+    occupied: Arc<BTreeSet<u32>>,
+    registry: Registry,
+    next: u32,
+    revision: u32,
+}
 
 pub(crate) struct Transaction {
     path: PathBuf,
     before: Arc<Vec<u8>>,
-    records: BTreeMap<u32, Record>,
+    records: Arc<BTreeMap<u32, Record>>,
     changes: BTreeMap<u32, Record>,
     deleted: BTreeMap<u32, bool>,
     unindexed_titles: std::collections::BTreeSet<u32>,
     next: u32,
-    occupied: std::collections::BTreeSet<u32>,
+    occupied: Arc<BTreeSet<u32>>,
+    revision: u32,
     pub registry: Registry,
 }
 
@@ -40,16 +56,9 @@ fn link(id: u16, value: u32) -> Field {
     }
 }
 
-impl Transaction {
-    pub fn open(path: &Path, root: u32) -> Result<Self, String> {
-        let path = path.canonicalize().map_err(|e| e.to_string())?;
-        ensure_recovered(&path)?;
-        let _mutation = crate::execution::lock(&MUTATIONS)?;
-        let _lock = volume_lock(&path)?;
-        recover_locked(&path)?;
-        check_volume_budget(&path)?;
-        let before = read_image(&path)?;
-        let mut index = MainKey::from_image(before.clone())?;
+impl Decoded {
+    fn parse(path: PathBuf, image: Arc<Vec<u8>>, root: u32) -> Result<Self, String> {
+        let mut index = MainKey::from_image(image.clone())?;
         let entries = index.entries(100_000)?;
         let occupied = entries.iter().map(|e| e.oid).collect::<std::collections::BTreeSet<_>>();
         // Superseded MainKey records are not active registry values.
@@ -76,29 +85,73 @@ impl Transaction {
             .checked_sub(1).ok_or("invalid registry OID range")?;
         Ok(Self {
             path,
-            before,
-            records,
-            changes: BTreeMap::new(),
-            deleted: BTreeMap::new(),
-            unindexed_titles: Default::default(),
+            revision: crc32fast::hash(&image),
+            image,
+            records: Arc::new(records),
+            occupied: Arc::new(occupied),
             next,
-            occupied,
             registry,
         })
     }
+
+    fn transaction(&self) -> Transaction {
+        Transaction {
+            path: self.path.clone(),
+            before: self.image.clone(),
+            revision: self.revision,
+            records: self.records.clone(),
+            occupied: self.occupied.clone(),
+            registry: self.registry.clone(),
+            next: self.next,
+            changes: BTreeMap::new(),
+            deleted: BTreeMap::new(),
+            unindexed_titles: Default::default(),
+        }
+    }
+}
+
+impl Transaction {
+    pub fn open(path: &Path, root: u32) -> Result<Self, String> {
+        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        ensure_recovered(&path)?;
+        let image = {
+            let _mutation = crate::execution::lock(&MUTATIONS)?;
+            let _lock = volume_lock(&path)?;
+            recover_locked(&path)?;
+            check_volume_budget(&path)?;
+            read_image(&path)?
+        };
+        // The image is immutable. Decode outside the write locks. Commit
+        // still checks the entire original image under the publication lock.
+        if image.len() > MAX_CACHED_IMAGE || cascade::active() || report::active() {
+            return Ok(Decoded::parse(path, image, root)?.transaction());
+        }
+        let mut last = crate::execution::lock(&LAST_CONFIG)?;
+        if let Some(base) = last.as_ref() {
+            // Neither timestamps, writer generations nor CRCs suffice when
+            // the configuration may have been replaced outside this process.
+            if base.path == path && base.registry.root == root && base.image == image {
+                return Ok(base.transaction());
+            }
+        }
+        let base = Decoded::parse(path, image, root)?;
+        let transaction = base.transaction();
+        *last = Some(base);
+        Ok(transaction)
+    }
     pub fn revision(&self) -> String {
-        format!("{:08x}", crc32fast::hash(&self.before))
+        format!("{:08x}", self.revision)
     }
     fn allocate(&mut self) -> Result<u32, String> {
         loop {
             self.next = self.next.checked_add(1).ok_or("registry OID overflow")?;
-            if self.occupied.insert(self.next) { break; }
+            if Arc::make_mut(&mut self.occupied).insert(self.next) { break; }
         }
         self.deleted.remove(&self.next);
         Ok(self.next)
     }
     pub fn create_key(&mut self, path: &str) -> Result<(), String> {
-        self.registry.open(path)?; // Validate the absolute Web subtree first.
+        if self.registry.open(path)?.is_some() { return Ok(()); }
         let parts: Vec<_> = path.split('\\').filter(|s| !s.is_empty()).collect();
         let mut current = self.registry.root;
         for name in &parts[3..] {
@@ -119,7 +172,7 @@ impl Transaction {
             canonicalize(&mut record);
             self.registry.insert_key(current, id, name)?;
             self.changes.insert(id, record.clone());
-            self.records.insert(id, record);
+            Arc::make_mut(&mut self.records).insert(id, record);
             // Native RegistryRoot.CreateKey updates the key-name and parent
             // indexes, but does not add the name to the full-text dictionary.
             // SetValue has a different indexing contract (see set below).
@@ -160,7 +213,7 @@ impl Transaction {
             if let Some(old) = old {
                 self.changes.remove(&old.oid);
                 self.deleted.insert(old.oid, false);
-                self.records.remove(&old.oid);
+                Arc::make_mut(&mut self.records).remove(&old.oid);
                 self.registry.remove_value(parent, name)?;
             }
             return Ok(());
@@ -214,7 +267,7 @@ impl Transaction {
             },
         )?;
         self.changes.insert(oid, record.clone());
-        self.records.insert(oid, record);
+        Arc::make_mut(&mut self.records).insert(oid, record);
         Ok(())
     }
     pub fn delete_value(&mut self, parent: u32, name: &str) -> Result<(), String> {
@@ -233,9 +286,9 @@ impl Transaction {
         if self.records.get(&oid).is_some_and(|r| r.area == 620) {
             self.unindexed_titles.insert(oid);
         } else { self.unindexed_titles.remove(&oid); }
-        self.records.remove(&oid);
+        Arc::make_mut(&mut self.records).remove(&oid);
         self.deleted.insert(oid, false);
-        self.occupied.remove(&oid);
+        Arc::make_mut(&mut self.occupied).remove(&oid);
         self.next = self.next.min(oid.saturating_sub(1));
     }
     pub fn delete_key(&mut self, path: &str) -> Result<(), String> {
@@ -290,7 +343,7 @@ impl Transaction {
                 })
                 .collect::<Vec<_>>();
             for oid in duplicates {
-                let record = self.records.get_mut(&oid).unwrap();
+                let record = Arc::make_mut(&mut self.records).get_mut(&oid).unwrap();
                 let before = record.fields.clone();
                 let fields = Arc::make_mut(&mut record.fields);
                 fields.retain(|f| !matches!(f.id, 4 | 5));

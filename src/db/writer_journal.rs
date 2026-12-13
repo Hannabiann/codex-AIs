@@ -389,9 +389,6 @@ fn apply_shared(
 ) -> Result<usize, String> {
     let started = std::time::Instant::now();
     let stable = path(base);
-    if exists(base)? {
-        return Err("DB40 pending journal must be recovered before writing".into());
-    }
     let (temporary, mut journal) = temporary(base, "journal")?;
     journal
         .write_all(encoded)
@@ -460,6 +457,12 @@ fn publish_shared_inner(
     encoded: &[u8],
     shared: Option<&std::sync::Arc<Vec<u8>>>,
 ) -> Result<usize, String> {
+    // The publication lock is held throughout. A journal already present
+    // belongs to an earlier write. Keep this check outside error recovery:
+    // replaying an old COMMIT must never acknowledge the new image.
+    if exists(base)? {
+        return Err("DB40 pending journal must be recovered before writing".into());
+    }
     match apply_shared(base, old, new, encoded, shared, |_| Ok(())) {
         Ok(n) => Ok(n),
         Err(error) => match recover(base) {

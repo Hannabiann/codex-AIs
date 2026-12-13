@@ -19,6 +19,86 @@ pub(super) fn argument(value: Option<&Value>) -> Result<Cow<'_, str>, Fault> {
 }
 
 impl Runtime<'_> {
+    // KS distinguishes a failed conversion from an empty string. An object's
+    // conversion method may call KS again, so hold no map borrows over invoke.
+    fn concatenation_text(&mut self, value: &Value) -> Result<Option<String>, Fault> {
+        match value {
+            Value::Array(_) => return Ok(None),
+            Value::Native(n) if n == "stream.unbound" => return Ok(None),
+            Value::Object(o) if class::name(value).is_none() => {
+                if let Some(Value::Function(f)) = Self::property(o, "toString")? {
+                    let result =
+                        self.invoke_values(f, &[], Some(value.clone()), "toString".into())?;
+                    return Ok(match result {
+                        Value::String(s) => Some(s.to_string()),
+                        _ => None,
+                    });
+                }
+                let map = o.borrow();
+                if !map.contains_key("\0typename")
+                    || matches!(map.get("\0typename"), Some(Value::String(n)) if n.borrow().as_str() == "Connection")
+                {
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+        Ok(Some(value.text()))
+    }
+
+    pub(super) fn required_text(&mut self, value: &Value) -> Result<String, Fault> {
+        self.concatenation_text(value)?
+            .ok_or_else(boxed_scalar::mismatch)
+    }
+
+    pub(super) fn array_join(&mut self, owner: Object, args: &[Value]) -> Result<Value, Fault> {
+        let sep = match args.first() {
+            Some(v) => self.required_text(v)?,
+            None => String::new(),
+        };
+        let map = owner.borrow();
+        let len = map["length"].number()? as usize;
+        let mut present: Vec<_> = map
+            .iter()
+            .filter_map(|(key, value)| array_index(key, len).map(|i| (i, value.clone())))
+            .collect();
+        drop(map);
+        present.sort_unstable_by_key(|(i, _)| *i);
+        let mut out = String::new();
+        let mut append = |count: usize, item: &str| -> Result<(), Fault> {
+            let size = count
+                .checked_mul(sep.len())
+                .and_then(|n| n.checked_add(item.len()))
+                .and_then(|n| n.checked_add(out.len()));
+            if size.is_none_or(|n| n > 4 * 1024 * 1024) {
+                return Err("KS string limit".into());
+            }
+            if !sep.is_empty() && count != 0 {
+                if count == 1 {
+                    out.push_str(&sep);
+                } else {
+                    out.push_str(&sep.repeat(count));
+                }
+            }
+            out.push_str(item);
+            Ok(())
+        };
+        // A hole or null contributes an empty slot. An unconvertible object
+        // is omitted altogether, including its separator.
+        let (mut skipped, mut separators) = (0, 0);
+        for (i, value) in present {
+            self.tick()?;
+            let Some(text) = self.concatenation_text(&value)? else {
+                skipped += 1;
+                continue;
+            };
+            append(i - skipped - separators, &text)?;
+            separators = i - skipped;
+        }
+        append((len - skipped).saturating_sub(1 + separators), "")?;
+        Ok(Value::String(out.into()))
+    }
+
     pub(super) fn string_match(&mut self, text: &str, values: &[Value]) -> Result<Value, Fault> {
         if matches!(values.first(), Some(Value::Regex(_))) {
             return Err(boxed_scalar::mismatch());

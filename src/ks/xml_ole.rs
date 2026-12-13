@@ -10,6 +10,15 @@ mod xslt;
 mod sax;
 #[path = "xml_properties.rs"]
 mod properties;
+#[path = "automation_dictionary.rs"]
+mod dictionary;
+#[path = "xml_schema.rs"]
+mod schema;
+#[path = "xml_schema_cache.rs"]
+mod schema_cache;
+use schema_cache::{CompiledSchema, SchemaCache};
+#[path = "xml_xdr.rs"]
+mod xdr;
 
 pub(super) type Handle = Arc<crate::ks::shared_cell::Cell<XmlObject>>;
 const NOT_WELL_FORMED: u32 = 0xc00ce223;
@@ -103,39 +112,42 @@ impl ParseError {
 }
 
 pub(super) enum XmlObject {
+    Dictionary(dictionary::Dictionary),
     Sax(sax::Object),
     Template(xslt::Template),
     Processor(xslt::Processor),
     Implementation,
     Document(XmlDocument),
     DocumentView(Handle),
-    Schemas(BTreeMap<String, SchemaEntry>),
+    Schemas(SchemaCache),
+    SchemaInfo(Arc<schema_cache::Entry>),
+    SchemaElements(Arc<schema_cache::Entry>),
     Node(dom::NodeHandle),
     Nodes(dom::Nodes),
 }
 impl std::fmt::Debug for XmlObject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Dictionary(_) => f.write_str("Scripting.Dictionary"),
             Self::Sax(_) => f.write_str("XMLSAX"),
             Self::Template(_) => f.write_str("XSLTemplate"),
             Self::Processor(_) => f.write_str("XSLProcessor"),
             Self::Implementation => f.write_str("XMLDOMImplementation"),
             Self::Document(d) => write!(f, "XMLDocument({} nodes)", d.tree.borrow().doc.len()),
             Self::DocumentView(_) => write!(f, "XMLDocumentView"),
-            Self::Schemas(s) => write!(f, "XMLSchemaCache({} schemas)", s.len()),
+            Self::Schemas(s) => write!(f, "XMLSchemaCache({} schemas)", s.entries.len()),
+            Self::SchemaInfo(_) => f.write_str("ISchema"),
+            Self::SchemaElements(_) => f.write_str("ISchemaItemCollection"),
             Self::Node(_) => write!(f, "XMLNode"),
             Self::Nodes(_) => write!(f, "XMLNodeList"),
         }
     }
 }
-pub(super) struct SchemaEntry {
-    source: String,
-    schema: xmlschema::Schema,
-}
 pub(super) fn string_value(object: &Handle) -> String {
     dom::interface_name(&object.borrow()).unwrap_or("[object OLEobject]").into()
 }
 pub(super) struct XmlDocument {
+    legacy_datatypes: bool,
     source_path: Option<String>,
     resolve_externals: bool,
     allow_document_function: bool,
@@ -153,6 +165,7 @@ pub(super) struct XmlDocument {
 impl Default for XmlDocument {
     fn default() -> Self {
         Self {
+            legacy_datatypes: false,
             source_path: None,
             resolve_externals: false,
             allow_document_function: false,
@@ -196,199 +209,37 @@ fn parse(source: &str) -> Result<oxml::Document, String> {
     oxml::parse_with(source, limits).map_err(|e| e.to_string())
 }
 
-fn compile(source: &str, namespace: &str) -> Result<SchemaEntry, Fault> {
-    let doc = parse(source)?;
-    let root = doc.root_element().ok_or("XML schema has no root")?;
-    let name = doc
-        .element_name(root)
-        .ok_or("XML schema root is not an element")?;
-    if name.local != "schema"
-        || name.namespace.as_deref() != Some("http://www.w3.org/2001/XMLSchema")
-    {
-        return Err("XMLSchemaCache.add requires an XSD schema document".into());
-    }
-    let unsupported = xmlschema::support::unsupported(&doc);
-    if !unsupported.is_empty() {
-        return Err(format!(
-            "XSD constraints are not supported: {}",
-            unsupported
-                .iter()
-                .map(|u| u.construct.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-        .into());
-    }
-    // The cache accepts in-memory schemas. It must never turn schemaLocation
-    // into unrestricted file/network access or silently omit an import.
-    if doc.descendants().any(|id| {
-        doc.element_name(id).is_some_and(|n| {
-            n.namespace.as_deref() == Some("http://www.w3.org/2001/XMLSchema")
-                && matches!(
-                    n.local.as_str(),
-                    "import" | "include" | "redefine" | "override"
-                )
-        })
-    }) {
-        return Err(
-            "External XSD imports/includes are not supported by the in-memory schema cache".into(),
-        );
-    }
-    if doc.descendants().any(|id| {
-        doc.element_name(id).is_some_and(|n| {
-            n.namespace.as_deref() == Some("http://www.w3.org/2001/XMLSchema")
-                && (matches!(n.local.as_str(), "any" | "anyAttribute")
-                    || doc.attribute(id, "form").is_some()
-                    || doc
-                        .attribute(id, "mixed")
-                        .is_some_and(|v| v != "false" && v != "0"))
-        })
-    }) || doc.attribute(root, "attributeFormDefault") == Some("qualified")
-        || (!namespace.is_empty() && doc.attribute(root, "elementFormDefault") != Some("qualified"))
-    {
-        return Err(
-            "XSD wildcards, mixed content and local namespace overrides are not supported".into(),
-        );
-    }
-    let mut schema = xmlschema::parse_schema(source).map_err(|e| e.to_string())?;
-    if schema.target_namespace.as_deref().unwrap_or("") != namespace {
-        return Err("XMLSchemaCache namespace differs from XSD targetNamespace".into());
-    }
-    // xmlschema 0.0.14 checks undeclared attributes only when a wildcard is
-    // present. An empty namespace set expresses the XSD default: reject them.
-    fn attributes(content: &mut xmlschema::Content) {
-        if let xmlschema::Content::Sequence(p)
-        | xmlschema::Content::All(p)
-        | xmlschema::Content::Choice(p) = content
-        {
-            for p in p {
-                particle(p);
-            }
-        }
-    }
-    fn particle(p: &mut xmlschema::Particle) {
-        if p.any_attribute.is_none() && !matches!(*p.content, xmlschema::Content::Any) {
-            p.any_attribute = Some(xmlschema::Wildcard {
-                namespaces: xmlschema::NamespaceConstraint::List(Vec::new()),
-                process: xmlschema::ProcessContents::Strict,
-            });
-        }
-        attributes(&mut p.content);
-    }
-    for p in schema.elements.values_mut() {
-        particle(p);
-    }
-    for c in schema.named_complex_types.values_mut() {
-        attributes(c);
-    }
-    Ok(SchemaEntry {
-        source: source.into(),
-        schema,
-    })
-}
-
-fn validate(doc: &XmlDocument) -> ParseError {
-    let tree = doc.tree.borrow();
+fn validate(doc: &XmlDocument, loading: bool) -> ParseError {
+    // The validation response identifies elements by ordinal. Keep the
+    // same tree locked through application, but release the cache on lookup.
+    let mut tree = doc.tree.borrow_mut();
     if tree.has_dtd() {
         return match dom::parse_dtd(None, &tree.file_xml(), doc.source_path.as_deref().unwrap_or(""), doc.preserve, true, doc.resolve_externals, tree.dtd_resources.clone()) {
             Ok(_) => ParseError::default(), Err(e) => e,
         };
     }
-    let parsed = &tree.doc;
-    if parsed.root_element().is_none() {
+    let Some(root) = tree.doc.root_element() else {
         return ParseError::new(NOT_WELL_FORMED, "XML document has no valid root element");
-    }
+    };
     let Some(cache) = &doc.schemas else {
         return ParseError::new(NO_SCHEMA, "No XML schema is associated with this document");
     };
-    let cache = cache.borrow();
-    let XmlObject::Schemas(entries) = &*cache else {
-        unreachable!()
+    let namespace = tree.doc.element_name(root).and_then(|n| n.namespace.as_deref()).unwrap_or("");
+    let Some(entry) = schema_cache::lookup(cache, namespace) else {
+        return ParseError::new(NO_SCHEMA, format!("No XML schema for namespace {namespace:?}"));
     };
-    let namespace = parsed
-        .root_element()
-        .and_then(|id| parsed.element_name(id))
-        .and_then(|n| n.namespace.as_deref())
-        .unwrap_or("");
-    let Some(entry) = entries.get(namespace) else {
-        return ParseError::new(
-            NO_SCHEMA,
-            format!("No XML schema for namespace {namespace:?}"),
-        );
+    let result = match entry.compiled() {
+        Ok(CompiledSchema::Xsd(schema)) => schema.validate(&tree.file_xml())
+            .and_then(|defaults| dom::schema_defaults(&mut tree, &defaults).map_err(|e| e.to_string())),
+        Ok(CompiledSchema::Xdr(schema)) =>
+            schema.apply(&mut tree, true, loading).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
     };
-    // The dependency matches declared child elements by local name and does
-    // not reject character data in element-only content. Enforce both rules
-    // before accepting its result; the supported schemas have uniform names.
-    fn check(
-        doc: &oxml::Document,
-        id: oxml::NodeId,
-        p: &xmlschema::Particle,
-        namespace: Option<&str>,
-    ) -> Result<(), String> {
-        let name = doc.element_name(id).ok_or("XML element missing")?;
-        if name.namespace.as_deref() != namespace {
-            return Err(format!("{}: unexpected element namespace", name.local));
-        }
-        for a in doc.attributes(id) {
-            let n = doc.name(a.name).ok_or("XML attribute name missing")?;
-            if let Some(ns) = n.namespace.as_deref() {
-                if ns != "http://www.w3.org/2001/XMLSchema-instance" {
-                    return Err(format!("{}: unexpected attribute namespace", n.local));
-                }
-                match n.local.as_str() {
-                    "schemaLocation" | "noNamespaceSchemaLocation" => {}
-                    "nil" if a.value == "false" || a.value == "0" => {}
-                    // Do not silently accept dynamic types or unimplemented
-                    // nil semantics. The BRAS schema does not use either.
-                    _ => return Err(format!("xsi:{} is not supported with this value", n.local)),
-                }
-            }
-        }
-        if let xmlschema::Content::Sequence(children)
-        | xmlschema::Content::All(children)
-        | xmlschema::Content::Choice(children) = &*p.content
-        {
-            for &child in doc.children(id) {
-                if matches!(doc.kind(child), Some(oxml::NodeKind::Text(text)) if !text.trim().is_empty())
-                {
-                    return Err(format!("{}: character data is not allowed", name.local));
-                }
-                if let Some(n) = doc.element_name(child) {
-                    if let Some(decl) = children.iter().find(|p| p.name == n.local) {
-                        check(doc, child, decl, namespace)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-    if let Some(root) = parsed.root_element() {
-        if let Some(p) = parsed
-            .element_name(root)
-            .and_then(|n| entry.schema.elements.get(&n.local))
-        {
-            if let Err(e) = check(parsed, root, p, entry.schema.target_namespace.as_deref()) {
-                return ParseError::new(INVALID_CONTENT, e);
-            }
-        }
-    }
-    let report = xmlschema::validate(parsed, &entry.schema);
-    if report.is_valid() {
-        ParseError::default()
-    } else {
-        ParseError::new(
-            INVALID_CONTENT,
-            report
-                .violations
-                .iter()
-                .take(8)
-                .map(|v| format!("{}: {}", v.path, v.message))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
+    match result {
+        Ok(()) => ParseError::default(),
+        Err(e) => ParseError::new(INVALID_CONTENT, e),
     }
 }
-
 fn load(doc: &mut XmlDocument, source: String) -> bool {
     let prepared = if !doc.prohibit_dtd && dom::contains_dtd(&source) {
         Some(dom::parse_dtd(None, &source, "", doc.preserve, doc.validate_on_parse, doc.resolve_externals, BTreeMap::new()))
@@ -407,9 +258,11 @@ fn load_prepared(doc: &mut XmlDocument, source: String, prepared: Option<Result<
         }
     }
     doc.tree = dom::tree_handle(dom::Tree::new(oxml::Document::empty(), "", doc.preserve));
+    doc.tree.borrow_mut().legacy_datatypes = doc.legacy_datatypes;
     doc.parse_error = ParseError::default();
     match prepared.unwrap_or_else(||dom::Tree::parse(&source, doc.preserve).map_err(|e|ParseError::new(NOT_WELL_FORMED,e))) {
-        Ok(tree) => {
+        Ok(mut tree) => {
+            tree.legacy_datatypes = doc.legacy_datatypes;
             doc.tree = dom::tree_handle(tree);
         }
         Err(e) => {
@@ -417,8 +270,26 @@ fn load_prepared(doc: &mut XmlDocument, source: String, prepared: Option<Result<
             return false;
         }
     }
+    if !doc.validate_on_parse {
+        if let Some(cache) = &doc.schemas {
+            let mut tree = doc.tree.borrow_mut();
+            let ns = tree.doc.root_element().and_then(|id| tree.doc.element_name(id))
+                .and_then(|name| name.namespace.as_deref()).unwrap_or("");
+            if let Some(entry) = schema_cache::lookup(cache, ns).filter(|e| e.legacy) {
+                if let Ok(CompiledSchema::Xdr(schema)) = entry.compiled() {
+                    if let Err(e) = schema.apply(&mut tree, false, true) {
+                        doc.parse_error = ParseError::new(INVALID_CONTENT, e.to_string());
+                    }
+                }
+            }
+        }
+    }
     if doc.validate_on_parse && doc.schemas.is_some() {
-        doc.parse_error = validate(doc);
+        doc.parse_error = validate(doc,true);
+        if doc.parse_error.code != 0 {
+            doc.tree=dom::tree_handle(dom::Tree::new(oxml::Document::empty(),"",doc.preserve));
+            doc.tree.borrow_mut().legacy_datatypes=doc.legacy_datatypes;
+        }
     }
     doc.parse_error.code == 0
 }
@@ -449,6 +320,7 @@ pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
         return Ok(Value::Xml(Arc::new(crate::ks::shared_cell::Cell::new(XmlObject::Sax(object)))));
     }
     let object = match id.as_str() {
+        "scripting.dictionary" => XmlObject::Dictionary(dictionary::Dictionary::default()),
         "msxml2.domdocument.6.0"
         | "msxml2.freethreadeddomdocument.6.0"
         | "msxml2.domdocument.4.0"
@@ -458,12 +330,13 @@ pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
         | "msxml2.domdocument"
         | "msxml2.freethreadeddomdocument"
         | "microsoft.xmldom" => XmlObject::Document(XmlDocument {
+            legacy_datatypes: !id.ends_with(".6.0"),
             resolve_externals: !id.ends_with(".6.0"),
             allow_xslt_script: !id.ends_with(".6.0"),
             prohibit_dtd: id.ends_with(".6.0"),
             ..Default::default()
         }),
-        "msxml2.xmlschemacache.6.0" => XmlObject::Schemas(BTreeMap::new()),
+        "msxml2.xmlschemacache.6.0" | "msxml2.xmlschemacache.3.0" | "msxml2.xmlschemacache" | "msxml2.xmlschemacache.4.0" => XmlObject::Schemas(SchemaCache::new(!id.ends_with(".6.0"))),
         "msxml2.xsltemplate.6.0"
         | "msxml2.xsltemplate.4.0"
         | "msxml2.xsltemplate.3.0"
@@ -479,12 +352,14 @@ pub(super) fn construct(values: &[Value]) -> Result<Value, Fault> {
             )));
         }
     };
-    Ok(Value::Xml(Arc::new(crate::ks::shared_cell::Cell::new(
-        object,
-    ))))
+    if let XmlObject::Document(doc) = &object {
+        doc.tree.borrow_mut().legacy_datatypes = doc.legacy_datatypes;
+    }
+    Ok(Value::Xml(Arc::new(crate::ks::shared_cell::Cell::new(object))))
 }
 
 pub(super) fn member(object: &Handle, key: &str) -> Result<Value, Fault> {
+    if dictionary::is_object(object) { return dictionary::member(object,key); }
     if sax::is_object(object) {
         return sax::member(object, key);
     }
@@ -514,7 +389,7 @@ fn member_inner(object: &Handle, key: &str) -> Result<Value, Fault> {
         }
     }
     match &*object.borrow() {
-        XmlObject::Template(_) | XmlObject::Processor(_) | XmlObject::Sax(_) => unreachable!(),
+        XmlObject::Template(_) | XmlObject::Processor(_) | XmlObject::Sax(_) | XmlObject::Dictionary(_) => unreachable!(),
         XmlObject::Implementation => Err(dom::error(format!(
             "Implementation member {key} is unavailable"
         ))),
@@ -540,9 +415,13 @@ fn member_inner(object: &Handle, key: &str) -> Result<Value, Fault> {
                 "MSXML document member {key} is not implemented"
             ))),
         },
-        XmlObject::Schemas(entries) => match key {
-            "length" => Ok(Value::numeric(entries.len() as f64)),
-            "add" | "get" | "remove" | "namespaceURI" => {
+        XmlObject::SchemaInfo(entry) => entry.member(key),
+        XmlObject::SchemaElements(entry) => entry.elements_member(key),
+        XmlObject::Schemas(cache) => match key {
+            "length" => Ok(Value::numeric(cache.entries.len() as f64)),
+            "validateOnLoad" if cache.legacy => Ok(Value::Null),
+            "validateOnLoad" => Ok(Value::Bool(cache.validate_on_load)),
+            "add" | "get" | "remove" | "namespaceURI" | "getSchema" => {
                 Ok(Value::XmlMethod(object.clone(), key.into()))
             }
             _ => Err(dom::error(format!(
@@ -567,10 +446,14 @@ fn document_view(object: &Handle) -> Option<Handle> {
 }
 
 pub(super) fn member_for_call(object: &Handle, key: &str) -> Result<Value, Fault> {
+    if dictionary::is_object(object) {return dictionary::member(object,key);}
     if sax::is_object(object) {
         return Ok(Value::XmlMethod(object.clone(), key.into()));
     }
     let key = properties::dispatch_name(key);
+    if key == "getSchema" && matches!(&*object.borrow(), XmlObject::Schemas(c) if !c.legacy) {
+        return Ok(Value::XmlMethod(object.clone(), key.into()));
+    }
     if matches!(key, "getProperty" | "setProperty")
         && !matches!(&*object.borrow(), XmlObject::Document(_))
         && document_view(object).is_none()
@@ -611,6 +494,7 @@ pub(super) fn member_for_call(object: &Handle, key: &str) -> Result<Value, Fault
 }
 
 pub(super) fn set_property(object: &Handle, key: &str, value: Value) -> Result<(), Fault> {
+    if dictionary::is_object(object) { return dictionary::set(object,key,value); }
     if sax::is_object(object) {
         return sax::set(object, key, value);
     }
@@ -642,6 +526,14 @@ fn set_property_inner(object: &Handle, key: &str, value: Value) -> Result<(), Fa
     ) {
         if let Some(n) = dom::context(object) {
             return dom::set(&n, key, &value);
+        }
+    }
+    if key == "validateOnLoad" {
+        let enabled = properties::boolean(&value)?;
+        if let XmlObject::Schemas(cache) = &mut *object.borrow_mut() {
+            if cache.legacy { return Err(dom::error("validateOnLoad requires an XSD schema cache")); }
+            cache.validate_on_load = enabled;
+            return Ok(());
         }
     }
     let schemas = if key == "schemas" {
@@ -725,6 +617,7 @@ impl Runtime<'_> {
         values: &[Value],
     ) -> Result<Value, Fault> {
         crate::execution::check()?;
+        if dictionary::is_object(&object) { return dictionary::call(object,method,values); }
         if sax::is_object(&object) {
             return sax::call(self, object, method, values);
         }
@@ -777,77 +670,7 @@ impl Runtime<'_> {
             return result;
         }
         if matches!(&*object.borrow(), XmlObject::Schemas(_)) {
-            match (method, values) {
-                ("add", [namespace, source]) => {
-                    let source = match source {
-                        Value::String(path) => self.xml_file_text(&path.borrow())?,
-                        Value::Xml(doc) if !Arc::ptr_eq(&object, doc) => match &*doc.borrow() {
-                            XmlObject::Document(doc) => {
-                                let t = doc.tree.borrow();
-                                t.xml(t.doc.root(), true)
-                            }
-                            _ => {
-                                return Err(dom::error(
-                                    "XMLSchemaCache.add requires an XML document",
-                                ))
-                            }
-                        },
-                        _ => {
-                            return Err(dom::error(
-                                "XMLSchemaCache.add requires an in-memory XML document",
-                            ))
-                        }
-                    };
-                    let namespace = namespace.text();
-                    let entry = compile(&source, &namespace).map_err(dom::error)?;
-                    crate::execution::check()?;
-                    let mut cache = object.borrow_mut();
-                    let XmlObject::Schemas(entries) = &mut *cache else {
-                        unreachable!()
-                    };
-                    entries.insert(namespace, entry);
-                    return Ok(Value::Null);
-                }
-                ("get", [namespace]) => {
-                    let cache = object.borrow();
-                    let XmlObject::Schemas(entries) = &*cache else {
-                        unreachable!()
-                    };
-                    return match entries.get(&namespace.text()) {
-                        Some(entry) => from_source(entry.source.clone(), false),
-                        None => Ok(Value::Null),
-                    };
-                }
-                ("remove", [namespace]) => {
-                    let mut cache = object.borrow_mut();
-                    let XmlObject::Schemas(entries) = &mut *cache else {
-                        unreachable!()
-                    };
-                    entries.remove(&namespace.text());
-                    return Ok(Value::Null);
-                }
-                ("namespaceURI", [index]) => {
-                    let index = index.number()?;
-                    if !index.is_finite() || index < 0.0 || index.fract() != 0.0 {
-                        return Err(dom::error("Invalid schema cache index"));
-                    }
-                    let cache = object.borrow();
-                    let XmlObject::Schemas(entries) = &*cache else {
-                        unreachable!()
-                    };
-                    return entries
-                        .keys()
-                        .nth(index as usize)
-                        .cloned()
-                        .map(|s| Value::String(s.into()))
-                        .ok_or_else(|| dom::error("Schema cache index is out of range"));
-                }
-                _ => {
-                    return Err(dom::error(format!(
-                        "XMLSchemaCache.{method}: unsupported arguments"
-                    )))
-                }
-            }
+            return schema_cache::call(self, &object, method, values);
         }
         if !matches!(&*object.borrow(), XmlObject::Document(_)) {
             return Err(dom::error(format!("{method} requires an XML document")));
@@ -914,7 +737,7 @@ impl Runtime<'_> {
                     unreachable!()
                 };
                 // validate() returns a separate error object, without replacing parseError.
-                let result = validate(doc).value();
+                let result = validate(doc,false).value();
                 crate::execution::check()?;
                 Ok(result)
             }

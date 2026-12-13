@@ -436,6 +436,9 @@ impl Sessions {
             if self.runtimes.len() + self.failures.len() >= 32 {
                 return Err(VmError("KS catalog context limit (32)".into()));
             }
+            let profile = std::env::var_os("KODEKS_PROFILE")
+                .is_some_and(|s| s == "1")
+                .then(std::time::Instant::now);
             let ready = self.shared_catalogs.read()
                 .map_err(|_| VmError("KS catalog state poisoned".into()))?.get(&dir.path).cloned();
             let globals = if ready.is_some() { ready } else if let Some(owner) = &self.owner {
@@ -454,6 +457,7 @@ impl Sessions {
                     }
                 })
             } else { None };
+            let wait = profile.map(|t| t.elapsed()).unwrap_or_default();
             let mut runtime =
                 match create_runtime_mode(engine.clone(), dir.clone(), self.owner.is_some()) {
                     Ok(r) => r,
@@ -468,7 +472,15 @@ impl Sessions {
             if self.owner.is_some() {
                 runtime.make_http_replica();
             }
+            let loaded = profile.map(|t| t.elapsed()).unwrap_or_default();
             let globals = runtime.share_startup(globals).map_err(VmError)?;
+            if let Some(started) = profile {
+                eprintln!(
+                    "KS startup profile: dir={} replica={} owner_wait_us={} load_us={} share_us={}",
+                    dir.path, self.owner.is_some(), wait.as_micros(), (loaded - wait).as_micros(),
+                    (started.elapsed() - loaded).as_micros(),
+                );
+            }
             if self.owner.is_none() {
                 self.shared_catalogs.write().map_err(|_| VmError("KS catalog state poisoned".into()))?
                     .insert(dir.path.clone(), globals);
@@ -509,6 +521,11 @@ impl Sessions {
             if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") && object == "title" {
                 source = source.replace("Application.Version", "Application.RuntimeVersion");
                 source = source
+                    .replacen(
+                        "</B></FONT><BR><BR>",
+                        r#"</B></FONT><BR><A HREF="https://github.com/Hannabiann/codex-AIs" TARGET="_blank" REL="noopener noreferrer">codex-AIs на GitHub</A><BR><BR>"#,
+                        1,
+                    )
                     .replace(
                         "var localHost = new INetAddr();",
                         "var localHost = [Application.RuntimeListenAddress];",

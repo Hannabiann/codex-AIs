@@ -91,8 +91,8 @@ fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'stati
         Value::RegistryValue(v) => ("RegistryValue", format!("{} ({}): {}", atom(&v.name), atom(&v.kind), if secret(&v.name) { "[hidden]".into() } else { atom(&v.value) })),
         Value::Function(f) => ("Function", function_name(f)),
         Value::Native(n) => ("Native function", atom(n)),
-        Value::Object(o) | Value::Array(o) | Value::Arguments(o) | Value::ReadOnlyObject(o) | Value::Database(o) | Value::Application(o) => {
-            let kind = match v { Value::Array(_) => "Array", Value::Arguments(_) => "Arguments", _ => "Object" };
+        Value::Object(o) | Value::Array(o) | Value::OleArray(o) | Value::Arguments(o) | Value::ReadOnlyObject(o) | Value::Database(o) | Value::Application(o) => {
+            let kind = match v { Value::Array(_) => "Array", Value::OleArray(_) => "OLEarray", Value::Arguments(_) => "Arguments", _ => "Object" };
             let id = Rc::as_ptr(o) as usize;
             if seen.contains(&id) { return (kind, "[cycle]".into()); }
             let Ok(map) = o.try_borrow() else { return (kind, "[borrowed]".into()) };
