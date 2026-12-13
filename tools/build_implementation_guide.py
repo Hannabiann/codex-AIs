@@ -1,4 +1,4 @@
-"""Build Markdown and PDF from docs/guides/codex-AIs-implementation-0.32.html.
+"""Build Markdown and PDF from docs/guides/codex-AIs-implementation-0.46.html.
 
 Python 3 + reportlab. No database, original KS, server or Office is needed.
 Usage: python tools/build_implementation_guide.py [--font-dir DIRECTORY]
@@ -12,7 +12,7 @@ import re
 import textwrap
 
 ROOT=Path(__file__).resolve().parents[1]
-SOURCE=ROOT/'docs/guides/codex-AIs-implementation-0.32.html'
+SOURCE=ROOT/'docs/guides/codex-AIs-implementation-0.46.html'
 VOID={'meta','br','hr','img','input','link','wbr','source'}
 
 class Node:
@@ -60,7 +60,7 @@ def md_inline(n,refs):
         dest=n.attrs.get('href','')
         if dest.lstrip('#') in refs:
             path,line=refs[dest[1:]].rsplit(':',1)
-            dest=f'https://github.com/Hannabiann/codex-AIs/blob/v0.32/{path}#L{line}'
+            dest=f'https://github.com/Hannabiann/codex-AIs/blob/v0.46/{path}#L{line}'
         elif dest and not dest.startswith(('#','http:','https:')):
             dest='guides/'+dest
         return '['+inner+']('+dest+')'
@@ -99,13 +99,13 @@ def md_blocks(n,refs):
 def markdown(tree):
     refs=source_links(tree)
     sections=[x for x in tree.find('section') if x.attrs.get('id')!='sources']
-    text='# Как работает Codex-AIs 0.32\n\nПуть HTTP-запроса, разбор KS и SQL, тома DB4, параллельная работа и восстановление записи.\n\n'
-    text+='[PDF](guides/codex-AIs-implementation-0.32.pdf) · [HTML](guides/codex-AIs-implementation-0.32.html) · [Пример KS](guides/example.ks)\n\n'
-    text+='Исходники: 0.32, тег `v0.32`. Проверено 28 ноября 2026 года.\n\n## Содержание\n\n'
+    text='# Как работает Codex-AIs 0.46\n\nПуть HTTP-запроса, разбор KS и SQL, тома DB4, параллельная работа и восстановление записи.\n\n'
+    text+='[PDF](guides/codex-AIs-implementation-0.46.pdf) · [HTML](guides/codex-AIs-implementation-0.46.html) · [Пример KS](guides/example.ks)\n\n'
+    text+='Исходники: 0.46, тег `v0.46`. Проверено 13 декабря 2026 года.\n\n## Содержание\n\n'
     text+='\n'.join('- ['+x.child('h2').text()+'](#'+slug(x.child('h2').text())+')' for x in sections)+'\n\n'
     text+='\n\n'.join(md_blocks(x,refs) for x in sections)
     text+='\n\n---\n\nHTML — редактируемый источник этого руководства. Markdown и PDF обновляются командой `python tools/build_implementation_guide.py` (нужен ReportLab). [Правила доработки](DEVELOPMENT.md) · [Указатель документов](README.md).\n'
-    (ROOT/'docs/IMPLEMENTATION_0.32.md').write_text(text,encoding='utf-8',newline='\n')
+    (ROOT/'docs/IMPLEMENTATION_0.46.md').write_text(text,encoding='utf-8',newline='\n')
 
 def pdf(tree,font_dir=None):
     from reportlab.pdfbase import pdfmetrics
@@ -165,18 +165,18 @@ def pdf(tree,font_dir=None):
                 self.canv.bookmarkPage(f.bookmark)
                 self.canv.addOutlineEntry(f.getPlainText(),f.bookmark,0)
                 self.notify('TOCEntry',(0,f.getPlainText(),self.page,f.bookmark))
-    path=ROOT/'docs/guides/codex-AIs-implementation-0.32.pdf'
-    doc=GuideDoc(str(path),pagesize=A4,leftMargin=50,rightMargin=50,topMargin=52,bottomMargin=46,title='Как работает Codex-AIs 0.32',author='codex-AIs contributors',pageCompression=1)
+    path=ROOT/'docs/guides/codex-AIs-implementation-0.46.pdf'
+    doc=GuideDoc(str(path),pagesize=A4,leftMargin=50,rightMargin=50,topMargin=52,bottomMargin=46,title='Как работает Codex-AIs 0.46',author='codex-AIs contributors',pageCompression=1)
     def page(canvas,doc):
         canvas.saveState();canvas.setStrokeColor(line)
         canvas.line(50,A4[1]-35,A4[0]-50,A4[1]-35)
         canvas.setFont('Body',8);canvas.setFillColor(colors.HexColor('#566779'))
-        canvas.drawString(50,A4[1]-27,'Codex-AIs 0.32 | KS, SQL и DB4')
-        canvas.drawString(50,26,'Описание реализации | 28 ноября 2026')
+        canvas.drawString(50,A4[1]-27,'Codex-AIs 0.46 | KS, SQL и DB4')
+        canvas.drawString(50,26,'Описание реализации | 13 декабря 2026')
         canvas.drawRightString(A4[0]-50,26,str(doc.page));canvas.restoreState()
     doc.addPageTemplates(PageTemplate(id='guide',frames=[Frame(50,46,width,A4[1]-98,id='body',leftPadding=0,rightPadding=0,topPadding=0,bottomPadding=0)],onPage=page))
-    story=[Spacer(1,75),Paragraph('Как работает<br/>Codex-AIs 0.32',styles['h1']),Paragraph('Приём запросов, разбор и исполнение KS, SQL по томам DB4, параллельная работа и восстановление записи.',styles['p']),Spacer(1,24),Paragraph('Для знакомства с программой и чтения её исходного кода',styles['h3']),Paragraph('Сначала - общий путь запроса и термины. Затем - алгоритмы, структуры данных и конкретные функции. Для первых разделов знание Rust не требуется.',styles['p']),Spacer(1,25),Paragraph('Исходники 0.32<br/>Тег v0.32<br/>28 ноября 2026 года',styles['small']),Spacer(1,20),Paragraph('Учебные имена, запросы и OID вымышлены. Пример KS и разбор учебного SQL проверены на сборке 0.32.',styles['small']),PageBreak(),Paragraph('Содержание',styles['h2'])]
-    toc=TableOfContents();toc.levelStyles=[ParagraphStyle('TOC',parent=styles['p'],fontSize=10,leading=15,leftIndent=0,rightIndent=20,spaceBefore=6)]
+    story=[Spacer(1,62),Paragraph('Как работает<br/>Codex-AIs 0.46',styles['h1']),Paragraph('Приём запросов, разбор и исполнение KS, SQL по томам DB4, параллельная работа и восстановление записи.',styles['p']),Spacer(1,24),Paragraph('Руководство для разработчика и администратора',styles['h3']),Paragraph('Начните с пути запроса. Для разбора конкретной задачи перейдите к примерам в разделах 20–26. Для первых разделов знание Rust не требуется.',styles['p']),Spacer(1,25),Paragraph('Исходники 0.46<br/>Тег v0.46<br/>13 декабря 2026 года',styles['small']),Spacer(1,20),Paragraph('Учебные имена, запросы и OID вымышлены. В разделах 20–26 приведены примеры для самостоятельной проверки.',styles['small']),PageBreak(),Paragraph('Содержание',styles['h2'])]
+    toc=TableOfContents();toc.levelStyles=[ParagraphStyle('TOC',parent=styles['p'],fontSize=10,leading=13,leftIndent=0,rightIndent=20,spaceBefore=1,spaceAfter=1)]
     story.extend([toc,PageBreak()])
 
     def blocks(n):
@@ -216,7 +216,11 @@ def pdf(tree,font_dir=None):
                 out.append(KeepTogether([box,Spacer(1,6),para(x.child('figcaption'),'small'),Spacer(1,6)]))
             elif x.tag=='div' and 'table-wrap' in x.attrs.get('class',''):
                 rows=[[para(c,'cell') for c in nodes(r)] for r in x.find('tr')]
-                count=len(rows[0]);widths=[width*.29,width*.71] if count==2 else [width*.21,width*.48,width*.31]
+                count=len(rows[0])
+                if not count or any(len(row)!=count for row in rows):
+                    raise ValueError('Each row must have the same number of columns')
+                ratios={2:(.29,.71),3:(.22,.42,.36),4:(.14,.24,.28,.34)}
+                widths=[width*r for r in ratios.get(count,[1/count]*count)]
                 table=Table(rows,colWidths=widths,repeatRows=1,hAlign='LEFT')
                 table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#e4eff2')),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#f8fafb')]),('GRID',(0,0),(-1,-1),.35,line),('VALIGN',(0,0),(-1,-1),'TOP'),('LEFTPADDING',(0,0),(-1,-1),8),('RIGHTPADDING',(0,0),(-1,-1),8),('TOPPADDING',(0,0),(-1,-1),7),('BOTTOMPADDING',(0,0),(-1,-1),7)]))
                 out.extend([table,Spacer(1,12)])
@@ -225,7 +229,7 @@ def pdf(tree,font_dir=None):
                     entries=[]
                     for y in nodes(x):
                         key=y.attrs['id'];path,line_no=refs[key].rsplit(':',1)
-                        url=f'https://github.com/Hannabiann/codex-AIs/blob/v0.32/{path}#L{line_no}'
+                        url=f'https://github.com/Hannabiann/codex-AIs/blob/v0.46/{path}#L{line_no}'
                         text='<a name="'+key+'"/><link href="'+url+'" color="#155e75">'+escape(refs[key])+'</link>'
                         marker=y.child('code').text()
                         if marker.strip() not in ('use','impl','pub','pub struct'):
@@ -243,7 +247,7 @@ def pdf(tree,font_dir=None):
                     text=anchor+prefix+inline(y)
                     if y.attrs.get('id') in refs:
                         path,line_no=refs[y.attrs['id']].rsplit(':',1)
-                        url=f'https://github.com/Hannabiann/codex-AIs/blob/v0.32/{path}#L{line_no}'
+                        url=f'https://github.com/Hannabiann/codex-AIs/blob/v0.46/{path}#L{line_no}'
                         text+='<br/><link href="'+url+'" color="#155e75">Открыть исходник на GitHub</link>'
                     out.append(Paragraph(text,styles[kind]))
             else:out.extend(blocks(x))

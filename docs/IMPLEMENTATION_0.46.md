@@ -1,10 +1,10 @@
-# Как работает Codex-AIs 0.32
+# Как работает Codex-AIs 0.46
 
 Путь HTTP-запроса, разбор KS и SQL, тома DB4, параллельная работа и восстановление записи.
 
-[PDF](guides/codex-AIs-implementation-0.32.pdf) · [HTML](guides/codex-AIs-implementation-0.32.html) · [Пример KS](guides/example.ks)
+[PDF](guides/codex-AIs-implementation-0.46.pdf) · [HTML](guides/codex-AIs-implementation-0.46.html) · [Пример KS](guides/example.ks)
 
-Исходники: 0.32, тег `v0.32`. Проверено 28 ноября 2026 года.
+Исходники: 0.46, тег `v0.46`. Проверено 13 декабря 2026 года.
 
 ## Содержание
 
@@ -27,6 +27,13 @@
 - [17. Ошибки, отмена и диагностика](#17-ошибки-отмена-и-диагностика)
 - [18. Как читать Rust-код и искать причину проблемы](#18-как-читать-rust-код-и-искать-причину-проблемы)
 - [19. Что важно сохранить при доработке](#19-что-важно-сохранить-при-доработке)
+- [20. Путь одной карточки от URL до ответа](#20-путь-одной-карточки-от-url-до-ответа)
+- [21. Как проверить выборку на четырёх объектах](#21-как-проверить-выборку-на-четырёх-объектах)
+- [22. Один сеанс Word и несколько очередей](#22-один-сеанс-word-и-несколько-очередей)
+- [23. Как отчёт читает базу во время записи](#23-как-отчёт-читает-базу-во-время-записи)
+- [24. Отмена удаления и запуск после сбоя](#24-отмена-удаления-и-запуск-после-сбоя)
+- [25. Где искать различия между комплектами](#25-где-искать-различия-между-комплектами)
+- [26. Как измерять и проверять изменения](#26-как-измерять-и-проверять-изменения)
 
 ## 1. Что выполняет программа
 
@@ -53,7 +60,17 @@ flowchart TD
 
 KS похож синтаксисом на JavaScript, но выполняется собственным интерпретатором. Браузерный JavaScript в готовой странице — другой код, работающий уже на компьютере пользователя. SQL здесь — собственный диалект запросов к объектам DB4, без отдельного сервера PostgreSQL, SQL Server или SQLite.
 
-Точки входа: [src/main.rs:27](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/main.rs#L27); [src/vm.rs:386](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/vm.rs#L386); [src/ks/sql.rs:1014](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/sql.rs#L1014).
+Точки входа: [src/main.rs:29](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/main.rs#L29); [src/vm.rs:497](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/vm.rs#L497); [src/ks/sql.rs:1211](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/sql.rs#L1211).
+
+### С чего начать чтение
+
+| Задача | Какие разделы открыть | Что проследить |
+|---|---|---|
+| Понять работу формы | 4–9, 20 | Как параметр URL становится значением KS и почему выбирается конкретная программа. |
+| Проверить найденные документы | 10–13, 21 | Как получить и проверить список кандидатов, что происходит с разными редакциями. |
+| Разобрать ожидание Word | 5, 16, 22 | Как маршрутизируется серия запросов и кто держит состояние. |
+| Проверить сохранение или отчёт | 14–15, 23–24 | Где проходит граница публикации и какая версия доступна читателю. |
+| Найти расхождение в новой сборке | 17–19, 25–26 | Как отделить различия языка, API, данных и клиентской программы. |
 
 ## 2. Термины и устройство данных
 
@@ -93,13 +110,13 @@ pub struct Record {
 }
 ```
 
-[src/db/fields.rs:253](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/fields.rs#L253)
+[src/db/fields.rs:253](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/fields.rs#L253)
 
 `Record.area` задаёт область; `fields` хранит последовательность полей. `Arc` позволяет передавать один неизменяемый набор полей без полного копирования. В отличие от обычной строки SQL-таблицы, один номер атрибута может встречаться несколько раз.
 
 При доступе к объекту учитывается порядок томов и отметки удаления. Совпадение OID в старом и рабочем томах не означает два независимых документа для пользователя. Контекст выбирает видимую запись; устаревшее попадание в индекс не должно возвращать уже заменённый или удалённый объект.
 
-[src/db/context.rs:1277](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/context.rs#L1277); [src/db/schema.rs:4](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/schema.rs#L4).
+[src/db/context.rs:1370](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/context.rs#L1370); [src/db/schema.rs:4](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/schema.rs#L4).
 
 ## 3. Что происходит при запуске EXE
 
@@ -113,7 +130,7 @@ pub struct Record {
 
 Регистрация тома и чтение всего его содержимого — разные операции. Большие тома открываются и читаются по мере необходимости. Именно поэтому процесс может быстро начать слушать порт, а первая форма или первый отчёт выполняться дольше повторного.
 
-[src/main.rs:27](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/main.rs#L27); [src/listen_config.rs:61](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/listen_config.rs#L61); [src/db/mod.rs:311](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/mod.rs#L311); [src/server.rs:926](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/server.rs#L926); [src/vm.rs:346](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/vm.rs#L346).
+[src/main.rs:29](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/main.rs#L29); [src/listen_config.rs:61](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/listen_config.rs#L61); [src/db/mod.rs:345](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/mod.rs#L345); [src/server.rs:984](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L984); [src/vm.rs:427](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/vm.rs#L427).
 
 ## 4. Путь одного HTTP-запроса
 
@@ -121,14 +138,14 @@ pub struct Record {
 
 | Шаг | Что делает код | Где искать |
 |---|---|---|
-| 1. Приём | Tokio принимает TCP-соединение. Семафор ограничивает количество соединений; при перегрузке сервер может отказать до запуска KS. | [src/server.rs:1150](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/server.rs#L1150) |
-| 2. HTTP и форма | Разбираются метод, URL, заголовки, тело, поля формы и вложения. Формируется RequestContext. | [src/server.rs:1289](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/server.rs#L1289); [src/http_form.rs:3](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/http_form.rs#L3) |
-| 3. Очередь | Маршрут и параметры определяют группу исполнения. Запрос ждёт свободного подходящего исполнителя. | [src/server.rs:527](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/server.rs#L527) |
-| 4. Доступ | В обычном пути dispatch_http определяется виртуальный каталог и проверяется пользователь. При отказе KS не выполняется. | [src/server.rs:806](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/server.rs#L806) |
-| 5. Объект обработчика | route_inner отделяет путь каталога от имени сценария. Для d выбирается обработчик из подключённой базы; nd остаётся параметром запроса. | [src/server.rs:268](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/server.rs#L268) |
-| 6. Контекст KS | Sessions обеспечивает Runtime каталога, затем begin_request устанавливает данные текущего запроса. | [src/vm.rs:149](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/vm.rs#L149); [src/ks/web_request.rs:311](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/web_request.rs#L311) |
-| 7. Выполнение | render_record получает текст или поддержанный байткод обработчика и вызывает интерпретатор. Тот может многократно читать документы и выполнять SQL. | [src/vm.rs:386](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/vm.rs#L386) |
-| 8. Ответ и очистка | Забираются тело, статус и заголовки; end_request убирает данные запроса. HTTP-слой отправляет результат клиенту. | [src/ks/web_request.rs:736](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/web_request.rs#L736) |
+| 1. Приём | Tokio принимает TCP-соединение. Семафор ограничивает количество соединений; при перегрузке сервер может отказать до запуска KS. | [src/server.rs:1193](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L1193) |
+| 2. HTTP и форма | Разбираются метод, URL, заголовки, тело, поля формы и вложения. Формируется RequestContext. | [src/server.rs:1359](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L1359); [src/http_form.rs:3](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/http_form.rs#L3) |
+| 3. Очередь | Маршрут и параметры определяют группу исполнения. Запрос ждёт свободного подходящего исполнителя. | [src/server.rs:528](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L528) |
+| 4. Доступ | В обычном пути dispatch_http определяется виртуальный каталог и проверяется пользователь. При отказе KS не выполняется. | [src/server.rs:864](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L864) |
+| 5. Объект обработчика | route_inner отделяет путь каталога от имени сценария. Для d выбирается обработчик из подключённой базы; nd остаётся параметром запроса. | [src/server.rs:268](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L268) |
+| 6. Контекст KS | Sessions обеспечивает Runtime каталога, затем begin_request устанавливает данные текущего запроса. | [src/vm.rs:164](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/vm.rs#L164); [src/ks/web_request.rs:325](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/web_request.rs#L325) |
+| 7. Выполнение | render_record получает текст или поддержанный байткод обработчика и вызывает интерпретатор. Тот может многократно читать документы и выполнять SQL. | [src/vm.rs:497](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/vm.rs#L497) |
+| 8. Ответ и очистка | Забираются тело, статус и заголовки; end_request убирает данные запроса. HTTP-слой отправляет результат клиенту. | [src/ks/web_request.rs:758](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/web_request.rs#L758) |
 
 `Sessions` здесь — контейнер Runtime конкретного исполнителя, а не список вошедших пользователей. Runtime сохраняет библиотеки между запросами, но данные очередного HTTP-вызова устанавливаются и очищаются отдельно. Ошибка также проходит через очистку.
 
@@ -157,7 +174,7 @@ flowchart TD
 
 | Группа при обычном полном пуле | Назначение |
 |---|---|
-| Владелец / Word — 1 | /99 и операции, которым необходимо состояние владельца. Владелец также обслуживает состояние расписания. Неизвестный маршрут не считается автоматически безопасным для параллельного исполнения. |
+| Владелец — 1 | Хранит состояние каталога и расписания. Принимает изменения Word, неизвестные расширения протокола и сценарии с побочными эффектами. |
 | Интерфейс — обычно 1 | Проверенные формы и действия. Количество выделенных мест настраивается. |
 | Поиск — 1 | Поисковые запросы. Отдельное место есть при общем числе исполнителей от четырёх. |
 | Тяжёлые — несколько | Отчёты, удаления, подходящие операции обмена. У группы общая очередь; каждый свободный исполнитель берёт очередное задание. |
@@ -166,25 +183,33 @@ flowchart TD
 
 В текущем `auto` число тяжёлых исполнителей соответствует доступным физическим ядрам; дополнительно выделяются владелец, интерфейс и поиск. При шести доступных физических ядрах и одном месте интерфейса получается 6 + 1 + 1 + 1 = 9 исполнителей. Верхняя граница общего числа — 32. Если топологию нельзя определить, применяется описанная в коде оценка. Ручное значение имеет приоритет; размер не меняется непрерывно вслед за загрузкой ЦП или ОЗУ.
 
-Это разделение уменьшает вероятность, что отчёт займёт единственное место для Word. Оно не отменяет конкуренцию за ЦП, диск и блокировки. В частности, подготовка и фиксация изменений DB4 проходят через общую блокировку изменений. Два удаления могут параллельно искать связи и исполнять KS, но отдельные записи не обязаны выполняться одновременно.
+Даже при свободных местах в очереди два задания могут ждать один и тот же ресурс. Например, отчёты параллельно читают один том, а при сохранении два изменения должны пройти проверку поколений и публикацию. Время в очереди и время внутри исполнителя измеряются отдельно.
 
-[src/pool_layout.rs:3](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/pool_layout.rs#L3); [src/worker_config.rs:49](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/worker_config.rs#L49); [src/server.rs:543](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/server.rs#L543); [src/db/writer.rs:194](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/writer.rs#L194).
+[src/pool_layout.rs:3](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/pool_layout.rs#L3); [src/worker_config.rs:49](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/worker_config.rs#L49); [src/server.rs:544](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L544); [src/db/writer.rs:198](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer.rs#L198).
+
+### Почему URL недостаточно для выбора очереди
+
+Для Word сервер сверяет ещё и метод, тело запроса и вложения. Для общей очереди предусмотрены резервные места допуска интерактивных запросов. Это даёт возможность принять работу, когда тяжёлая очередь заполнена. Место допуска не означает, что обработка уже началась.
+
+В исходниках · [lane()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L646) · [submit()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L791) · [next_job()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L544)
 
 ## 6. Откуда берётся KS и что кэшируется
 
-Штатный KS хранится в объектах томов, а не обязательно в отдельных файлах .ks возле EXE. Для обычной записи сценария метод `Record::source()` ищет текстовое поле с ID 3; `Record::code()` распознаёт соответствующее бинарное представление с байткодом. Дополнительные библиотеки могут подгружаться через `Document.Execute`.
+В томе сценарий представлен записью. Загрузчик получает номер исполняемого атрибута и просматривает все одноимённые поля. Например, для `startup` он читает атрибут 3. Одна запись может содержать и текст, и уже подготовленную программу.
 
-1. Найти запись обработчика в контексте каталога.
-2. Извлечь текст и декодировать Windows-1251.
-3. Применить адресную адаптацию совместимости, если она предусмотрена для этого сценария.
-4. Найти уже разобранное дерево по имени и полному исходному тексту либо выполнить разбор.
-5. Исполнить дерево в текущем Runtime с текущим пользователем и параметрами.
+1. Отделить текст с типом хранения 4 от распознанного бинарного поля. Два текста либо две программы для одного атрибута дают ошибку неоднозначности. Отсутствие атрибута обрабатывает вызывающий код.
+2. Декодировать текст и проверить, меняет ли его применимый адаптер. При наличии байткода и отсутствии изменений приоритет имеет сохранённая программа. Повреждение такого байткода возвращает ошибку.
+3. Если выбран текст, найти разобранное дерево в кэше или построить его. При синтаксической ошибке преобразованного текста загрузчик ещё может прочитать исходный байткод. На этом этапе ни одна команда формы не выполнена.
+4. Передать выбранное представление в контекст текущего запроса. Для пустого текста без байткода допустима программа без действий.
+5. После начала исполнения исключение передаётся обработчику. Повторный запуск другого представления мог бы второй раз сохранить документ или выделить ещё один номер.
 
-`source_compat.rs` и связанные модули исправляют известные особенности исходников или подменяют отдельные операции на реализацию Rust. Для многих адаптаций проверяется отпечаток исходного текста; есть и адресные преобразования в `vm.rs`. Поэтому неверно описывать программу как полностью неизменённое исполнение любого KS: это среда совместимости с явно реализованными адаптерами.
+Чтобы выяснить, почему правка текста не изменила форму, проверьте исполняемый атрибут в томе. У двух записей с одинаковым именем могут различаться байткод, текст и набор подключённых библиотек. Номер версии сам по себе не определяет, какая ветка сработает.
 
 Кэшируется синтаксическое дерево, но не результаты пользовательского запроса и не его замыкания. Ключ включает текст: изменившийся сценарий не должен получить дерево от старого исходника. Текущий кэш Runtime ограничен 256 программами и 4 МиБ исходного текста; отдельный исходник свыше 1 МиБ не добавляется в этот кэш. Эти числа ограничивают кэш, а не весь сервер.
 
-[src/db/fields.rs:319](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/fields.rs#L319); [src/ks/runtime.rs:792](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/runtime.rs#L792); [src/ks/runtime.rs:1015](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/runtime.rs#L1015); [src/ks/source_compat.rs:169](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/source_compat.rs#L169).
+[src/db/fields.rs:328](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/fields.rs#L328); [src/ks/runtime.rs:1033](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/runtime.rs#L1033); [src/ks/runtime.rs:1274](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/runtime.rs#L1274); [src/ks/source_compat.rs:83](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/source_compat.rs#L83).
+
+В исходниках · [record_program()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/program.rs#L6) · [load_startup_record()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/program.rs#L68) · [compiled_inner()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/compiled_runtime.rs#L114)
 
 ## 7. Как разбирается KS
 
@@ -219,7 +244,7 @@ flowchart TD
 
 Это собственный рекурсивный парсер с приоритетами выражений, а не запуск JavaScript-движка и не набор регулярных выражений для всего языка. Неподдержанная конструкция должна дать ошибку, а не быть молча пропущена.
 
-[src/ks/parser.rs:100](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/parser.rs#L100); [src/ks/parser.rs:29](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/parser.rs#L29); [src/ks/parser.rs:62](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/parser.rs#L62); [src/ks/parser.rs:768](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/parser.rs#L768); [src/ks/parser.rs:973](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/parser.rs#L973); [src/ks/parser.rs:1069](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/parser.rs#L1069).
+[src/ks/parser.rs:100](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/parser.rs#L100); [src/ks/parser.rs:29](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/parser.rs#L29); [src/ks/parser.rs:62](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/parser.rs#L62); [src/ks/parser.rs:787](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/parser.rs#L787); [src/ks/parser.rs:991](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/parser.rs#L991); [src/ks/parser.rs:1087](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/parser.rs#L1087).
 
 ## 8. Как дерево KS исполняется
 
@@ -235,17 +260,26 @@ pub fn render(&mut self, stmts: &[Stmt]) -> Result<String, String> {
         self.steps = 0;
         self.output.clear();
         self.binary_output = None;
-        match self.list(stmts).map_err(|e| e.to_string())? {
-            Flow::Next | Flow::Return(_) => {
+        let result = self.list(stmts);
+        if matches!(result, Err(Fault::Return(..))) && self.output.is_empty()
+            && self.binary_output.is_none()
+            && !self.http_stream.as_ref().is_some_and(|stream| stream.started()) {
+            // Native URL forms terminated by a nonlocal return have no content.
+            // Preserve an explicitly selected response code and sent headers.
+            self.http_output.borrow_mut().entry("Code".into()).or_insert(Value::integer(204));
+        }
+        match result {
+            Ok(Flow::Next | Flow::Return(_)) | Err(Fault::Return(..)) => {
                 self.flush_http_stream().map_err(|e| e.to_string())?;
                 Ok(std::mem::take(&mut self.output))
             }
+            Err(error) => Err(error.to_string()),
             _ => Err("break/continue outside loop".into()),
         }
     }
 ```
 
-[src/ks/runtime.rs:5895](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/runtime.rs#L5895)
+[src/ks/runtime.rs:6018](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/runtime.rs#L6018)
 
 В этом фрагменте `self.list(stmts)` выполняет инструкции, `map_err(...)?` передаёт ошибку выше, а `std::mem::take` забирает готовую строку из Runtime без её полного копирования. Ветка `Flow::Return` допустима, а break/continue вне цикла дают ошибку.
 
@@ -287,9 +321,21 @@ function label(value) {
 
 ### Байткод — отдельный путь
 
-Если сценарий доступен только в скомпилированной форме, `compiled.rs` разбирает двоичные инструкции и адреса переходов, а `compiled_runtime.rs` их исполняет. В основном маршруте это предусмотрено, в частности, для настроек и автоматического распределения. Это поддержанная часть формата, а не универсальное исполнение любого байткода kodweb. Обычный исходный KS не компилируется в машинный код и не проходит JIT-компиляцию.
+`compiled.rs` проверяет сохранённые инструкции и переходы. `compiled_runtime.rs` исполняет их с использованием стека значений. Текстовый путь идёт через лексер, синтаксическое дерево и обход выражений. Оба пути вызывают общие реализации объектов базы и SQL. В версии 0.46 код исполняется интерпретатором.
 
-[src/ks/runtime.rs:5895](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/runtime.rs#L5895); [src/ks/runtime.rs:2448](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/runtime.rs#L2448); [src/ks/runtime.rs:5736](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/runtime.rs#L5736); [src/ks/compiled.rs:58](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/compiled.rs#L58); [src/main.rs:401](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/main.rs#L401).
+[src/ks/runtime.rs:6018](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/runtime.rs#L6018); [src/ks/runtime.rs:3161](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/runtime.rs#L3161); [src/ks/runtime.rs:5863](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/runtime.rs#L5863); [src/ks/compiled.rs:98](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/compiled.rs#L98); [src/main.rs:492](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/main.rs#L492).
+
+### Один пример для двух путей исполнения
+
+*KS · три разных наблюдения*
+
+```text
+var a = [20,10,30];
+var v = a.Delete(1);
+var r = a.sort();
+```
+
+После удаления `v` равно 10. Массив содержит 20 и 30. Сортировка меняет сам массив, а в `r` попадает `undefined`. Если проверять только последний результат, потерю изменения массива можно не заметить. При замене аргумента 1 на строку "1" ожидается ошибка 7002 ещё до удаления.
 
 ## 9. Где KS обращается к Rust
 
@@ -307,7 +353,7 @@ function label(value) {
 
 Для чтения кода полезна цепочка: **имя метода в KS → вариант Value → call_host или invoke → DatabaseHost либо другой модуль → операция DB4/файла/сети**. Сообщение «member or function is not callable» часто означает, что переход к нужному хостовому методу ещё не реализован либо получен объект другого типа.
 
-[src/ks/runtime.rs:3161](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/runtime.rs#L3161); [src/ks/database.rs:26](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/database.rs#L26); [src/ks/host.rs:4](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/host.rs#L4); [src/db/context.rs:144](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/context.rs#L144).
+[src/ks/runtime.rs:3771](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/runtime.rs#L3771); [src/ks/database.rs:67](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/database.rs#L67); [src/ks/host.rs:5](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/host.rs#L5); [src/db/context.rs:150](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/context.rs#L150).
 
 ## 10. Как разбирается и выполняется SQL
 
@@ -365,7 +411,7 @@ Select {
 
 Обычный парсер принимает SELECT и проверяет, что вся строка разобрана. Неизвестный хвост запроса отвергается. Запись в базу выполняется через объектный API, а не посредством общего SQL UPDATE/INSERT/DELETE.
 
-[src/ks/sql.rs:636](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/sql.rs#L636); [src/ks/sql.rs:961](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/sql.rs#L961); [src/ks/sql.rs:145](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/sql.rs#L145); [src/ks/sql.rs:1046](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/sql.rs#L1046); [src/ks/sql_join.rs:20](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/sql_join.rs#L20); [src/ks/host.rs:141](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/host.rs#L141).
+[src/ks/sql.rs:708](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/sql.rs#L708); [src/ks/sql.rs:1127](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/sql.rs#L1127); [src/ks/sql.rs:180](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/sql.rs#L180); [src/ks/sql.rs:1232](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/sql.rs#L1232); [src/ks/sql_join.rs:20](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/sql_join.rs#L20); [src/ks/host.rs:213](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/host.rs#L213).
 
 ## 11. Как SQL находит записи без полного перебора
 
@@ -406,7 +452,7 @@ CONTAINS и FREETEXT обрабатываются через специализ�
 
 Имеющиеся защитные границы различаются: лимит материализованных строк, предел кандидатов индекса, размер текста запроса и бюджет кэша — это разные проверки. Нельзя заменять все их одним утверждением «поиск ограничен миллионом» или «лимитов больше нет».
 
-[src/db/indexed_query.rs:147](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/indexed_query.rs#L147); [src/db/context.rs:1277](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/context.rs#L1277); [src/ks/database.rs:153](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/database.rs#L153); [src/db/context_pages.rs:13](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/context_pages.rs#L13); [src/db/free_text.rs:4](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/free_text.rs#L4).
+[src/db/indexed_query.rs:151](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/indexed_query.rs#L151); [src/db/context.rs:1370](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/context.rs#L1370); [src/ks/database.rs:198](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/database.rs#L198); [src/db/context_pages.rs:16](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/context_pages.rs#L16); [src/db/free_text.rs:4](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/free_text.rs#L4).
 
 ## 12. Как читается том DB4
 
@@ -424,7 +470,7 @@ pub struct Entry {
 }
 ```
 
-[src/db/mainkey.rs:40](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/mainkey.rs#L40)
+[src/db/mainkey.rs:46](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/mainkey.rs#L46)
 
 1. Перед открытием проверяется необходимость восстановления незавершённой записи.
 2. Открывается или переиспользуется контекст чтения неизменяемого образа тома.
@@ -437,7 +483,7 @@ pub struct Entry {
 
 Часть кэширования относится к файловым страницам, часть — к узлам индексов, часть — к готовым объектам. Страницы чтения скалярных данных по 64 КиБ и страницы журнала записи по 4 КиБ — разные единицы и разные задачи.
 
-[src/db/mainkey.rs:55](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/mainkey.rs#L55); [src/db/mod.rs:1117](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/mod.rs#L1117); [src/db/fields.rs:273](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/fields.rs#L273); [src/db/mainkey.rs:482](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/mainkey.rs#L482).
+[src/db/mainkey.rs:61](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/mainkey.rs#L61); [src/db/mod.rs:1133](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/mod.rs#L1133); [src/db/fields.rs:273](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/fields.rs#L273); [src/db/mainkey.rs:527](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/mainkey.rs#L527).
 
 ## 13. Какие кэши общие, а какие принадлежат исполнителю
 
@@ -455,11 +501,11 @@ pub struct Entry {
 
 После публикации DB4 меняется поколение тома и общая эпоха изменений. Старый построитель может закончить работу со своим закреплённым образом, но не должен записать результат в кэш нового поколения. Локальные контексты также замечают запись и очищают устаревшие данные.
 
-### Пример из версии 0.32
+### Пример пакетного чтения
 
 Первый расчёт Z22.1 тратил время на повторное декодирование ненужных полей. Теперь строковая колонка получает положения записей пакетами по 1024 OID, упорядочивает чтение по физическому блоку и извлекает только нужный строковый атрибут. Проверки структуры сохраняются; для неподходящей записи остаётся полный декодер. Это уменьшает работу ЦП, даже если объём логического чтения остаётся прежним.
 
-[src/db/shared_query.rs:30](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/shared_query.rs#L30); [src/db/shared_query.rs:53](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/shared_query.rs#L53); [src/db/decoded_cache.rs:22](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/decoded_cache.rs#L22); [src/db/text_column.rs:15](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/text_column.rs#L15); [src/db/fields.rs:459](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/fields.rs#L459).
+[src/db/shared_query.rs:30](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/shared_query.rs#L30); [src/db/shared_query.rs:53](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/shared_query.rs#L53); [src/db/decoded_cache.rs:22](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/decoded_cache.rs#L22); [src/db/text_column.rs:15](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/text_column.rs#L15); [src/db/fields.rs:468](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/fields.rs#L468).
 
 ## 14. Как сохраняются изменения и выполняется удаление
 
@@ -484,15 +530,15 @@ if actual.as_ref() != expected {
     }
 ```
 
-[src/db/writer.rs:364](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/writer.rs#L364)
+[src/db/writer.rs:392](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer.rs#L392)
 
 Это проверка гонки между чтением ожидаемого состояния и фиксацией изменения. Она не означает защиту с момента открытия формы. В обычной карточке P с 0.25.1 штатный KS читает актуальный объект при отправке и накладывает присланные поля: давно открытая вкладка может перезаписать их более поздние значения. У общих настроек и пакетного KOD есть отдельные проверки конфликтов. Проверка writer также не заменяет права и не создаёт общей транзакции для нескольких объектов.
 
 **Страничная запись пока не означает полностью страничную подготовку.** Старый и новый образы активного тома формируются в памяти. На диск при подходящем изменении записывается только разница. Из-за этого остаются расходы на чтение образа, подготовку индексов и сравнение; число тяжёлых потоков не устраняет эти расходы.
 
-Удаление досье — составной сценарий: поиск ссылок, выбор связанных объектов, возможный экспорт KOD, действия над отдельными записями и ведение журнала операций. Несколько таких сценариев могут выполняться одновременно, но общая блокировка сериализует изменения файлов. Если сценарий отменён посередине, уже зафиксированные изменения автоматически не откатываются.
+При подтверждённом удалении через `DeleteObject` KS вычисляет состав каскада. Сервер подготавливает изменения томов, записи аудита и файлы восстановления в изолированном состоянии. До общей фиксации другой запрос не увидит досье с уже удалённой частью документов. Предварительный список сам по себе ничего не удаляет.
 
-[src/db/writer.rs:343](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/writer.rs#L343); [src/db/writer.rs:391](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/writer.rs#L391); [src/ks/document_write.rs:2](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/document_write.rs#L2).
+[src/db/writer.rs:370](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer.rs#L370); [src/db/writer.rs:419](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer.rs#L419); [src/ks/document_write.rs:2](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/document_write.rs#L2).
 
 ## 15. Журнал и восстановление после сбоя
 
@@ -524,11 +570,11 @@ sync_all запрашивает сохранение данных файлово
 
 Если разница слишком велика, выбирается другой путь: полный временный файл, резерв и замена тома. Это отдельный протокол публикации, а не запись гигантского постраничного журнала.
 
-Перед изменением уже открытым контекстам чтения закрепляется прежний образ. Они могут дочитать его; новое открытие получает опубликованный образ. Однако это **не единый снимок всей базы**: длинный отчёт способен увидеть изменения между разными обращениями. Старые образы занимают память, пока нужны открытым контекстам.
+В отчёте с согласованным снимком сервер закрепляет поколение при начале расчёта. Если том изменится до первого чтения, отчёт всё равно получит версию на выбранный момент. После завершения последнего обращения старый образ можно освободить.
 
-Единица фиксации — изменение одного тома, иногда сразу нескольких записей внутри него. Каскад удаления, регистрация с несколькими объектами или операция над несколькими томами не становятся одной общей транзакцией. Файл `.kod` служит прикладному восстановлению экспортированного объекта; `.codex-journal` — восстановлению незавершённой записи; `.codex-backup` — предыдущему образу одного тома. Это три разных назначения.
+Различайте журнал записи одного тома, общую фиксацию каскада и экспорт объекта. Журнал помогает восстановиться после прерванной записи. Файл `.kod` используют для осознанного возврата сохранённого объекта. Для обычной цепочки произвольных вызовов KS общая транзакция автоматически не создаётся.
 
-[src/db/writer_journal.rs:366](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/writer_journal.rs#L366); [src/db/writer_journal.rs:382](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/writer_journal.rs#L382); [src/db/writer_journal.rs:477](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/writer_journal.rs#L477); [src/db/writer_snapshot.rs:3](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/db/writer_snapshot.rs#L3).
+[src/db/writer_journal.rs:366](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer_journal.rs#L366); [src/db/writer_journal.rs:382](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer_journal.rs#L382); [src/db/writer_journal.rs:480](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer_journal.rs#L480); [src/db/writer_snapshot.rs:3](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer_snapshot.rs#L3).
 
 ## 16. Отчёт, Word и фоновое задание
 
@@ -538,7 +584,7 @@ KS читает параметры формы и выполняет множес
 
 В поддержанном пути Rust формирует XLS без запуска серверного Excel и MSXML. Формулы, оставленные в книге, могут пересчитываться клиентским Excel при открытии. Поэтому при измерениях нужно отдельно понимать: расчёт KS/DB, подготовку файла на сервере и открытие с пересчётом на клиенте.
 
-Главные модули: [src/ks/xml_report.rs:2](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/xml_report.rs#L2); [src/ks/xls_report.rs:4](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/xls_report.rs#L4); [src/ks/report_cells.rs:3](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/report_cells.rs#L3).
+Главные модули: [src/ks/xml_report.rs:2](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/xml_report.rs#L2); [src/ks/xls_report.rs:4](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/xls_report.rs#L4); [src/ks/report_cells.rs:2](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/report_cells.rs#L2).
 
 ### Работа надстройки Word
 
@@ -550,7 +596,7 @@ Word с шаблоном spdas отправляет HTTP-запросы в ка�
 
 Расписание и каталоговые объекты обслуживает владелец Runtime. Для поддержанных автоматических обменов задание передаётся в тяжёлую очередь, где исполняется работа с пакетами и сетью. Это позволяет не удерживать поток Word на всё время обмена. Обработку общего механизма At нельзя целиком считать перенесённой в тяжёлый пул: маршрутизация адресная.
 
-[src/server_exchange_queue.rs:3](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/server_exchange_queue.rs#L3); [src/ks/scheduler.rs:1](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/scheduler.rs#L1); [src/ks/exchange.rs:2](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/exchange.rs#L2).
+[src/server_exchange_queue.rs:3](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server_exchange_queue.rs#L3); [src/ks/scheduler.rs:1](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/scheduler.rs#L1); [src/ks/exchange.rs:2](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/exchange.rs#L2).
 
 ## 17. Ошибки, отмена и диагностика
 
@@ -564,7 +610,7 @@ Word с шаблоном spdas отправляет HTTP-запросы в ка�
 
 У обычных запросов нет квоты в миллион инструкций KS. При этом в коде остаются отдельные ограничения размеров, глубины разбора и поддержанных форматов. Снятие ограничения количества инструкций не означает отсутствие всех защитных границ.
 
-[src/ks/error_diagnostics.rs:172](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/error_diagnostics.rs#L172); [src/ks/runtime.rs:1148](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/ks/runtime.rs#L1148); [src/execution.rs:43](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/execution.rs#L43); [src/execution.rs:51](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/execution.rs#L51); [src/runtime_logs.rs:2](https://github.com/Hannabiann/codex-AIs/blob/v0.32/src/runtime_logs.rs#L2).
+[src/ks/error_diagnostics.rs:187](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/error_diagnostics.rs#L187); [src/ks/runtime.rs:1385](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/runtime.rs#L1385); [src/execution.rs:43](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/execution.rs#L43); [src/execution.rs:54](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/execution.rs#L54); [src/runtime_logs.rs:2](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/runtime_logs.rs#L2).
 
 ## 18. Как читать Rust-код и искать причину проблемы
 
@@ -622,9 +668,176 @@ Word с шаблоном spdas отправляет HTTP-запросы в ка�
 - Синхронный KS/DB нельзя сделать асинхронным добавлением async к сигнатуре. Нужно заново определить владение Runtime, точки ожидания и правила удержания блокировок.
 - Поддержка остаётся частичной: новые варианты байткода, типов полей, индексов или функций должны проверяться явно. Неподдержанная операция не должна выдавать успех с неполным результатом.
 
-Для ориентира в коде остаются ограничения активного образа тома для записи и неподдержанные варианты перестройки заполненных текстовых/полнотекстовых индексов. Это не означает запрет чтения большого архивного тома или отсутствие самого сохранения текстового потока. Возможность операции определяется конкретным форматом и путём записи.
+Изменения формата записи проверяйте на копии. Сопоставьте идентификаторы, типы полей, порядок значений и поиск по индексам после повторного открытия. Успешный ответ на сохранение ещё не проверяет чтение в новом процессе.
 
 Программа ускоряется прежде всего за счёт сокращения лишней работы: повторного разбора, декодирования ненужных полей, открытия файлов, обхода одинаковых связей, материализации больших списков и серверной автоматизации Office. Параллельные исполнители помогают обслуживать независимые запросы, но не заменяют эти изменения алгоритмов.
+
+## 20. Путь одной карточки от URL до ответа
+
+Возьмём учебную ссылку `/20a?d&nd=123456`. В ней нет имени физического файла. Какой том открыть, зависит от каталога, подключённых томов и редакций объекта. Аналогично число в строке адреса ещё не является загруженным документом.
+
+```mermaid
+flowchart TD
+    N0["Каталог<br/>/20a"]
+    N1["Обработчик<br/>d"]
+    N0 --> N1
+    N2["Параметр<br/>nd = 123456"]
+    N1 --> N2
+    N3["Объект<br/>Видимая редакция"]
+    N2 --> N3
+    N4["Ответ<br/>HTML формы"]
+    N3 --> N4
+```
+
+Границы ответственности при просмотре карточки
+
+| Переход | Вход и результат | Если здесь возникла ошибка |
+|---|---|---|
+| HTTP → каталог | Путь, метод, параметры, сведения о пользователе. Сервер определяет виртуальный каталог и проверяет доступ. | Сверить точный путь, учётную запись и HTTP-статус. Одного nd недостаточно. |
+| Каталог → KS | В каталоге выбран обработчик d. Runtime получает параметры запроса, состояние и доступные библиотеки. | Проверить startup и запись обработчика. Сбой инициализации может затронуть все формы этого каталога. |
+| KS → объект | Форма получает nd, обращается к базе и читает необходимые поля. Значение ссылки в атрибуте может потребовать чтения ещё одного объекта. | Разделить отсутствие исходного документа, отсутствующую ссылку и пустой атрибут. |
+| Объект → представление | Форма выводит текст и таблицы. Браузер может запросить дополнительные вкладки самостоятельно. | Сравнить тело первого ответа и запросы вкладок, проверить кодировку и фактический HTML. |
+
+### Почему повторное открытие быстрее
+
+Первый запрос может оплачивать инициализацию среды, декодирование и построение индексов. Второй запрос вправе использовать подготовленные структуры. Проверку прав, выбор текущей редакции и подстановку параметров всё равно нужно выполнить в контексте этого пользователя.
+
+В исходниках · [dispatch_http()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L864) · [route_inner()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L268) · [render_record()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/vm.rs#L497)
+
+## 21. Как проверить выборку на четырёх объектах
+
+В учебной области Docs выберем документы досье 123456 с начала 2026 года. Имена полей условные. Для запуска по настоящей базе нужны идентификаторы и типы из её схемы.
+
+*SQL · условие на ссылку и дату*
+
+```text
+SELECT OBJECT, "Registered"
+FROM "Docs"
+WHERE "Case" = 123456
+  AND "Registered" >= {d '2026-01-01'}
+ORDER BY "Registered" ASC
+```
+
+| OID | Досье | Регистрация | Результат проверки |
+|---|---|---|---|
+| 801 | 123456 | 31.12.2025 | Связь подходит, дата раньше границы. |
+| 802 | 123456 | 06.01.2026 | Входит, будет второй строкой. |
+| 803 | 123457 | 02.01.2026 | Другое досье. |
+| 804 | 123456 | 01.01.2026 | Граница включена, будет первой строкой. |
+
+Если индекс связи вернул 801, 802 и 804, остаётся проверить дату. При отборе по дате кандидатами могли стать 802, 803 и 804. Это два объяснения возможного отбора. Фактический путь зависит от доступных индексов. В обоих случаях окончательный ответ после сортировки должен быть **804, 802**.
+
+### Три контрольных изменения
+
+1. Замените `>=` на `>`. Останется только 802. Так проверяется включение граничного дня.
+2. Опубликуйте более позднюю редакцию 802 с другим досье. Свежая выборка должна исключить 802, даже если индекс старого тома ещё содержит ссылку.
+3. Уберите сортировку в копии запроса. Сначала сравните множество OID, затем верните сортировку и отдельно сравните порядок. При одинаковых датах нужен дополнительный критерий для однозначного порядка.
+
+> Подготовка запроса проверяет синтаксис. Чтобы проверить данные, нужно выполнить запрос и прочитать строки курсора. Успешный prepareStatement сам по себе не подтверждает корректность выборки.
+
+В исходниках · [index_cost()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/sql.rs#L277) · [oid_candidates()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/sql.rs#L254) · [matches_record()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/sql.rs#L321) · [oid_interval()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/sql.rs#L227)
+
+## 22. Один сеанс Word и несколько очередей
+
+Пользователь видит одно действие надстройки. Для сервера это несколько независимых HTTP-запросов. Если после загрузки шаблона задержалось сохранение, время получения шаблона не показывает, сколько ждал запрос записи.
+
+| Запрос /99 | Куда направляется | Причина |
+|---|---|---|
+| getfile, getblank, testconnection | Интерфейс | Для стандартного GET без тела и вложений доступен путь чтения. |
+| getdelo, getlistattr | Поиск | Выбор досье и списка атрибутов допускает отдельную обработку для такого же GET. |
+| getdoc, hrlist | Владелец | Получение документа может создать код досье, а построение списка — опубликовать объект кэша. |
+| Изменения и неизвестные вызовы | Владелец | Сохраняется последовательность действий, работающих с общим состоянием. |
+
+Пример разбора задержки. Если из 4,2 секунды полного времени 3,5 секунды запрос ждал исполнителя, на весь остальной путь осталось 0,7 секунды. Даже мгновенное выполнение SQL не устранит 3,5 секунды ожидания. Если очередь пуста, проверьте время внутри KS, подготовку записи и передачу вложения. Цифры в этом примере учебные.
+
+### Граница клиента и сервера
+
+При сбое надстройки прежде всего установите, пришёл ли очередной запрос. Ошибка до первого обращения требует проверки макроса и клиентских компонентов. Если запрос завершился, проверьте статус, тип ответа и содержимое. Код 200 может сопровождать ошибку прикладного протокола.
+
+В исходниках · [submit()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L791) · [object_name()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L220)
+
+## 23. Как отчёт читает базу во время записи
+
+Пусть в базе 12 документов. Начался расчёт А. В это время пользователь удаляет два документа одним подтверждённым каскадом. Для наглядности предположим, что оба входили в выборку и других изменений нет.
+
+| Момент | Событие | Отчёт А | Новый расчёт |
+|---|---|---|---|
+| T0 | Запрос А стоит в очереди. | Снимка ещё нет. | Важен момент старта. |
+| T1 | Исполнитель начинает расчёт А. | Закреплено поколение G, 12 документов. | До публикации также 12. |
+| T2 | Подготовка удаления двух объектов. | По-прежнему 12. | По-прежнему 12. |
+| T3 | Каскад опубликован. | Видит 12, даже при позднем открытии тома. | Расчёт Б видит 10. |
+| T4 | Отчёт А завершён. | Освобождает ссылки на старые данные. | Расчёт Б продолжает видеть 10. |
+
+### Что удерживает память
+
+Сервер запоминает поколения, а тома открывает по мере обращения. При изменении тома сохраняет нужный прежний образ. Несколько расчётов одного поколения могут разделять его через `Arc`. Если между запусками часто сохраняют документы, одновременно могут понадобиться несколько разных версий одного тома.
+
+Этот механизм применяется к маршрутам, для которых выбран режим снимка. Просмотр отчёта, настройка публикации и выдача нового штрихкода могут находиться рядом в меню, но имеют разные требования к записи. Снимок DB4 не фиксирует состояние внешней почтовой системы или часов.
+
+В исходниках · [report_snapshot()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/server.rs#L604) · [begin()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer_report.rs#L49) · [preserve()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer_report.rs#L130) · [open()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer_report.rs#L183)
+
+## 24. Отмена удаления и запуск после сбоя
+
+```mermaid
+flowchart TD
+    N0["Отбор<br/>KS и права"]
+    N1["Подготовка<br/>DB4 и .kod"]
+    N0 --> N1
+    N2["Проверка<br/>Поколения"]
+    N1 --> N2
+    N3["Фиксация<br/>Общая отметка"]
+    N2 --> N3
+    N4["Завершение<br/>Очистка"]
+    N3 --> N4
+```
+
+Каскад DeleteObject
+
+Пока KS обходит ссылки, другая операция может успеть изменить исходную запись. Проверка актуальности не позволяет безусловно опубликовать подготовленный образ поверх новых данных. Повторное выполнение требует повторной проверки условий.
+
+| Что успело произойти | Что проверять после восстановления |
+|---|---|
+| Отмена на этапе подготовки | Исходные объекты доступны. Созданные этой операцией файлы восстановления не должны оказаться опубликованными. |
+| Запись части файлов до общей отметки | После штатного восстановления доступны прежние версии всего каскада. Проверить обе стороны связей и состав экспорта. |
+| Общая отметка записана, процесс остановлен до очистки | Сохраняется результат каскада. Повторное открытие не должно вернуть часть старых объектов. |
+| Сбой ответа клиенту | По одному разрыву соединения нельзя определить исход. Проверить текущее состояние, прежде чем повторять запрос. |
+
+Диагностический журнал может содержать запись об ошибке даже при откате. Не удаляйте файлы журнала восстановления вручную. Для испытания достаточно изолированной копии, пары связанных объектов и контрольного списка OID до операции. Сопоставляйте данные после повторного запуска, включая поиск по индексу.
+
+В исходниках · [begin()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer_cascade.rs#L235) · [check_current()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer_cascade.rs#L87) · [commit()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/writer_cascade.rs#L273)
+
+## 25. Где искать различия между комплектами
+
+Форма может успешно пройти разбор и всё же завершиться ошибкой при обращении к хосту. Для проверки полезно отдельно записать входной тип, возвращённое значение, изменение исходного объекта и код исключения.
+
+| Симптом | Что проверить | Минимальный контроль |
+|---|---|---|
+| Старый текст формы продолжает выполняться | Исполняемый атрибут и выбранное представление. | Сравнить текст и наличие байткода. Проверить, выполняется ли адаптация. |
+| Том виден в каталоге, но форма считает его отключённым | Имя, которое получает KS через Volume.FileName. | Проверить выделение имени work.db4 из пути с разделителями Windows и Unix. Реальный файл может существовать в обоих случаях. |
+| Сохранение настройки не видно после перезапуска | Ветвь RegistryRoot, тип значения и хранилище. | Повторно открыть ключ, прочитать тип и значение, затем проверить их в новом процессе. Не смешивать настройки приложения с параметрами самого сервера. |
+| XML получен, но вложение изменилось | Граница строки, байтового массива и кодировки. | Сопоставить тип, длину и контрольную сумму исходных байтов после обратного преобразования. |
+| Две выдачи имеют одинаковое число строк | Состав, порядок и повторения. | Сравнить OID построчно, затем типы и значения отдельных столбцов, включая отсутствующие и пустые значения. |
+
+Различайте уровень языка и библиотеку формы. Если оба комплекта одинаково исполняют короткий пример, но результат полной формы меняется, сопоставьте библиотеки, настройки, схему полей и содержимое томов. Это помогает сузить задачу до одного воспроизводимого вызова.
+
+В исходниках · [compiled_code()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/db/fields.rs#L285) · [record_program()](https://github.com/Hannabiann/codex-AIs/blob/v0.46/src/ks/program.rs#L6)
+
+## 26. Как измерять и проверять изменения
+
+Сначала определите признак правильного ответа. Затем измеряйте скорость. Ускорившаяся форма с пустой частью списка или файл с отсутствующим листом не проходят проверку.
+
+| Операция | Как сравнить результат | Как измерить время |
+|---|---|---|
+| Карточка и поиск | Одинаковые права, OID, порядок, значения и переход на последнюю страницу. | Отдельно первый запрос и последовательность повторных открытий. |
+| Отчёт | Период, фильтры, имена листов, позиции и типы ячеек, формулы и их сохранённые результаты. | Разделить ожидание, расчёт, выдачу файла и пересчёт в клиентском Excel. |
+| Сохранение Word | Сверить редакцию, атрибуты и содержимое после повторного открытия. | Связать запросы одного сценария по времени и операции. |
+| Удаление | Сопоставить каскад, ссылки, поиск и файлы восстановления на одинаковых копиях. | Восстанавливать исходное состояние перед каждым повтором. |
+
+### Два разных времени
+
+Если два потока по четыре секунды одновременно выполняли вычисления, прошло около четырёх секунд, а суммарное время процессора составило восемь. Время ожидания блокировки увеличивает задержку пользователя почти без расхода процессора. Для группы запросов полезны медиана, 95-й процентиль и число ошибок. Не исключайте из отчёта запросы, которые не завершились.
+
+> Запишите версию сервера, версию прикладного комплекта, настройки очередей, состояние кэша, период, число одновременных запросов и критерий совпадения. Примеры в разделах 20–24 иллюстрируют алгоритмы и не являются измерениями быстродействия.
 
 ---
 
