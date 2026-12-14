@@ -98,6 +98,19 @@ impl Connection {
     }
 }
 impl Rows {
+    fn contains_oid(&self, id: u32) -> Result<bool, String> {
+        let Some(cursor) = &self.lazy else { return Ok(self.oids.contains(&id)); };
+        // A lazy result can be millions of records long. Search the shared
+        // sequence to the first match without cloning it or seeking the cursor.
+        let mut rows = cursor.rows.lock().map_err(|_| "SQL cursor lock poisoned")?;
+        let mut index = 0;
+        while let Some(oid) = rows.row(index)? {
+            if index % 1024 == 0 { crate::execution::check()?; }
+            if oid == id { return Ok(true); }
+            index += 1;
+        }
+        Ok(false)
+    }
     fn oid_at(&self, position: i64) -> Result<Option<u32>, String> {
         if position < 0 { return Ok(None); }
         if let Some(cursor) = &self.lazy {
@@ -157,31 +170,53 @@ pub enum Column {
     FreeTextRank,
     Annotation,
     Oid,
+    // Bind to attribute 1, but keep the projected name for getString(name).
+    Name,
     Field(String),
 }
 impl Column {
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         match self {
             Self::All => "*",
             Self::Object => "OBJECT",
             Self::FreeTextRank => "FREETEXT_RANK",
             Self::Annotation => "ANNOTATION(OBJECT)",
             Self::Oid => "OID",
+            Self::Name => "KODEKS_NAME",
             Self::Field(name) => name,
+        }
+    }
+    pub(super) fn is_field(&self) -> bool {
+        matches!(self, Self::Name | Self::Field(_))
+    }
+    pub(crate) fn definition<'a>(&self, area: &'a crate::db::schema::Area) -> Option<&'a crate::db::schema::Field> {
+        match self {
+            Self::Name => area.fields.get(&1),
+            Self::Field(name) => area.fields.values().find(|f| f.name == *name),
+            _ => None,
         }
     }
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Projection(pub Vec<Column>);
+pub struct Projection(pub Vec<Column>, Vec<Option<String>>);
 impl Projection {
+    pub fn new(columns: Vec<Column>) -> Self {
+        Self(columns, Vec::new())
+    }
+    // AS changes the result label only. Binding, sorting and lazy reads
+    // must continue to use the physical field or pseudo-column.
+    pub(super) fn set_label(&mut self, index: usize, label: String) {
+        self.1.resize_with(index + 1, || None);
+        self.1[index] = Some(label);
+    }
     pub fn has_fields(&self) -> bool {
-        self.0.iter().any(|c| matches!(c, Column::Field(_) | Column::All))
+        self.0.iter().any(|c| c.is_field() || matches!(c, Column::All))
     }
     pub fn resolve(&self, area: &crate::db::schema::Area) -> std::borrow::Cow<'_, Self> {
         if self.0 == [Column::All] {
             // Native SELECT * follows DefFields attribute order, then OID.
             // OBJECT is not implicit. Text/binary fields remain stream columns.
-            std::borrow::Cow::Owned(Self(area.fields.values().map(|f| Column::Field(f.name.clone()))
+            std::borrow::Cow::Owned(Self::new(area.fields.values().map(|f| Column::Field(f.name.clone()))
                 .chain(std::iter::once(Column::Oid)).collect()))
         } else { std::borrow::Cow::Borrowed(self) }
     }
@@ -190,7 +225,9 @@ impl Projection {
             [Arg::String(name)] => self
                 .0
                 .iter()
-                .position(|c| c.name() == *name)
+                .enumerate()
+                .position(|(i, c)| self.1.get(i).and_then(Option::as_deref)
+                    .unwrap_or_else(|| c.name()) == *name)
                 .map(Some)
                 .ok_or_else(|| api_error(668, &format!("Ошибка выполнения SQL 42S22 \nНесуществующее поле: {name}"))),
             [Arg::Number(n)]
@@ -321,12 +358,9 @@ impl Handle {
                 .0
                 .iter()
                 .map(|c| match c {
-                    Column::Field(name) => area
-                        .fields
-                        .values()
-                        .find(|f| f.name == *name)
+                    c if c.is_field() => c.definition(area)
                         .map(|f| Some((f.id, f.kind)))
-                        .ok_or_else(|| format!("Unknown SQL field {name}")),
+                        .ok_or_else(|| format!("Unknown SQL field {}", c.name())),
                     _ => Ok(None),
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -513,6 +547,15 @@ impl Handle {
                     return Err("SQL result/connection closed".into());
                 }
                 match method {
+                    "isBeforeFirst" => Ok(V::Bool(r.position < 0)),
+                    "isAfterLast" => Ok(V::Bool(r.position >= 0 && r.oid_at(r.position)?.is_none())),
+                    "_isExistOID" => match args {
+                        [Arg::Number(n)] => Ok(V::Bool(r.contains_oid(*n as u32)?)),
+                        _ => Err(api_error(7002, "")),
+                    },
+                    // The K5 methods exist but return undefined, including
+                    // findColumn for a name present in the projection.
+                    "findColumn" | "clearWarnings" => Ok(V::Null),
                     // JDBCResult::beforeFirst.
                     // Rewind this result; do not rerun the query or close it.
                     "beforeFirst" if args.is_empty() => {
@@ -542,8 +585,11 @@ impl Handle {
                         } else {
                             return Err("invalid cursor arguments".into());
                         };
-                        r.position = p;
-                        Ok(V::Bool(r.oid_at(p)?.is_some()))
+                        // Movement saturates at the two boundary positions.
+                        // Repeated prev/next cannot move further into a gap.
+                        let found = r.oid_at(p)?.is_some();
+                        r.position = if found { p } else if p < 0 { -1 } else { r.len()? as i64 };
+                        Ok(V::Bool(found))
                     }
                     "getAsciiStream" | "getStream" | "_getStream" => {
                         let Some(col) = r.projection.index(args)? else {
@@ -586,7 +632,7 @@ impl Handle {
                         let array = method.starts_with('_');
                         let date = method.ends_with("Date");
                         let conversion = || super::sql_values::conversion(if date { "Date" } else { "Long double" });
-                        if !matches!(r.projection.0[col], Column::Field(_)) {
+                        if !r.projection.0[col].is_field() {
                             if array { return Ok(V::Null); }
                             let number = match r.projection.0[col] {
                                 Column::Oid if !date => match r.cell(col) {
@@ -624,7 +670,7 @@ impl Handle {
                             return Ok(V::Null);
                         };
                         if r.oid_at(r.position)?.is_none() { return Ok(V::Null); }
-                        if !matches!(r.projection.0[col], Column::Field(_)) {
+                        if !r.projection.0[col].is_field() {
                             if r.projection.0[col] == Column::Oid {
                                 let oid = r.oid_at(r.position)?.map(|oid| {
                                     match r.cell(col) { Some(ColumnValues::IdentityOid(id)) => *id, _ => oid }
@@ -662,7 +708,7 @@ impl Handle {
                                 converted = v
                                     .iter()
                                     .map(|&millis| {
-                                        let p = super::date::Date { millis }.parts();
+                                        let p = super::date::Date::from_millis(millis).parts();
                                         format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:02}",
                                             p[0], p[1] + 1, p[2], p[3], p[4], p[5], p[6] / 10)
                                     })
@@ -710,7 +756,7 @@ impl Handle {
                         // OIDs and links are not implicitly opened as documents.
                         let conversion = || api_error(668,
                             "Ошибка выполнения SQL 22018 \nНевозможное преобразование: Object");
-                        if !matches!(r.projection.0[col], Column::Field(_)) {
+                        if !r.projection.0[col].is_field() {
                             return Err(conversion());
                         }
                         Ok(match r.cell(col).ok_or("SQL result column data missing")? {
@@ -730,7 +776,7 @@ impl Handle {
                         if let Some(ColumnValues::IdentityOid(joined)) = r.cell(col) { oid = *joined; }
                         let array = method == "_getInt";
                         let conversion = || super::sql_values::conversion("Number");
-                        if matches!(r.projection.0[col], Column::Field(_)) {
+                        if r.projection.0[col].is_field() {
                             let cell = r.cell(col).ok_or("SQL result column data missing")?;
                             if cell.is_empty() { return Ok(V::Null); }
                             return Ok(match cell {

@@ -1193,6 +1193,7 @@ fn start_dispatcher(
 pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()> {
     let settings = Arc::new(crate::settings::Store::load()?);
     crate::ks_policy::initialize(settings.active.ks_execution)?;
+    crate::settings::initialize_jit(settings.active.ks_jit)?;
     crate::runtime_logs::start_rotation(settings.active.log_retention_days)?;
     let host=settings.host.value.as_str();
     let listener = TcpListener::bind((host, port)).await?;

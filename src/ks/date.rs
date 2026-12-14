@@ -2,6 +2,9 @@
 #[derive(Debug, Clone, Copy)]
 pub struct Date {
     pub millis: f64,
+    // Calendar methods use the original Automation day. Converting a day
+    // to Unix milliseconds and back can move it across a rounding boundary.
+    ole_day: f64,
 }
 /// Date has no thread-affine resources. A shared cell preserves mutations and
 /// aliases; read access takes a copy so comparing a date to itself cannot lock
@@ -54,8 +57,14 @@ impl Date {
     // KS dates pass through OLE Automation's double precision day value.
     // Keep that rounding, including fractions of a millisecond. Before the
     // OLE epoch, the fractional part is the *absolute* time of day.
-    pub(super) fn from_ole(ole: f64) -> Self { Self { millis: (ole - OLE_EPOCH) * DAY as f64 } }
-    pub(super) fn ole(&self) -> f64 { self.millis / DAY as f64 + OLE_EPOCH }
+    pub(super) fn from_ole(ole: f64) -> Self {
+        Self { millis: (ole - OLE_EPOCH) * DAY as f64, ole_day: ole }
+    }
+    // DB and KJSON supply milliseconds directly, unlike new Date(number).
+    pub(super) fn from_millis(millis: f64) -> Self {
+        Self { millis, ole_day: millis / DAY as f64 + OLE_EPOCH }
+    }
+    pub(super) fn ole(&self) -> f64 { self.ole_day }
 
     pub(super) fn from_script_text(text: &str) -> Result<Self, u32> {
         let components = text.split(|c: char| c.is_whitespace()
@@ -229,7 +238,7 @@ impl Date {
         // before dividing. Dividing first changes the last bits of getTime().
         let rounded = Self::from_ole((n + OLE_EPOCH * DAY as f64) / DAY as f64);
         // Multiplying a maximum finite sentinel back can overflow by rounding.
-        Ok(if rounded.millis.is_finite() { rounded } else { Self { millis: n } })
+        Ok(if rounded.millis.is_finite() { rounded } else { Self::from_millis(n) })
     }
     pub(super) fn check_calendar(&self) -> Result<(), String> {
         if !self.valid_calendar() {

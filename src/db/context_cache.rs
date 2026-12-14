@@ -19,7 +19,7 @@ impl<K, V> Default for ClockCache<K, V> {
         }
     }
 }
-impl<K: Copy + Eq + Hash, V> ClockCache<K, V> {
+impl<K: Clone + Eq + Hash, V> ClockCache<K, V> {
     pub(super) fn get(&mut self, key: &K) -> Option<&V> {
         self.get_mut(key).map(|value| &*value)
     }
@@ -63,7 +63,7 @@ impl<K: Copy + Eq + Hash, V> ClockCache<K, V> {
             }
         }
         self.bytes += bytes;
-        self.clock.push_back(key);
+        self.clock.push_back(key.clone());
         self.items.insert(key, (value, bytes, true));
     }
 }

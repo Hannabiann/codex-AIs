@@ -415,7 +415,7 @@ impl Db4Engine {
                 }
                 tree.scan_scalar_prefixes(&mut entries, |tree, entry, first| {
                     let record = tree.record_attributes_from_prefix(entry, Some(first))?.0;
-                    if record.area == area.id && predicate.matches_record(entry.oid, &record) {
+                    if record.area == area.id && predicate.matches_record(area, entry.oid, &record) {
                         result.push(entry.oid);
                     }
                     Ok(true)
@@ -431,7 +431,7 @@ impl Db4Engine {
                         continue;
                     }
                     let record = tree.record(entry)?;
-                    if record.area == area.id && predicate.matches_record(entry.oid, &record) {
+                    if record.area == area.id && predicate.matches_record(area, entry.oid, &record) {
                         result.push(entry.oid);
                     }
                 }

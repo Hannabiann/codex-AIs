@@ -5,12 +5,11 @@ use regex::Regex;
 pub struct Pattern {
     tokens: Regex,
     terms: Vec<crate::db::text_query::Word>,
-    forms: std::collections::BTreeSet<String>,
 }
 impl Pattern {
     pub fn is_match(&self, text: &str) -> bool {
         let text = text.to_uppercase().replace('Ё', "Е");
-        self.terms.iter().any(|w| w.matches(&text)) || self.forms.contains(&text)
+        self.terms.iter().any(|w| w.matches(&text))
     }
 }
 
@@ -21,27 +20,22 @@ pub fn pattern_at(text: &str, root: Option<&str>) -> Result<Option<Pattern>, Str
     }
     // Natural-language FREETEXT can contain punctuation that is not a
     // CONTAINS operator. Marking must not prevent opening a found document.
-    let terms = match crate::db::text_query::parse(text) {
-        Ok(expr) => expr.positive_words().into_iter().collect(),
-        Err(_) => crate::db::free_text::terms(text)?
-            .into_iter()
-            .map(|text| crate::db::text_query::Word {
-                text,
-                prefix: false,
-            })
-            .collect::<Vec<_>>(),
+    let root = std::path::Path::new(root.unwrap_or("."));
+    let terms = match crate::db::text_query::parse_at(text, root) {
+        Ok(expr) => expr.positive_words(),
+        Err(_) => {
+            let dictionary = crate::db::morphology::load(root)?;
+            crate::db::free_text::terms(text)?
+                .into_iter()
+                .flat_map(|text| dictionary.forms(&text))
+                .map(crate::db::text_query::Word::literal)
+                .collect()
+        }
     };
     if terms.is_empty() {
         return Ok(None);
     }
-    let dictionary = crate::db::morphology::load(std::path::Path::new(root.unwrap_or(".")))?;
-    let forms = terms
-        .iter()
-        .filter(|w| !w.prefix)
-        .flat_map(|w| dictionary.forms(&w.text))
-        .collect();
     Ok(Some(Pattern {
-        forms,
         tokens: Regex::new(r"[\p{L}\p{N}]+").unwrap(),
         terms,
     }))

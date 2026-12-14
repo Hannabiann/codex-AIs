@@ -85,6 +85,26 @@ impl ReadFile {
         super::shared_graph::refresh(&self.properties)?;
         Ok(match self.properties.borrow().get("\0stream") {Some(Value::ReadStream(s))=>Some(s.clone()),_=>None})
     }
+    // Use one cursor for read, copyTo and stream filters such as ToBase64.
+    pub fn input(&self, meta: &std::fs::Metadata) -> Result<Rc<InputStream>, Fault> {
+        if !meta.is_file() || meta.len() > crate::http_form::MAX_UPLOAD_BODY as u64 {
+            return Err("file stream size/type limit".into());
+        }
+        let stream = match self.stream()? {
+            Some(stream) => stream,
+            None => {
+                let bytes = std::fs::read(&self.path)
+                    .map_err(|e| Fault::Script(Value::String(e.to_string().into())))?;
+                let input = InputStream::value(&bytes);
+                let Value::ReadStream(stream) = &input else { unreachable!() };
+                let stream = stream.clone();
+                self.set("\0stream", input)?;
+                stream
+            }
+        };
+        stream.borrow_mut().charset = self.charset()?;
+        Ok(stream)
+    }
     pub fn set(&self,key:&str,value:Value)->Result<(),Fault> {
         let change=super::shared_graph::Mutation::begin(Some(&self.properties),Some(key))?;
         self.properties.borrow_mut().insert(key.into(),value);

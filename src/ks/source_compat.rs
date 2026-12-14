@@ -9,6 +9,9 @@ mod maintenance;
 mod archive;
 #[path = "source_exchange.rs"]
 mod exchange;
+#[path = "source_eletters.rs"]
+mod eletters;
+pub(crate) use eletters::received_ids;
 #[path = "source_information.rs"]
 mod information;
 #[path = "source_sticker.rs"]
@@ -44,8 +47,6 @@ const DELETE_OBJECT_ID: (usize, [u8; 32]) = (
         177, 239, 176, 226, 103, 190, 145, 123, 247, 91, 135, 248, 192,
     ],
 );
-const DELETE_LINK_SCAN: &str = "    for (var i in struct) {  \n        var areanum = struct[i];  \n        for (var j in areanum) {  \n            var field = areanum[j];  \n            if ( field.Type == 5 && (flong == 1 || field.Link == area) ) {  \n";
-const SELECTED_DELETE_LINKS: &str = "    var __codex_fields = __codex_LinkFields(struct, area, flong == 1);\n    for (var i = 0; i < __codex_fields.length; i++) {\n        var areanum = __codex_fields[i][0];\n        {\n            var field = __codex_fields[i][1];\n            if (true) {\n";
 
 const USER_REGISTRATION_ID: (usize, [u8; 32]) = (
     104945,
@@ -120,7 +121,7 @@ pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
     // The preview uses a stable, batched reverse index and iterative DFS.
     // The write branch retains the stored SQL and deletion handlers.
     if name == "DeleteObject" && delete_preview_source(source) {
-        return Cow::Owned(source.replacen(DELETE_LINK_SCAN, SELECTED_DELETE_LINKS, 1).replace(
+        return Cow::Owned(source.replace(
             "deleteDoc(nDoc, deleteobj, mShindler, 1);",
             "var __codex_preview = __codex_DeletePreview(nDoc, deleteobj != '0', flong == 1, false);\n        if (__codex_preview != null) mShindler = __codex_preview;\n        else deleteDoc(nDoc, deleteobj, mShindler, 1);",
         ).replacen("__codex_DeletePreview(nDoc, deleteobj != '0', flong == 1, false)",

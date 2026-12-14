@@ -10,6 +10,8 @@ pub(crate) mod name_cursor;
 pub(crate) mod timestamp_index;
 #[path = "scalar_scan.rs"]
 mod scalar_scan;
+#[path = "text_scan.rs"]
+pub(in crate::db) mod text_scan;
 #[path = "word_index.rs"]
 pub(super) mod word_index;
 use std::{
@@ -856,6 +858,24 @@ impl MainKey {
         }
         Ok(values.into_inner())
     }
+    /// Read one root from the DB40 directory. A missing descriptor and
+    /// a present descriptor with block zero have distinct meanings to readers.
+    fn index_root(&self, index: (u16, u16), kind: &str) -> Result<Option<u32>, String> {
+        let (entries, tail) = self.directory.as_chunks::<10>();
+        if !tail.is_empty() {
+            return Err("invalid index directory size".into());
+        }
+        let mut roots = entries
+            .iter()
+            .filter(|&entry| (u16at(entry, 6), u16at(entry, 8)) == index)
+            .map(|entry| u32at(entry, 2));
+        let root = roots.next();
+        if roots.next().is_some() {
+            return Err(format!("duplicate {kind} index root"));
+        }
+        Ok(root)
+    }
+
     pub fn schema_payload(&mut self) -> Result<(u16, Vec<u8>), String> {
         let h = self.header;
         let version = u16at(&h, 5);
@@ -1081,8 +1101,14 @@ impl MainKey {
             let mut at = 0;
             for (i, e) in n.entries.iter().enumerate() {
                 let begin = at;
-                while at < ids.len() && ids[at] < e.oid {
-                    at += 1;
+                // Large sorted batches often lie entirely before the next
+                // separator of a newer volume. Skip that span in one seek.
+                if ids.get(at + 32).is_some_and(|&id| id < e.oid) {
+                    at += ids[at..].partition_point(|&id| id < e.oid);
+                } else {
+                    while at < ids.len() && ids[at] < e.oid {
+                        at += 1;
+                    }
                 }
                 if n.branch && at > begin {
                     visit(index, n.children[i], &ids[begin..at], depth + 1, seen, out)?;
@@ -1114,15 +1140,22 @@ impl MainKey {
         Ok(out)
     }
     pub fn entries(&mut self, limit: usize) -> Result<Vec<Entry>, String> {
+        self.bounded_entries(limit)?
+            .ok_or_else(|| "MainKey enumeration entry budget exceeded; use OID lookup".into())
+    }
+
+    // Older volumes have no area index. A planner may opt for another
+    // strategy on overflow, but never on an I/O or structural error.
+    fn bounded_entries(&mut self, limit: usize) -> Result<Option<Vec<Entry>>, String> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        if self.root != 0 {
-            self.walk(self.root, 0, limit, &mut out, &mut seen)?;
+        if self.root != 0 && !self.walk(self.root, 0, limit, &mut out, &mut seen)? {
+            return Ok(None);
         }
         if out.windows(2).any(|v| v[0].oid >= v[1].oid) {
             return Err("overlapping MainKey subtrees".into());
         }
-        Ok(out)
+        Ok(Some(out))
     }
     fn walk(
         &mut self,
@@ -1131,7 +1164,7 @@ impl MainKey {
         limit: usize,
         out: &mut Vec<Entry>,
         seen: &mut HashSet<u32>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if seen.len() >= 4096 || !seen.insert(id) {
             return Err("MainKey traversal node budget/cycle".into());
         }
@@ -1140,18 +1173,18 @@ impl MainKey {
         }
         let n = self.node(id)?;
         for i in 0..n.entries.len() {
-            if n.branch {
-                self.walk(n.children[i], depth + 1, limit, out, seen)?;
+            if n.branch && !self.walk(n.children[i], depth + 1, limit, out, seen)? {
+                return Ok(false);
             }
             if out.len() >= limit {
-                return Err("MainKey enumeration entry budget exceeded; use OID lookup".into());
+                return Ok(false);
             }
             out.push(n.entries[i]);
         }
         if n.branch {
-            self.walk(*n.children.last().unwrap(), depth + 1, limit, out, seen)?;
+            return self.walk(*n.children.last().unwrap(), depth + 1, limit, out, seen);
         }
-        Ok(())
+        Ok(true)
     }
     pub fn record_offset(&mut self, e: Entry) -> Result<u64, String> {
         if e.block == u32::MAX {

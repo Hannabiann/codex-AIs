@@ -54,18 +54,38 @@ struct Bits<'a> {
     pos: usize,
 }
 impl Bits<'_> {
+    // Mode 4 only requests 1, 8 or at most 9 bits of a gamma code.
+    // An unaligned read therefore spans at most two little-endian bytes.
+    #[inline]
     fn read(&mut self, n: usize) -> Result<usize> {
+        debug_assert!((1..=9).contains(&n));
         if self.pos + n > self.data.len() * 8 {
             return Err(err(self.pos / 8, "truncated compressed bits"));
         }
-        let mut value = 0;
-        for i in 0..n {
-            value |= (((self.data[(self.pos + i) / 8] >> ((self.pos + i) % 8)) & 1) as usize) << i;
+        let byte = self.pos / 8;
+        let shift = self.pos % 8;
+        let mut value = self.data[byte] as usize;
+        if shift + n > 8 {
+            value |= (self.data[byte + 1] as usize) << 8;
         }
         self.pos += n;
-        Ok(value)
+        Ok((value >> shift) & ((1 << n) - 1))
     }
+    #[inline]
     fn gamma(&mut self) -> Result<usize> {
+        let byte = self.pos / 8;
+        // The entire code (2..18 bits) fits in a four-byte window even
+        // when starting at bit 7. Use checked reads near the block end.
+        if let Some(window) = self.data.get(byte..byte + 4) {
+            let code = u32::from_le_bytes(window.try_into().unwrap()) >> (self.pos % 8);
+            let n = code.trailing_zeros() as usize + 1;
+            if n > 9 {
+                return Err(err((self.pos + 9) / 8, "invalid gamma code"));
+            }
+            self.pos += n * 2;
+            let base = (1 << n) - 1;
+            return Ok(base + ((code as usize >> n) & base));
+        }
         let mut n = 1;
         while self.read(1)? == 0 {
             n += 1;
@@ -88,7 +108,18 @@ pub fn decompress_mode4(data: &[u8], expected: usize) -> Result<Vec<u8>> {
     let mut bits = Bits { data, pos: 3 };
     let mut out = Vec::with_capacity(expected);
     while out.len() < expected {
-        if bits.read(1)? == 0 {
+        // A literal occupies nine bits including its tag. Reading both
+        // bytes together avoids two variable-length reads per literal.
+        let byte = bits.pos / 8;
+        if let Some(pair) = data.get(byte..byte + 2) {
+            let code = u16::from_le_bytes(pair.try_into().unwrap()) >> (bits.pos % 8);
+            if code & 1 == 0 {
+                out.push((code >> 1) as u8);
+                bits.pos += 9;
+                continue;
+            }
+            bits.pos += 1;
+        } else if bits.read(1)? == 0 {
             out.push(bits.read(8)? as u8);
             continue;
         }
@@ -113,8 +144,16 @@ pub fn decompress_mode4(data: &[u8], expected: usize) -> Result<Vec<u8>> {
             return Err(err(bits.pos / 8, "invalid back-reference"));
         }
         // The original decoder limits the last match to the output buffer.
-        for _ in 0..n.min(expected - out.len()) {
-            out.push(out[out.len() - distance]);
+        let n = n.min(expected - out.len());
+        let start = out.len() - distance;
+        if n <= distance {
+            out.extend_from_within(start..start + n);
+        } else if distance == 1 {
+            out.resize(out.len() + n, out[start]);
+        } else {
+            for _ in 0..n {
+                out.push(out[out.len() - distance]);
+            }
         }
     }
     if out.len() != expected {
@@ -137,10 +176,15 @@ fn text_stream(c: &mut Cursor<'_>) -> Result<Vec<u8>> {
         if packed == plain {
             out.extend_from_slice(bytes);
         } else {
-            out.extend(decompress_mode4(bytes, plain).map_err(|mut e| {
+            let decoded = decompress_mode4(bytes, plain).map_err(|mut e| {
                 e.offset += at + 6;
                 e
-            })?);
+            })?;
+            if out.is_empty() {
+                out = decoded;
+            } else {
+                out.extend_from_slice(&decoded);
+            }
         }
         if total.is_none() {
             if out.len() < 4 {
@@ -157,7 +201,8 @@ fn text_stream(c: &mut Cursor<'_>) -> Result<Vec<u8>> {
             return Err(err(at, "text exceeds declared length"));
         }
         if out.len() == n {
-            return Ok(out.split_off(4));
+            out.drain(..4);
+            return Ok(out);
         }
     }
 }

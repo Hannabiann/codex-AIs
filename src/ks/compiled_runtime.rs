@@ -2,7 +2,7 @@ use super::*;
 use crate::ks::compiled::Program;
 
 #[derive(Clone)]
-enum Cell<'p> {
+pub(super) enum Cell<'p> {
     Value(Value),
     // Names belong to the immutable decoded program, which outlives this
     // invocation's operand stack. Reusing them avoids an allocation for every
@@ -14,7 +14,7 @@ enum Cell<'p> {
     Enumerator(Enumeration),
 }
 impl Cell<'_> {
-    fn into_value(self, runtime: &Runtime<'_>) -> Result<Value, Fault> {
+    pub(super) fn into_value(self, runtime: &Runtime<'_>) -> Result<Value, Fault> {
         match self {
             Self::Value(v) => Ok(v),
             Self::Enumerator(_) => Err("compiled iterator used as a value".into()),
@@ -22,7 +22,7 @@ impl Cell<'_> {
             Self::Member(v, k, _) => runtime.member(v, k),
         }
     }
-    fn value(&self, runtime: &Runtime<'_>) -> Result<Value, Fault> {
+    pub(super) fn value(&self, runtime: &Runtime<'_>) -> Result<Value, Fault> {
         match self {
             Self::Value(v) => Ok(v.clone()),
             Self::Enumerator(_) => Err("compiled iterator used as a value".into()),
@@ -30,7 +30,7 @@ impl Cell<'_> {
             Self::Member(v, k, _) => runtime.member(v.clone(), k.clone()),
         }
     }
-    fn set(&self, runtime: &mut Runtime<'_>, value: Value, declare: bool) -> Result<(), Fault> {
+    pub(super) fn set(&self, runtime: &mut Runtime<'_>, value: Value, declare: bool) -> Result<(), Fault> {
         match self {
             Self::Name(n) if declare => {
                 runtime.declare((*n).to_owned(), value);
@@ -41,7 +41,7 @@ impl Cell<'_> {
             _ => Err("compiled KS assignment requires a reference".into()),
         }
     }
-    fn label(&self) -> String {
+    pub(super) fn label(&self) -> String {
         match self {
             Self::Name(n) => (*n).to_owned(),
             Self::Member(_, n, _) => n.clone(),
@@ -49,7 +49,7 @@ impl Cell<'_> {
         }
     }
 }
-fn pop<'p>(stack: &mut Vec<Cell<'p>>) -> Result<Cell<'p>, Fault> {
+pub(super) fn pop<'p>(stack: &mut Vec<Cell<'p>>) -> Result<Cell<'p>, Fault> {
     stack
         .pop()
         .ok_or_else(|| "KS bytecode stack underflow".into())
@@ -87,7 +87,111 @@ impl Handler {
         (start..end).contains(&pc)
     }
 }
+pub(super) fn binary_name(opcode: u16) -> Result<&'static str, Fault> {
+    Ok(match opcode {
+        4 => "+",
+        5 => "-",
+        6 => "*",
+        7 => "/",
+        8 => "%",
+        0xc => "<",
+        0xd => ">",
+        0xe => "<=",
+        0xf => ">=",
+        0x10 => "<<",
+        0x11 => ">>",
+        0x12 => ">>>",
+        0x13 => "==",
+        0x14 => "!=",
+        0x16 => "|",
+        0x17 => "&",
+        0x18 => "^",
+        0x4c => "instanceof",
+        0x4d => "in",
+        0x4e => "===",
+        0x4f => "!==",
+        _ => {
+            return Err(
+                format!("unverified compiled operator {:#x}", opcode).into()
+            )
+        }
+    })
+}
+
 impl Runtime<'_> {
+    pub(super) fn compiled_enumerate(&mut self, stack: &mut Vec<Cell<'_>>) -> Result<Value, Fault> {
+        let source = pop(stack)?.into_value(self)?;
+        let target = pop(stack)?;
+        let cursor = stack.last_mut().ok_or("compiled for-in missing cursor")?;
+        if matches!(cursor, Cell::Value(Value::Number(Number::Integer(0)))) {
+            *cursor = Cell::Enumerator(self.enumerate(source.clone())?);
+        }
+        let Cell::Enumerator(keys) = cursor else {
+            return Err("invalid compiled for-in cursor".into());
+        };
+        if let Some(key) = keys.next(self, Some(&source))? {
+            target.set(self, key, false)?;
+            Ok(Value::Bool(true))
+        } else {
+            Ok(Value::Bool(false))
+        }
+    }
+
+    // KS constructors leave both the object and an extra result slot for
+    // the discard following 0x30, including inside another call's arguments.
+    pub(super) fn compiled_stack_call(&mut self, stack: &mut Vec<Cell<'_>>, count: i32, construct: bool) -> Result<(), Fault> {
+        let mut args = Vec::new();
+        for _ in 0..count {
+            args.push(pop(stack)?.into_value(self)?);
+        }
+        args.reverse();
+        let target = pop(stack)?;
+        stack.push(Cell::Value(self.compiled_call(target, args, construct)?));
+        if construct { stack.push(Cell::Value(Value::Null)); }
+        Ok(())
+    }
+
+    pub(super) fn compiled_call(&mut self, target: Cell<'_>, args: Vec<Value>, construct: bool) -> Result<Value, Fault> {
+        let label = target.label();
+        if construct {
+            let name = match &target {
+                Cell::Name(n) => (*n).to_owned(),
+                _ => return Err("compiled constructor must be named".into()),
+            };
+            let arg = |i| Box::new(Expr::Name(format!("\0compiled{i}")));
+            let expressions = (0..args.len()).map(|j| *arg(j)).collect();
+            self.compiled_expression(
+                args,
+                Expr::Unary(
+                    "new".into(),
+                    Box::new(Expr::Call(Box::new(Expr::Name(name)), expressions)),
+                ),
+            )
+        } else {
+            let mut receiver = match &target {
+                Cell::Member(v, _, _) => Some(v.clone()),
+                _ => None,
+            };
+            let callable = match &target {
+                Cell::Name(name) => {
+                    let (value, context) = self.name_for_call(name)?;
+                    receiver = context;
+                    value
+                }
+                Cell::Member(base, key, _) => self.member_for_call(base.clone(), key.clone())?,
+                _ => target.value(self)?,
+            };
+            if matches!(&callable, Value::Function(_)) && matches!(&receiver,
+                Some(Value::Array(_) | Value::Document(..) | Value::EditDocument(_) | Value::TempDocument(_))) {
+                receiver = None;
+            }
+            match callable {
+                Value::Function(f) => self.invoke(f, args, receiver, label),
+                f => self.call_host(f, args, receiver, label),
+            }
+        }
+    }
+
     pub(super) fn compiled_expression(
         &mut self,
         values: Vec<Value>,
@@ -117,12 +221,33 @@ impl Runtime<'_> {
         let mut compound = false;
         let mut handlers: Vec<Handler> = Vec::new();
         let mut with_regions: Vec<(usize, usize, usize)> = Vec::new();
+        #[cfg(ks_jit)]
+        let mut hot = jit::BackEdges::default();
+        #[cfg(ks_jit)]
+        let mixed = jit::mixed::enabled() && !self.profile_functions && self.instruction_limit.is_none();
+        #[cfg(ks_jit)]
+        let loops = mixed && crate::settings::loop_jit_enabled();
+        #[cfg(ks_jit)]
+        let mut back_edge = None;
         let arg = |i| Box::new(Expr::Name(format!("\0compiled{i}")));
         loop {
             while let Some(&(start, end, depth)) = with_regions.last() {
                 if (start..=end).contains(&pc) { break; }
                 self.with_objects.truncate(depth);
                 with_regions.pop();
+            }
+            #[cfg(ks_jit)]
+            {
+                let back = back_edge.take();
+                if loops && (back.is_some() || program.instructions.get(pc).is_some_and(|i| i.op == 0x24))
+                    // A for-in keeps its live enumerator on the operand stack.
+                    // Carry it through native back edges, including nested loops.
+                    && !compound && stack.iter().all(|c| matches!(c, Cell::Enumerator(_)))
+                    && handlers.is_empty() && self.with_objects.is_empty()
+                    && jit::cursor::execute(self, program, entry, &mut pc, back, &mut stack, &mut compound)?
+                {
+                    continue;
+                }
             }
             self.tick()?;
             let i = program
@@ -135,7 +260,23 @@ impl Runtime<'_> {
                 match i.op {
                     0 => return Ok(Some(Completion::Flow(Flow::Next))),
                     1 => self.write(&i.text)?,
-                    2 => stack.push(Cell::Name(&i.text)),
+                    2 => {
+                        #[cfg(ks_jit)]
+                        if mixed && !compound && handlers.is_empty() && with_regions.is_empty()
+                            && jit::mixed::candidate(program, pc - 1)
+                        {
+                            use jit::mixed::Exit;
+                            match jit::mixed::execute(self, program, &mut pc)? {
+                                Exit::InterpretName => {}
+                                Exit::Resume => return Ok(None),
+                                Exit::Push(value) => {
+                                    stack.push(Cell::Value(value));
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                        stack.push(Cell::Name(&i.text));
+                    }
                     3 => push = Some(Value::integer(i.number as i64)),
                     0x3f => push = Some(Value::real(i.real)),
                     0x56 => push = Some(Value::integer(i.integer)),
@@ -143,34 +284,7 @@ impl Runtime<'_> {
                         let b = pop(&mut stack)?.into_value(self)?;
                         let target = pop(&mut stack)?;
                         let a = target.value(self)?;
-                        let op = match i.op {
-                            4 => "+",
-                            5 => "-",
-                            6 => "*",
-                            7 => "/",
-                            8 => "%",
-                            0xc => "<",
-                            0xd => ">",
-                            0xe => "<=",
-                            0xf => ">=",
-                            0x10 => "<<",
-                            0x11 => ">>",
-                            0x12 => ">>>",
-                            0x13 => "==",
-                            0x14 => "!=",
-                            0x16 => "|",
-                            0x17 => "&",
-                            0x18 => "^",
-                            0x4c => "instanceof",
-                            0x4d => "in",
-                            0x4e => "===",
-                            0x4f => "!==",
-                            _ => {
-                                return Err(
-                                    format!("unverified compiled operator {:#x}", i.op).into()
-                                )
-                            }
-                        };
+                        let op = binary_name(i.op)?;
                         let value = self.binary_values(op, a, b)?;
                         if compound {
                             target.set(self, value.clone(), false)?;
@@ -197,6 +311,19 @@ impl Runtime<'_> {
                         self.write_filtered(&value.text())?;
                     }
                     0x19 | 0x36 => {
+                        #[cfg(ks_jit)]
+                        if i.op == 0x36 && !compound && handlers.is_empty() && with_regions.is_empty()
+                            && program.instructions.get(pc+1).is_some_and(|i| i.op == 0x13)
+                        {
+                            let key = match stack.last() {
+                                Some(Cell::Name(n)) => jit::switch::local(self, n),
+                                Some(Cell::Value(v)) => Some(v.clone()),
+                                _ => None,
+                            };
+                            if let Some(target) = key.and_then(|v| jit::switch::bytecode(self, program, pc-1, &v)) {
+                                return Ok(Some(Completion::Jump(target)));
+                            }
+                        }
                         let value = stack
                             .last()
                             .cloned()
@@ -242,53 +369,7 @@ impl Runtime<'_> {
                     0x26 => push = Some(Value::Bool(i.number != 0)),
                     0x27 => return Ok(Some(Completion::Flow(Flow::Return(pop(&mut stack)?.into_value(self)?)))),
                     0x2a | 0x30 => {
-                        let mut args = Vec::new();
-                        for _ in 0..i.number {
-                            args.push(pop(&mut stack)?.into_value(self)?);
-                        }
-                        args.reverse();
-                        let target = pop(&mut stack)?;
-                        let label = target.label();
-                        let value = if i.op == 0x30 {
-                            let name = match &target {
-                                Cell::Name(n) => (*n).to_owned(),
-                                _ => return Err("compiled constructor must be named".into()),
-                            };
-                            let expressions = (0..args.len()).map(|j| *arg(j)).collect();
-                            self.compiled_expression(
-                                args,
-                                Expr::Unary(
-                                    "new".into(),
-                                    Box::new(Expr::Call(Box::new(Expr::Name(name)), expressions)),
-                                ),
-                            )?
-                        } else {
-                            let mut receiver = match &target {
-                                Cell::Member(v, _, _) => Some(v.clone()),
-                                _ => None,
-                            };
-                            let callable = match &target {
-                                Cell::Name(name) => {
-                                    let (value, context) = self.name_for_call(name)?;
-                                    receiver = context;
-                                    value
-                                }
-                                Cell::Member(base, key, _) => self.member_for_call(base.clone(), key.clone())?,
-                                _ => target.value(self)?,
-                            };
-                            if matches!(&callable, Value::Function(_)) && matches!(&receiver,
-                                Some(Value::Array(_) | Value::Document(..) | Value::EditDocument(_) | Value::TempDocument(_))) {
-                                receiver = None;
-                            }
-                            match callable {
-                                Value::Function(f) => self.invoke(f, args, receiver, label)?,
-                                f => self.call_host(f, args, receiver, label)?,
-                            }
-                        };
-                        stack.push(Cell::Value(value));
-                        if i.op == 0x30 {
-                            push = Some(Value::Null);
-                        }
+                        self.compiled_stack_call(&mut stack, i.number, i.op == 0x30)?;
                     }
                     0x2b => {
                         let b = pop(&mut stack)?;
@@ -404,21 +485,7 @@ impl Runtime<'_> {
                         return Ok(Some(Completion::Jump(handler.end)));
                     }
                     0x35 => {
-                        let source = pop(&mut stack)?.into_value(self)?;
-                        let target = pop(&mut stack)?;
-                        let cursor = stack.last_mut().ok_or("compiled for-in missing cursor")?;
-                        if matches!(cursor, Cell::Value(Value::Number(Number::Integer(0)))) {
-                            *cursor = Cell::Enumerator(self.enumerate(source)?);
-                        }
-                        let Cell::Enumerator(keys) = cursor else {
-                            return Err("invalid compiled for-in cursor".into());
-                        };
-                        if let Some(key) = keys.next() {
-                            target.set(self, key, false)?;
-                            push = Some(Value::Bool(true));
-                        } else {
-                            push = Some(Value::Bool(false));
-                        }
+                        push = Some(self.compiled_enumerate(&mut stack)?);
                     }
                     _ => {
                         return Err(format!("compiled KS opcode {:#x} not implemented", i.op).into())
@@ -434,6 +501,8 @@ impl Runtime<'_> {
                 Ok(None) => continue,
                 Err(Fault::Host(e)) => {
                     self.diagnostic_bytecode(program, pc - 1, entry);
+                    #[cfg(ks_jit)]
+                    let i = if i.op == 2 { &program.instructions[pc - 1] } else { i };
                     return Err(Fault::Host(format!(
                         "bytecode {:#x} (opcode {:#x}): {e}",
                         i.at, i.op
@@ -503,7 +572,22 @@ impl Runtime<'_> {
                 }
                 match completion {
                     Completion::Flow(flow) => return Ok(flow),
-                    Completion::Jump(target) | Completion::FinallyJump(target) => { pc = target; break; }
+                    Completion::Jump(target) | Completion::FinallyJump(target) => {
+                        #[cfg(ks_jit)]
+                        if target < pc && matches!(i.op, 0x23 | 0x1b)
+                            && !compound && stack.is_empty() && with_regions.is_empty()
+                            && hot.bytecode(self, program, target, pc)
+                        {
+                            // The verified region exits directly after this back edge.
+                            break;
+                        }
+                        #[cfg(ks_jit)]
+                        if loops && target < pc && matches!(i.op, 0x23 | 0x1b) {
+                            back_edge = Some(pc);
+                        }
+                        pc = target;
+                        break;
+                    }
                     Completion::Return(value, depth) => return Err(Fault::Return(value, depth)),
                     Completion::Throw(value, origin) => {
                         let fault = Fault::Script(value);

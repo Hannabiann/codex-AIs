@@ -20,6 +20,7 @@ struct Ref {
 pub struct Join {
     areas: Vec<String>,
     columns: Vec<(usize, Column)>,
+    labels: Vec<(usize, String)>,
     local: Vec<String>,
     edges: Vec<(Ref, Ref)>,
     order: Vec<(Ref, bool)>,
@@ -274,7 +275,21 @@ pub fn parse(sql_text: &str) -> Result<Option<Join>, String> {
         }
     }
     let mut columns = Vec::new();
-    for part in split(&t[1..from], true)? {
+    let mut labels = Vec::new();
+    // Joined results retain each matching tuple of OIDs, even for DISTINCT
+    // with identical projected cells. Do not apply single-area grouping here.
+    let mut fields = &t[1..from];
+    if fields.first().is_some_and(|v| kw(v, "ALL") || kw(v, "DISTINCT")) {
+        fields = &fields[1..];
+    }
+    for part in split(fields, true)? {
+        let part = match part {
+            [expr @ .., as_token, label] if kw(as_token, "AS") => {
+                labels.push((columns.len(), label.alias_name()?));
+                expr
+            }
+            _ => part,
+        };
         let annotation = part.first().is_some_and(|t| kw(t, "ANNOTATION"))
             && part.get(1).is_some_and(|t| t.0 == '(')
             && part.last().is_some_and(|t| t.0 == ')');
@@ -289,12 +304,6 @@ pub fn parse(sql_text: &str) -> Result<Option<Join>, String> {
         if annotation && !r.field.eq_ignore_ascii_case("OBJECT") {
             return Err("ANNOTATION requires OBJECT".into());
         }
-        let q = sql::parse(&format!(
-            "SELECT {} FROM {}",
-            quoted(&r.field),
-            quoted(&areas[r.area])
-        ))?;
-        // Quoted OBJECT/OID are still identifiers, so identify these explicitly.
         let column = if annotation {
             Column::Annotation
         } else if r.field.eq_ignore_ascii_case("OBJECT") {
@@ -302,7 +311,7 @@ pub fn parse(sql_text: &str) -> Result<Option<Join>, String> {
         } else if r.field.eq_ignore_ascii_case("OID") {
             Column::Oid
         } else {
-            q.projection.0[0].clone()
+            Column::Field(r.field)
         };
         columns.push((r.area, column));
     }
@@ -335,6 +344,7 @@ pub fn parse(sql_text: &str) -> Result<Option<Join>, String> {
     Ok(Some(Join {
         areas,
         columns,
+        labels,
         local: local.into_iter().map(|p| p.join(" AND ")).collect(),
         edges,
         order: ordering,
@@ -344,7 +354,7 @@ impl Join {
     pub(super) fn validate(&self, schema: &crate::db::schema::Schema, sql_text: &str) -> Result<(), String> {
         for i in 0..self.areas.len() {
             let mut query = sql::parse(&self.query(i, None, "OID"))?;
-            query.projection = Projection(self.columns.iter().filter(|(a,_)| *a == i)
+            query.projection = Projection::new(self.columns.iter().filter(|(a,_)| *a == i)
                 .map(|(_,column)| column.clone()).collect());
             query.order = self.order.iter().filter(|(r,_)| r.area == i)
                 .map(|(r,descending)| (r.field.clone(), *descending)).collect();
@@ -359,9 +369,14 @@ impl Join {
         Ok(())
     }
     pub fn signature(&self) -> sql::Select {
+        let mut projection = Projection::new(self.columns.iter().map(|(_, c)| c.clone()).collect());
+        for (index, label) in &self.labels {
+            projection.set_label(*index, label.clone());
+        }
         sql::Select {
             area: self.areas[0].clone(),
-            projection: Projection(self.columns.iter().map(|(_, c)| c.clone()).collect()),
+            projection,
+            distinct: false,
             predicate: sql::Predicate::All,
             order: Vec::new(),
             order_kinds: Vec::new(),
@@ -495,10 +510,17 @@ impl Join {
             }
             let keys = by_key.keys().cloned().collect::<Vec<_>>();
             let mut others = BTreeSet::new();
+            // OID is a pseudo-column. Quoting it makes the local predicate
+            // refer to an ordinary field and the parser rejects it.
+            let target = if ot.field.eq_ignore_ascii_case("OID") {
+                "OID".to_owned()
+            } else {
+                quoted(&ot.field)
+            };
             for chunk in keys.chunks(128) {
                 let extra = format!(
                     "{} IN ({})",
-                    quoted(&ot.field),
+                    target,
                     chunk
                         .iter()
                         .map(JoinValue::literal)

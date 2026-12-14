@@ -136,6 +136,7 @@ struct Walk {
     area: u32,
     oid_range: Option<(u32, u32)>,
     limit: usize,
+    overflow: bool,
     initial_bytes: u64,
     seen: HashSet<u32>,
     oids: Vec<u32>,
@@ -151,6 +152,10 @@ impl Walk {
     fn append(&mut self, entry: &Segment<'_>) -> Result<(), String> {
         if entry.key.0 != self.area { return Ok(()); }
         let Some((lo, hi)) = self.oid_range else {
+            if entry.bytes.get(8).is_some_and(|&n| n as usize > self.limit - self.oids.len()) {
+                self.overflow = true;
+                return Ok(());
+            }
             return append_segment(entry.bytes, &mut self.oids, self.limit);
         };
         if entry.key.1 > hi { return Ok(()); }
@@ -163,7 +168,8 @@ impl Walk {
                 return Err("unordered/overlapping area OID segments".into());
             }
             if self.oids.len() >= self.limit {
-                return Err(format!("SQL row limit: compressed link index exceeds {}; result not truncated", self.limit));
+                self.overflow = true;
+                return Ok(());
             }
             self.oids.push(oid);
         }
@@ -190,9 +196,11 @@ impl Walk {
             if let Some(child) = entry.left {
                 if self.intersects(previous, Some(entry.key)) {
                     self.visit(tree, child, depth + 1, previous, Some(entry.key))?;
+                    if self.overflow { return Ok(()); }
                 }
             }
             self.append(&entry)?;
+            if self.overflow { return Ok(()); }
             previous = Some(entry.key);
         }
         if let Some(child) = node.right {
@@ -211,14 +219,8 @@ impl MainKey {
     /// Reuse its delta decoder and subtree bounds; no document bodies needed.
     pub(in crate::db) fn link_pairs(&mut self, area: u16, attr: u16) -> Result<Option<Vec<(u32, u32)>>, String> {
         if u16at(&self.header, 5) != 0x614 { return Ok(None); }
-        let mut root = None;
-        if self.directory.len() % 10 != 0 { return Err("invalid index directory size".into()); }
-        for entry in self.directory.chunks_exact(10) {
-            if u16at(entry, 6) == area && u16at(entry, 8) == attr {
-                if root.replace(u32at(entry, 2)).is_some() { return Err("duplicate compressed link index root".into()); }
-            }
-        }
-        let root = root.ok_or("compressed link index root missing")?;
+        let root = self.index_root((area, attr), "compressed link")?
+            .ok_or("compressed link index root missing")?;
         fn visit(tree: &mut MainKey, id: u32, index: (u16,u16), depth: usize,
             lower: Option<Key>, upper: Option<Key>, seen: &mut HashSet<u32>, out: &mut Vec<(u32,u32)>) -> Result<(), String> {
             crate::execution::check()?;
@@ -255,27 +257,31 @@ impl MainKey {
         self.compressed_candidates_range((0xffff, 1), area as u32, limit, Some((lower, upper)))
     }
     pub fn area_candidates(&mut self, area: u16, limit: usize) -> Result<Vec<u32>, String> {
-        let h = self.header;
-        if matches!(u16at(&h, 5), 0x611 | 0x612) {
-            // The implementation skips the area-membership index before 0x614.
-            // Use the bounded MainKey tree and C-record prefixes; never scan bytes.
-            let mut result = Vec::new();
-            for entry in self.entries(limit)? {
-                if entry.block == u32::MAX {
-                    continue;
-                }
-                let at = self.record_offset(entry)?;
-                let prefix = self.read(at, 13)?;
-                if u32at(&prefix, 0) < 6 || !(1..=4096).contains(&u16at(&prefix, 9)) {
-                    return Err("invalid legacy C-record prefix".into());
-                }
-                if u16at(&prefix, 7) == area {
-                    result.push(entry.oid);
-                }
-            }
-            return Ok(result);
+        if matches!(u16at(&self.header, 5), 0x611 | 0x612) {
+            let entries = self.entries(limit)?;
+            return self.legacy_area(area, entries);
         }
         self.compressed_candidates((0xffff, 1), area as u32, limit)
+    }
+
+    // The implementation skips the area-membership index before 0x614.
+    // Use the bounded MainKey tree and C-record prefixes; never scan bytes.
+    fn legacy_area(&mut self, area: u16, entries: Vec<super::Entry>) -> Result<Vec<u32>, String> {
+        let mut result = Vec::new();
+        for entry in entries {
+            if entry.block == u32::MAX {
+                continue;
+            }
+            let at = self.record_offset(entry)?;
+            let prefix = self.read(at, 13)?;
+            if u32at(&prefix, 0) < 6 || !(1..=4096).contains(&u16at(&prefix, 9)) {
+                return Err("invalid legacy C-record prefix".into());
+            }
+            if u16at(&prefix, 7) == area {
+                result.push(entry.oid);
+            }
+        }
+        Ok(result)
     }
 
     /// Field factory for links (type 5).
@@ -315,6 +321,35 @@ impl MainKey {
         limit: usize,
         oid_range: Option<(u32, u32)>,
     ) -> Result<Vec<u32>, String> {
+        self.bounded_candidates(index, key, limit, oid_range)?
+            .ok_or_else(|| {
+                format!("SQL row limit: compressed link index exceeds {limit}; result not truncated")
+            })
+    }
+
+    /// Ask whether the *whole* area fits the direct lookup plan. A larger area
+    /// is not an error and must never be treated as a truncated list of OIDs.
+    pub(in crate::db) fn small_area(
+        &mut self,
+        area: u16,
+        limit: usize,
+    ) -> Result<Option<Vec<u32>>, String> {
+        if matches!(u16at(&self.header, 5), 0x611 | 0x612) {
+            return self
+                .bounded_entries(limit)?
+                .map(|entries| self.legacy_area(area, entries))
+                .transpose();
+        }
+        self.bounded_candidates((0xffff, 1), area as u32, limit, None)
+    }
+
+    fn bounded_candidates(
+        &mut self,
+        index: (u16, u16),
+        key: u32,
+        limit: usize,
+        oid_range: Option<(u32, u32)>,
+    ) -> Result<Option<Vec<u32>>, String> {
         let h = self.header;
         let version = u16at(&h, 5);
         if version != 0x614 {
@@ -322,24 +357,14 @@ impl MainKey {
                 "compressed link index for DB40 version {version:#x} is not implemented"
             ));
         }
-        let roots = self.directory.clone();
-        if roots.len() % 10 != 0 {
-            return Err("invalid index directory size".into());
-        }
-        let mut root = None;
-        for c in roots.chunks_exact(10) {
-            if u16at(c, 6) == index.0 && u16at(c, 8) == index.1 {
-                if root.replace(u32at(c, 2)).is_some() {
-                    return Err("duplicate compressed link index root".into());
-                }
-            }
-        }
-        let root = root.ok_or("compressed link index root missing")?;
+        let root = self.index_root(index, "compressed link")?
+            .ok_or("compressed link index root missing")?;
         let mut walk = Walk {
             index,
             area: key,
             oid_range,
             limit,
+            overflow: false,
             initial_bytes: self.bytes,
             seen: HashSet::new(),
             oids: Vec::new(),
@@ -347,7 +372,7 @@ impl MainKey {
         if root != 0 {
             walk.visit(self, root, 0, None, None)?;
         }
-        Ok(walk.oids)
+        Ok((!walk.overflow).then_some(walk.oids))
     }
 
     pub fn validate_area_member(&mut self, oid: u32, area: u16) -> Result<(), String> {

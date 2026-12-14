@@ -10,6 +10,7 @@ pub mod schema;
 mod shared_query;
 mod text_column;
 pub mod text_query;
+mod word_tokens;
 pub mod volume;
 use encoding_rs::WINDOWS_1251;
 use fields::{parse_record, Record};
@@ -652,7 +653,7 @@ impl Db4Engine {
                     let mut result = Vec::new();
                     for oid in candidates {
                         if let Some(record) = self.read_oid(oid, &self.volumes[v].name)? {
-                            if p.matches_record(oid, &record) {
+                            if p.matches_record(area, oid, &record) {
                                 result.push(oid);
                             }
                         }
@@ -706,7 +707,7 @@ impl Db4Engine {
                 let mut out = Vec::new();
                 for oid in self.predicate_candidates(v, area, &Predicate::All)? {
                     if let Some(record) = self.read_oid(oid, &self.volumes[v].name)? {
-                        if p.matches_record(oid, &record) {
+                        if p.matches_record(area, oid, &record) {
                             out.push(oid);
                         }
                     }
@@ -717,7 +718,7 @@ impl Db4Engine {
                 let mut out = Vec::new();
                 for oid in self.predicate_candidates(v, area, &Predicate::All)? {
                     if let Some(r) = self.read_oid(oid, &self.volumes[v].name)? {
-                        if p.matches_record(oid, &r) {
+                        if p.matches_record(area, oid, &r) {
                             out.push(oid);
                         }
                     }
@@ -899,7 +900,7 @@ impl Db4Engine {
                 let mut result = Vec::new();
                 for oid in ids {
                     if let Some(r) = self.read_oid(oid, &self.volumes[v].name)? {
-                        if p.matches_record(oid, &r) {
+                        if p.matches_record(area, oid, &r) {
                             result.push(oid);
                         }
                     }

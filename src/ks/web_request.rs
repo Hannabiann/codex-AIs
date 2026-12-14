@@ -23,15 +23,6 @@ fn config(
         })
         .collect()
 }
-fn array(values: impl IntoIterator<Item = Value>) -> Value {
-    let mut fields: HashMap<_, _> = values
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| (i.to_string(), v))
-        .collect();
-    fields.insert("length".into(), Value::numeric(fields.len() as f64));
-    Value::Array(Rc::new(RefCell::new(fields)))
-}
 impl Runtime<'_> {
     pub(super) fn get_find_objects(&mut self, values: &[Value]) -> Result<Value, Fault> {
         if values.len()>3 || values.iter().take(2).any(|v|!matches!(v,Value::Null))
@@ -200,6 +191,13 @@ impl Runtime<'_> {
         }
         Ok(())
     }
+    /// Inspect the same decoded form/query value that the KS dispatcher sees.
+    pub(crate) fn request_mode_is(&self, mode: &str) -> bool {
+        self.request_parameters.iter().any(|key| key == "mode")
+            && matches!(self.scopes[0].borrow().get("this"), Some(Value::Object(dir))
+                if dir.borrow().get("mode").is_some_and(|v| v.text() == mode))
+    }
+
     pub fn with_http_paths(self, dirs: &[crate::db::VirtualDir]) -> Self {
         if let Some(dir) = dirs.iter().find(|d| d.path == self.path) {
             if let Value::Object(this) = &self.scopes[0].borrow()["this"] {
@@ -549,6 +547,29 @@ impl Runtime<'_> {
                 Ok((crate::server::percent_decode(k)?,crate::server::percent_decode(&v.replace('+'," "))?))
             ).collect::<Result<Vec<_>,String>>()?
         };
+        // Never grant the general editor capability to the exchange endpoint.
+        // Read the same decoded fields as KS and reject ambiguous receipts.
+        if !scheduled && request.user.is_some() && request.method == "POST"
+            && matches!(path, "/20a" | "/20a/") && request.uploads.is_empty()
+            && (command == "processingEletters" || command == "regElectroExecDoc")
+        {
+            let get = |name: &str| {
+                let mut values = query_fields.iter().chain(&request.form)
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(name));
+                let (key, value) = values.next()?;
+                (key == name && values.next().is_none()).then_some(value.as_str())
+            };
+            let area = match (command, get("mode")) {
+                ("processingEletters", Some("setLetterState")) => Some(7367),
+                ("regElectroExecDoc", Some("setExeDocState")) => Some(7505),
+                _ => None,
+            };
+            if let Some(area) = area {
+                let oid = get("oid").and_then(|v| v.parse::<u32>().ok())
+                    .filter(|&v| v != 0).ok_or("Invalid status receipt object")?;
+                self.receipt_target = Some((area, oid));
+            }
+        }
         for (key, value) in query_fields {
             {
                 self.check_request_key(&key)?;
@@ -775,8 +796,9 @@ impl Runtime<'_> {
             }
         });
         self.numeric_arrays.clear();
-        self.schema_links.clear();
+        self.schema_fields.clear();
         self.document_write_allowed = false;
+        self.receipt_target = None;
         self.bras_export_allowed = false;
         self.cursor_projections = false;
         self.schedule_export_allowed = false;
@@ -992,9 +1014,12 @@ impl Runtime<'_> {
         }
         Ok(())
     }
-    pub fn response_headers(&self) -> Result<(u16, Vec<(String, String)>), String> {
+    pub fn response_headers(&self, empty_body: bool) -> Result<(u16, Vec<(String, String)>), String> {
         let fields = self.http_output.borrow();
         let code = match fields.get("Code") {
+            // A successful status callback produces no document. Only use
+            // the implicit 204 when KS did not supply a status or a body.
+            None if empty_body && self.receipt_target.is_some() => 204,
             None => 200,
             Some(Value::Number(n)) if n.fract() == 0.0 && *n >= 100.0 && *n <= 599.0 => n.as_f64() as u16,
             _ => return Err("invalid HTTP response code".into()),

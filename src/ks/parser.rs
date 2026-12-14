@@ -376,6 +376,7 @@ pub struct Parser {
     depth: usize,
     no_in: bool,
     variable_initializer: bool,
+    eval_expression: bool,
     case_statement_depth: Option<usize>,
 }
 impl Parser {
@@ -388,6 +389,7 @@ impl Parser {
             depth: 0,
             no_in: false,
             variable_initializer: false,
+            eval_expression: false,
             case_statement_depth: None,
         })
     }
@@ -449,6 +451,9 @@ impl Parser {
             && self.source[self.tokens[self.at - 1].end..self.tokens[self.at].start].contains('\n')
     }
     fn semi(&mut self) -> Result<(), Error> {
+        if self.eval_expression && self.is("}") {
+            return Err(self.err("expected ; before }"));
+        }
         if self.eat(";")
             || self.end()
             || self.is("}")
@@ -865,7 +870,7 @@ impl Parser {
                 self.want(")")?;
                 e
             }
-            Kind::Sym(s) if s == "[" => {
+            Kind::Sym(s) if s == "[" && !self.eval_expression => {
                 let mut v = Vec::new();
                 while !self.eat("]") {
                     v.push(self.expr(2)?);
@@ -876,7 +881,7 @@ impl Parser {
                 }
                 Expr::Array(v)
             }
-            Kind::Sym(s) if s == "{" => {
+            Kind::Sym(s) if s == "{" && !self.eval_expression => {
                 let mut v = Vec::new();
                 while !self.eat("}") {
                     let key = match self.tokens[self.at].kind.clone() {
@@ -905,6 +910,9 @@ impl Parser {
                 return Err(self.err("expression chain limit"));
             }
             if self.is("(") && 17 >= min {
+                if self.eval_expression && matches!(lhs, Expr::Function(..)) {
+                    return Err(self.err("anonymous call in eval"));
+                }
                 self.at += 1;
                 let mut a = Vec::new();
                 if !self.eat(")") {
@@ -1091,6 +1099,36 @@ pub fn parse_named(s: &str, name: &str) -> Result<Vec<Stmt>, Error> {
     let mut parser = Parser::new(s)?;
     parser.diagnostic_source = Some(Arc::new(Source { name: name.into(), text: s.into() }));
     parser.list("").map(lift_declarations)
+}
+
+/// K5's eval accepts a sequence of expressions. Parsing a synthetic return
+/// statement loses later values and accepts statements outside this grammar.
+pub(crate) fn parse_eval(source: &str) -> Result<Vec<Stmt>, u32> {
+    let mut parser = Parser::new(source).map_err(|_| 7005u32)?;
+    parser.eval_expression = true;
+    let origin = Arc::new(Source { name: "eval".into(), text: source.into() });
+    parser.diagnostic_source = Some(origin.clone());
+    let mut body = Vec::new();
+    loop {
+        let start = parser.tokens[parser.at].start;
+        let focus_end = parser.tokens[parser.at].end;
+        let expr = parser.expr(0).map_err(|e| {
+            if e.message.starts_with("expected )") || e.message == "expected ; before }" {
+                7008u32
+            } else if e.message == "anonymous call in eval" {
+                7021u32
+            } else {
+                7005u32
+            }
+        })?;
+        let end = parser.tokens[parser.at - 1].end;
+        let span = SourceSpan { source: origin.clone(), start, focus_end, end };
+        let stmt = if parser.end() { Stmt::Return(Some(expr)) } else { Stmt::Expression(expr) };
+        body.push(Stmt::Located(span, Box::new(stmt)));
+        if parser.end() { return Ok(lift_declarations(body)); }
+        if !parser.eat(";") { return Err(7005); }
+        if parser.end() { return Err(7011); }
+    }
 }
 
 // KS 5.3 puts named declarations in the program header, including declarations

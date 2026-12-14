@@ -117,7 +117,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             cache.remove(&key);
         }
         if !cache.contains_key(&key) {
-            let predicate: BoundPredicate = q.predicate.bind(area)?;
+            let predicate: BoundPredicate = q.predicate.bind_in(area, Some(&self.root))?;
             let (predicate, _) = self.resolve_sql_links(scope, area, &predicate)?;
             let mut candidates = Vec::new();
             let mut by_mount = Vec::new();

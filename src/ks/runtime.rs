@@ -25,6 +25,9 @@ mod class;
 mod base64;
 #[path = "compiled_runtime.rs"]
 mod compiled_runtime;
+#[cfg(ks_jit)]
+#[path = "jit.rs"]
+mod jit;
 #[path = "with_context.rs"]
 mod with_context;
 #[path = "program.rs"]
@@ -35,6 +38,8 @@ pub(crate) mod shared_state;
 pub(crate) mod shared_graph;
 #[path = "comparison.rs"]
 mod comparison;
+#[path = "schema_iteration.rs"]
+mod schema_iteration;
 
 #[path = "path_settings.rs"]
 mod path_settings;
@@ -164,21 +169,47 @@ struct Function {
 }
 #[derive(Clone)]
 enum Enumeration {
+    UnkeyedCondition { steps: u32 },
+    Fields(schema_iteration::Cursor),
     Keys(std::vec::IntoIter<Value>),
     Array { object: Object, next: usize },
+    List { list: Rc<super::shared_cell::LocalCell<record_list::RecordList>>, next: usize },
 }
 impl Enumeration {
-    fn next(&mut self) -> Option<Value> {
-        match self {
+    fn next(&mut self, runtime: &mut Runtime<'_>, source: Option<&Value>) -> Result<Option<Value>, Fault> {
+        Ok(match self {
+            Self::UnkeyedCondition { steps } => {
+                // K5 never advances the Condition cursor. Bounded legacy
+                // loops can exit with break. Fail closed on a runaway loop
+                // without imposing a limit on real List or schema cursors.
+                const MAX_UNKEYED_STEPS: u32 = 100_000;
+                if *steps >= MAX_UNKEYED_STEPS {
+                    return Err(Fault::api(7010, "Condition has no iterator; use Condition.Links"));
+                }
+                *steps += 1;
+                Some(Value::Null)
+            }
+            Self::Fields(cursor) => cursor.next(runtime, source),
             Self::Keys(keys) => keys.next(),
-            Self::Array { object, next } => {
-                let length = object.borrow().get("length").and_then(|v| v.number().ok()).unwrap_or(0.0) as usize;
-                if *next >= length { return None; }
+            Self::List { list, next } => {
+                // K5 tests the current ordered position on every step. A
+                // multi-valued sort can have more positions than List.Size,
+                // and Add/Delete in the loop can change the next position.
+                if runtime.list_item(&list.borrow(), *next)?.is_none() {
+                    return Ok(None);
+                }
                 let key = Value::integer(*next as i64);
                 *next += 1;
                 Some(key)
             }
-        }
+            Self::Array { object, next } => {
+                let length = object.borrow().get("length").and_then(|v| v.number().ok()).unwrap_or(0.0) as usize;
+                if *next >= length { return Ok(None); }
+                let key = Value::integer(*next as i64);
+                *next += 1;
+                Some(key)
+            }
+        })
     }
 }
 #[derive(Debug, Default)]
@@ -614,11 +645,13 @@ pub struct Runtime<'a> {
     function_times: HashMap<String, (u64, u128, u128)>,
     function_children: Vec<u128>,
     numeric_arrays: array_search::NumericSearchCache,
-    schema_links: HashMap<(usize, u16, bool), (Object, Value)>,
+    schema_fields: schema_iteration::Cache,
     document_vars: RefCell<HashMap<(u32, u32), Object>>,
     // Active lock owners, not an OID-wide view of uncommitted fields.
     document_edits: RefCell<HashMap<(u32, u32), document_write::Edit>>,
     document_write_allowed: bool,
+    // A status receipt may change only the existing record being acknowledged.
+    receipt_target: Option<(u16, u32)>,
     bras_export_allowed: bool,
     cursor_projections: bool,
     schedule_export_allowed: bool,
@@ -706,10 +739,11 @@ impl<'a> Runtime<'a> {
             function_times: HashMap::new(),
             function_children: Vec::new(),
             numeric_arrays: Default::default(),
-            schema_links: Default::default(),
+            schema_fields: Default::default(),
             document_vars: Default::default(),
             document_edits: Default::default(),
             document_write_allowed: false,
+            receipt_target: None,
             bras_export_allowed: false,
             cursor_projections: false,
             schedule_export_allowed: false,
@@ -839,77 +873,6 @@ impl<'a> Runtime<'a> {
             ),
         ]))));
         db
-    }
-    fn selected_schema_links(&mut self, args: &[Value]) -> Result<Value, Fault> {
-        let [Value::ReadOnlyObject(structure), Value::Number(area), Value::Bool(all)] = args else {
-            return Err("__codex_LinkFields expects schema, area, all-links flag".into());
-        };
-        if !area.is_finite() || area.fract() != 0.0 || !(0.0..=65535.0).contains(&area.as_f64()) {
-            return Err("invalid link target area".into());
-        }
-        let key = (
-            Rc::as_ptr(structure) as usize,
-            if *all { 0 } else { area.as_f64() as u16 },
-            *all,
-        );
-        if self
-            .schema_links
-            .values()
-            .next()
-            .is_some_and(|(owner, _)| !Rc::ptr_eq(owner, structure))
-        {
-            self.schema_links.clear();
-        }
-        if let Some((_, value)) = self.schema_links.get(&key) {
-            return Ok(value.clone());
-        }
-        // Struct is immutable and gets a new identity on schema revision.
-        // Retaining that identity prevents pointer reuse within this request.
-        fn entries(map: &Object) -> Result<Vec<(u16, Value)>, Fault> {
-            let map = map.borrow();
-            if !matches!(map.get("\0enumerate_numeric"), Some(Value::Bool(true))) {
-                return Err("expected native schema metadata".into());
-            }
-            let mut items = map
-                .iter()
-                .filter_map(|(k, v)| k.parse::<u16>().ok().map(|i| (i, v.clone())))
-                .collect::<Vec<_>>();
-            items.sort_by_key(|(i, _)| *i);
-            Ok(items)
-        }
-        let mut result = HashMap::new();
-        let mut count = 0;
-        for (_, owner) in entries(structure)? {
-            let Value::ReadOnlyObject(fields) = &owner else {
-                return Err("invalid schema area".into());
-            };
-            for (_, field) in entries(fields)? {
-                let Value::ReadOnlyObject(properties) = &field else {
-                    return Err("invalid schema field".into());
-                };
-                let properties = properties.borrow();
-                if matches!(properties.get("Type"),Some(Value::Number(n)) if *n==5.0)
-                    && (*all || matches!(properties.get("Link"),Some(Value::Number(n)) if n==area))
-                {
-                    result.insert(
-                        count.to_string(),
-                        Value::ReadOnlyObject(Rc::new(RefCell::new(HashMap::from([
-                            ("0".into(), owner.clone()),
-                            ("1".into(), field.clone()),
-                        ])))),
-                    );
-                    count += 1;
-                }
-            }
-        }
-        result.insert("length".into(), Value::numeric(count as f64));
-        let value = Value::ReadOnlyObject(Rc::new(RefCell::new(result)));
-        if self.schema_links.len() >= 128 {
-            self.schema_links.clear();
-        }
-        self.schema_links
-            .insert(key, (structure.clone(), value.clone()));
-        Ok(value)
     }
     fn deletion_preview(&mut self, args: &[Value]) -> Result<Value, Fault> {
         let [Value::Document(oid, scope, _), Value::Bool(cascade), Value::Bool(all), Value::Bool(table)] = args else {
@@ -1161,6 +1124,7 @@ impl<'a> Runtime<'a> {
         }
         if matches!(obj, Value::RegistryKey(_) | Value::RegistryValue(_)) { return Err(Fault::api(7010, "Registry properties are read-only")); }
         if let Value::ReadOnlyObject(o)=&obj {
+            if record_list::is_condition(o) { return Err(Fault::api(7010, "")); }
             if o.borrow().contains_key("\0cssrule") {return Err(Fault::api(7012,""));}
             if self.settings_edit.is_some(){return self.assign_config_setting(o,&key,v);}
         }
@@ -1403,6 +1367,8 @@ impl<'a> Runtime<'a> {
         }
     }
     pub fn finish_function_profile(&mut self) {
+        #[cfg(ks_jit)]
+        jit::report(self.steps);
         if !self.profile_functions {
             return;
         }
@@ -1555,7 +1521,6 @@ impl<'a> Runtime<'a> {
             "true" => Ok(Value::Bool(true)),
             "false" => Ok(Value::Bool(false)),
             "StartProfile"
-            | "__codex_LinkFields"
             | "__codex_DeletePreview"
             | "__codex_MgmtExport"
             | "__codex_MgmtImport"
@@ -1789,15 +1754,21 @@ impl<'a> Runtime<'a> {
             Stmt::Break => return Ok(Flow::Break),
             Stmt::Continue => return Ok(Flow::Continue),
             Stmt::While(c, b) => {
+                #[cfg(ks_jit)]
+                let mut hot = jit::HotLoop::default();
                 while self.eval(c)?.truth() {
                     match self.stmt(b)? {
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
                         _ => {}
                     }
+                    #[cfg(ks_jit)]
+                    if hot.source(self, s) { break; }
                 }
             }
             Stmt::For(init, c, step, b) => {
+                #[cfg(ks_jit)]
+                let mut hot = jit::HotLoop::default();
                 if let Some(i) = init {
                     self.stmt(i)?;
                 }
@@ -1816,6 +1787,8 @@ impl<'a> Runtime<'a> {
                     if let Some(e) = step {
                         self.eval(e)?;
                     }
+                    #[cfg(ks_jit)]
+                    if hot.source(self, s) { break; }
                 }
             }
             Stmt::Throw(e) => return Err(Fault::Script(self.eval(e)?)),
@@ -1901,6 +1874,9 @@ impl<'a> Runtime<'a> {
             Stmt::ForIn(binding, source, body) => {
                 let value = self.eval(source)?;
                 let mut keys = self.enumerate(value)?;
+                if let Enumeration::Fields(cursor) = &mut keys {
+                    cursor.plan(self, binding, source, body);
+                }
                 let target = match binding.unlocated() {
                     Stmt::Var(v) if v.len() == 1 && v[0].1.is_none() => {
                         self.scopes
@@ -1913,7 +1889,7 @@ impl<'a> Runtime<'a> {
                     Stmt::Expression(e) => e.clone(),
                     _ => return Err("unsupported for-in binding".into()),
                 };
-                while let Some(key) = keys.next() {
+                while let Some(key) = keys.next(self, None)? {
                     self.tick()?;
                     self.assign(&target, key)?;
                     match self.stmt(body)? {
@@ -1923,14 +1899,20 @@ impl<'a> Runtime<'a> {
                     }
                 }
             }
-            Stmt::Do(body, condition) => loop {
-                match self.stmt(body)? {
-                    Flow::Break => break,
-                    Flow::Return(v) => return Ok(Flow::Return(v)),
-                    _ => {}
-                }
-                if !self.eval(condition)?.truth() {
-                    break;
+            Stmt::Do(body, condition) => {
+                #[cfg(ks_jit)]
+                let mut hot = jit::HotLoop::default();
+                loop {
+                    match self.stmt(body)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        _ => {}
+                    }
+                    if !self.eval(condition)?.truth() {
+                        break;
+                    }
+                    #[cfg(ks_jit)]
+                    if hot.source(self, s) { break; }
                 }
             },
             Stmt::Switch(expr, prelude, cases) => {
@@ -1942,14 +1924,22 @@ impl<'a> Runtime<'a> {
                 }
                 let mut first = None;
                 let mut default = None;
-                for (i, (key, _)) in cases.iter().enumerate() {
-                    if let Some(key) = key {
-                        if field_equal(&value, &self.eval(key)?) {
-                            first = Some(i);
-                            break;
+                #[cfg(ks_jit)]
+                let selected = jit::switch::source(self, &value, cases);
+                #[cfg(not(ks_jit))]
+                let selected: Option<Option<usize>> = None;
+                if let Some(index) = selected {
+                    first = index;
+                } else {
+                    for (i, (key, _)) in cases.iter().enumerate() {
+                        if let Some(key) = key {
+                            if field_equal(&value, &self.eval(key)?) {
+                                first = Some(i);
+                                break;
+                            }
+                        } else {
+                            default = Some(i);
                         }
-                    } else {
-                        default = Some(i);
                     }
                 }
                 if let Some(start) = first.or(default) {
@@ -1966,12 +1956,23 @@ impl<'a> Runtime<'a> {
         Ok(Flow::Next)
     }
     fn enumerate(&mut self, value: Value) -> Result<Enumeration, Fault> {
+        if let Value::ReadOnlyObject(area) = &value {
+            if record_list::is_condition(area) {
+                return Ok(Enumeration::UnkeyedCondition { steps: 0 });
+            }
+            if let Some(cursor) = self.schema_fields.cursor(area) {
+                return Ok(Enumeration::Fields(cursor));
+            }
+        }
         if let Value::Array(o) | Value::OleArray(o) | Value::Object(o) = &value {shared_graph::refresh(o)?;}
         // Enumerate numeric positions, including holes, against the current
         // length. Growing an array inside the loop adds iterations in KS 5.3.
         // Keep a cursor, not a Vec with one allocation per empty position.
         if let Value::Array(object) | Value::OleArray(object) | Value::Arguments(object) = value {
             return Ok(Enumeration::Array { object, next: 0 });
+        }
+        if let Value::List(list) = value {
+            return Ok(Enumeration::List { list, next: 0 });
         }
         self.enumeration_keys(value).map(|keys| Enumeration::Keys(keys.into_iter()))
     }
@@ -1982,7 +1983,7 @@ impl<'a> Runtime<'a> {
         if let Value::Array(o) | Value::OleArray(o) | Value::Object(o) = &value {shared_graph::refresh(o)?;}
         let numeric_keys = matches!(
             &value,
-            Value::Array(_) | Value::Arguments(_) | Value::List(_) | Value::StoredField(_)
+            Value::Array(_) | Value::Arguments(_) | Value::StoredField(_)
                 | Value::RichField(_) | Value::Database(_)
         ) || matches!(&value, Value::Object(o)
             if o.borrow().contains_key("\0report_collection"))
@@ -1993,11 +1994,9 @@ impl<'a> Runtime<'a> {
                 if matches!(o.borrow().get("\0typename"), Some(Value::String(kind))
                     if matches!(kind.borrow().as_str(), "DefAreas" | "DefArea")));
         let mut keys = match value {
+            Value::Null => return Err(Fault::api(7002, "")),
             Value::RichField(f) => (0..f.borrow().len()?).map(|i|i.to_string()).collect(),
             Value::StoredField(f) => (0..f.text_object_count()?)
-                .map(|i| i.to_string())
-                .collect(),
-            Value::List(list) => (0..self.list_len(&list.borrow())?)
                 .map(|i| i.to_string())
                 .collect(),
             Value::Database(o) => {
@@ -2311,7 +2310,7 @@ impl<'a> Runtime<'a> {
             (Value::ApiException(code, _), "Code") => Ok(Value::numeric(code as f64)),
             (Value::ApiException(_, _), _) => Ok(Value::Null),
             (Value::Native(n), "parse" | "UTC") if n == "Date" =>
-                Ok(Value::DateMethod(super::date::Date { millis: 0.0 }.handle(), key)),
+                Ok(Value::DateMethod(super::date::Date::from_millis(0.0).handle(), key)),
             (Value::Native(n), "stringify" | "parse") if n == "KJSON" => {
                 Ok(Value::Native(format!("KJSON.{key}")))
             }
@@ -2331,19 +2330,34 @@ impl<'a> Runtime<'a> {
                 "fullText" => Value::Bool(false),
                 _ => Value::Null,
             }),
-            (
-                Value::List(list),
-                "AddCondition" | "Add" | "Find" | "AddEmptyCondition" | "Delete" | "IsInArray" | "CRC" | "NumDocByOrder",
-            ) => { let _=list; Ok(Value::Null) },
-            (Value::List(list), "Size" | "length") => {
+            (Value::List(_), key) if record_list::method(key) => Ok(Value::Null),
+            (Value::List(list), "Size") => {
                 Ok(Value::numeric(self.list_len(&list.borrow())? as f64))
             }
             (Value::List(list), "Area") => Ok(Value::numeric(list.borrow().area as f64)),
-            (Value::List(list), "isReverse") => Ok(Value::Bool(list.borrow().ids.reverse.get())),
-            (Value::List(_), "Context") => Ok(Value::Null),
-            (Value::List(list), "Order") => Ok(list.borrow().order.as_ref()
-                .and_then(|fields| fields.first()).map(|attr| Value::numeric(*attr as f64))
-                .unwrap_or(Value::numeric(0.0))),
+            // In K5 a boolean write reverses a sorted List, but the getter
+            // remains false even when NumDocByOrder enumerates it backwards.
+            (Value::List(_), "isReverse") => Ok(Value::Bool(false)),
+            (Value::List(list), "Base") => {
+                // Every read returns a distinct handle for the same scope.
+                let scope = list.borrow().scope;
+                let Value::Database(db) = self.database_for(scope)? else { unreachable!() };
+                let fields = db.borrow().clone();
+                Ok(Value::Database(Rc::new(RefCell::new(fields))))
+            }
+            (Value::List(list), "Context") => Ok(list.borrow().context()
+                .map(|s| Value::String(s.to_owned().into())).unwrap_or(Value::Null)),
+            (Value::List(list), "fuzzySearch") => Ok(Value::Bool(list.borrow().weighted())),
+            (Value::List(list), "Error" | "ErrorPos" | "ErrorSize") => {
+                let i = match key.as_str() { "Error" => 0, "ErrorPos" => 1, _ => 2 };
+                Ok(Value::integer(list.borrow().condition_error[i] as i64))
+            }
+            (Value::List(list), "Order") if list.borrow().weighted() => Ok(Value::integer(32767)),
+            (Value::List(list), "Order") => Ok(match list.borrow().order.as_deref() {
+                Some([field]) => Value::numeric(*field as f64),
+                Some(fields) if !fields.is_empty() => array(fields.iter().map(|n| Value::numeric(*n as f64))),
+                _ => Value::numeric(0.0),
+            }),
             (Value::List(list), _) => {
                 let l = list.borrow();
                 let Ok(index) = key.parse::<usize>() else {return Ok(Value::Null);};
@@ -2773,6 +2787,9 @@ impl<'a> Runtime<'a> {
                 Err(format!("Application.{key}: host binding not implemented").into())
             }
             (Value::ReadOnlyObject(o), _) => {
+                if record_list::is_condition(&o) {
+                    return Ok(record_list::condition_member(&o, &key));
+                }
                 if key=="At" && self.settings_edit.is_some() && self.settings_paths().iter().any(|p|Rc::ptr_eq(p,&o)) {
                     return Ok(Value::Native("settings.At".into()));
                 }
@@ -2944,7 +2961,7 @@ impl<'a> Runtime<'a> {
             Value::Array(o) if matches!(key.as_str(), "push" | "unshift" | "pop" | "join" | "sort" | "search" | "concat" | "Delete" | "toString" | "splice" | "slice" | "shift" | "reverse") => return Ok(Value::ArrayMethod(o.clone(), key)),
             Value::OleArray(v) => return Ok(Value::OleArrayMethod(v.clone(),key)),
             Value::Xml(v) => return xml_ole::member_for_call(v,&key),
-            Value::List(v) if matches!(key.as_str(), "AddCondition" | "Add" | "Find" | "AddEmptyCondition" | "Delete" | "IsInArray" | "CRC" | "NumDocByOrder") => return Ok(Value::ListMethod(v.clone(),key)),
+            Value::List(v) if record_list::method(&key) => return Ok(Value::ListMethod(v.clone(),key)),
             Value::Css(v) if matches!(key.as_str(),"insertRule"|"deleteRule") => return Ok(Value::CssMethod(v.clone(),key)),
             Value::CssRules(_,v) if key=="item" => return Ok(Value::CssMethod(v.clone(),key)),
             _=>{}
@@ -2980,6 +2997,16 @@ impl<'a> Runtime<'a> {
                 return Ok(Value::Bool(matches!(op, "==" | "===")));
             }
             if matches!(op, "==" | "!=") && !matches!(x, Value::Null) && !matches!(y, Value::Null) {
+                let descriptor = |v: &Value| matches!(v, Value::ReadOnlyObject(o) if record_list::is_condition(o));
+                if matches!(x, Value::List(_)) || matches!(y, Value::List(_))
+                    || descriptor(&x) || descriptor(&y)
+                {
+                    if !equal(&x, &y) { return Err(Fault::api(7002, "")); }
+                    return Ok(Value::Bool(op == "=="));
+                }
+                if let (Value::Database(a), Value::Database(b)) = (&x, &y) {
+                    if !Rc::ptr_eq(a, b) { return Err(Fault::api(7002, "")); }
+                }
                 let connection = |v: &Value| matches!(v, Value::Object(o) if matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if &*n.borrow().as_str()=="Connection"));
                 if connection(&x) != connection(&y) { return Err(Fault::api(7002, "")); }
             }
@@ -3360,15 +3387,19 @@ impl<'a> Runtime<'a> {
                                 } else {
                                     0
                                 };
-                                let area = self.list_area(&area_value, scope)?;
+                                // new List(null, db) is untyped, as is new List().
+                                // Area zero is a different, explicit area.
+                                let untyped = args.is_empty() || matches!(area_value, Value::Null);
+                                let area = if untyped { u16::MAX } else { self.list_area(&area_value, scope)? };
                                 return Ok(Value::List(Rc::new(super::shared_cell::LocalCell::new(
                                     record_list::RecordList {
                                         scope,
                                         area,
                                         order: None,
                                         conditions: Vec::new(),
+                                        condition_error: [0; 3],
                                         literal_substrings: Vec::new(),
-                                        query_all: !args.is_empty(),
+                                        query_all: !untyped,
                                         ids: record_list::ListIds::new(None),
                                     },
                                 ))));
@@ -3664,7 +3695,7 @@ impl<'a> Runtime<'a> {
                         let kind = match name.as_str() {
                             "String" | "Number" | "Boolean" | "Array" | "Object" => Some("Class"),
                             "Math" => Some("Math"),
-                            "parseInt" | "parseFloat" | "stream.unbound" => Some("undefined"),
+                            "eval" | "parseInt" | "parseFloat" | "stream.unbound" => Some("undefined"),
                             _ => None,
                         };
                         if let Some(kind) = kind { return Ok(Value::String(kind.into())); }
@@ -3768,6 +3799,181 @@ impl<'a> Runtime<'a> {
             }
         }
     }
+    fn import_sql_scope(&self, host: &super::host::Handle) -> Result<(), Fault> {
+        if let (Some(scope), Some(database)) = (host.scope_handle(), &self.dbhost) {
+            database.borrow_mut().import_scope(&scope)?;
+        }
+        Ok(())
+    }
+
+    // Both bytecode tiers use the same cursor, mount checks, error mapping
+    // and value conversions. Constant KS arguments can borrow the program.
+    fn sql_call(
+        &mut self,
+        host: &super::host::Handle,
+        method: &str,
+        args: &[super::host::Arg<'_>],
+    ) -> Result<Value, Fault> {
+        let bound_list=host.bound_list();
+        let query = |scope, sql: &str| {
+            if let Some(host) = &self.dbhost {
+                if let Some(list)=&bound_list {return host.borrow().select_list(sql,list);}
+                if self.cursor_projections { host.borrow().select_cursor(scope, sql) }
+                else { host.borrow().select(scope, sql) }
+            } else {
+                if scope != 0 {
+                    return Err("independent DataBase host not configured".into());
+                }
+                if super::sql::parse(sql)?.projection.has_fields() {
+                    return Err("SQL field projection requires database context".into());
+                }
+                Ok(super::host::QueryData {
+                    area: None,
+                    oids: self.query.as_ref().ok_or("SQL requires database context")?(sql)?,
+                    cells: vec![],
+                    fulltext: Default::default(),
+                })
+            }
+        };
+        let database = self.dbhost.as_ref().map(|h| h.borrow());
+        let result = host.call_with_database(method, args, &query,
+            database.as_ref().map(|h| &***h)).map_err(|e| {
+            if let Some((code, text)) = super::host::error_parts(&e) {
+                return Fault::api(code, text);
+            }
+            let syntax=e.strip_prefix("CONTAINS syntax (").and_then(|s| s.split_once(')'))
+                .and_then(|(code, text)|code.parse::<u32>().ok().filter(|c|(720..=728).contains(c)).map(|c|(c,text.strip_prefix(':').unwrap_or(text))));
+            if let Some((code,text))=syntax {
+                Fault::api(code, text)
+            } else {Fault::Host(e)}
+        })?;
+        drop(database);
+        use super::host::ResultValue as H;
+        Ok(match result {
+            H::Null => Value::Null,
+            H::Bool(v) => Value::Bool(v),
+            H::Number(v) => Value::numeric(v),
+            H::Date(millis) => {
+                Value::Date(super::date::Date::from_millis(millis).handle())
+            }
+            H::DateArray(items) => {
+                let mut map = HashMap::new();
+                map.insert("length".into(), Value::numeric(items.len() as f64));
+                for (i, millis) in items.into_iter().enumerate() {
+                    map.insert(
+                        i.to_string(),
+                        Value::Date(super::date::Date::from_millis(millis).handle()),
+                    );
+                }
+                Value::Array(Rc::new(RefCell::new(map)))
+            }
+            H::Decimal(bytes) => Value::Decimal(decimal::Decimal::from_native(&bytes)?),
+            H::DecimalArray(items) => {
+                let mut map = HashMap::new();
+                map.insert("length".into(), Value::numeric(items.len() as f64));
+                for (i, b) in items.iter().enumerate() {
+                    map.insert(
+                        i.to_string(),
+                        Value::Decimal(decimal::Decimal::from_native(b)?),
+                    );
+                }
+                Value::Array(Rc::new(RefCell::new(map)))
+            }
+            H::String(v) => Value::String(v.into()),
+            H::Object(oid, scope) => self.document(oid, scope),
+            H::FieldStreams(oid, scope, field, kind) => {
+                let record=std::sync::Arc::new(self.read_document(oid,scope)?);
+                let mut streams=HashMap::new();
+                for (index,data) in record.fields.iter().enumerate() {
+                    if data.id==field && data.wire_type==kind {
+                        let value=Value::StoredField(std::sync::Arc::new(document_fields::Field {
+                            display:String::new(),oid,scope,record:record.clone(),index,text_items:Default::default(),
+                        }));
+                        streams.insert(streams.len().to_string(),self.member(value,"Stream".into())?);
+                    }
+                }
+                if streams.is_empty() { Value::Null }
+                else {streams.insert("length".into(),Value::numeric(streams.len() as f64));Value::Array(Rc::new(RefCell::new(streams)))}
+            }
+            H::FieldStream(oid, scope, field, kind, ascii) => {
+                let value = self.document_attr(
+                    oid,
+                    scope,
+                    &[
+                        Value::numeric(field as f64),
+                        Value::Bool(false),
+                        Value::numeric(kind as f64),
+                    ],
+                )?;
+                if matches!(value, Value::Null) {
+                    if ascii { InputStream::value(&[]) } else { Value::Null }
+                } else if kind == 4 && ascii {
+                    // JDBC getAsciiStream exposes the text characters,
+                    // not the stored KText formatting delimiters.
+                    let field = match value {
+                        Value::StoredField(field) => field,
+                        Value::WritableField(field) => std::sync::Arc::new(field.snapshot()?),
+                        _ => return Err("SQL text stream requires a text field".into()),
+                    };
+                    let plain: Vec<u8> = crate::document::bytes(field.data())?
+                        .iter().copied().filter(|b| !matches!(b, 0 | 1)).collect();
+                    InputStream::value(&plain)
+                } else {
+                    self.member(value, "Stream".into())?
+                }
+            }
+            H::Annotation(oid, scope) => {
+                let html = self.sql_annotation_html(oid, scope)?;
+                // fragment emits <BR> followed by a source newline.
+                // That newline is HTML whitespace, not a second line
+                // in the JDBC annotation stream.
+                static BR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                static TAGS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                let lines = BR
+                    .get_or_init(|| regex::Regex::new("(?i)<br\\s*/?>\\r?\\n?").unwrap())
+                    .replace_all(&html, "\n");
+                let text = TAGS
+                    .get_or_init(|| regex::Regex::new("(?s)<[^>]*>").unwrap())
+                    .replace_all(&lines, "")
+                    .replace("&nbsp;", " ")
+                    .replace("&quot;", "\"")
+                    .replace("&#39;", "'")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&");
+                let (bytes, _, bad) = encoding_rs::WINDOWS_1251.encode(&text);
+                if bad {
+                    return Err("annotation encoding".into());
+                }
+                InputStream::value(&bytes)
+            }
+            H::Handle(h) => {
+                if let Some(db) = &self.dbhost { h.bind_scope(&**db.borrow()); }
+                Value::Host(h)
+            },
+            H::StringArray(items) => {
+                let len = items.len();
+                let mut map = items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, s)| (i.to_string(), Value::String(s.into())))
+                    .collect::<HashMap<_, _>>();
+                map.insert("length".into(), Value::numeric(len as f64));
+                Value::Array(Rc::new(RefCell::new(map)))
+            }
+            H::IntArray(items) => {
+                let len = items.len();
+                let mut map = items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, n)| (i.to_string(), Value::numeric(n as f64)))
+                    .collect::<HashMap<_, _>>();
+                map.insert("length".into(), Value::numeric(len as f64));
+                Value::Array(Rc::new(RefCell::new(map)))
+            }
+        })
+    }
+
     fn call_host(
         &mut self,
         f: Value,
@@ -3806,6 +4012,9 @@ impl<'a> Runtime<'a> {
     ) -> Result<Value, Fault> {
         let result = (|| {
         if class::name(&f).is_some() { return Err(Fault::api(7010, "")); }
+        if matches!(&receiver, Some(Value::ReadOnlyObject(o)) if record_list::is_condition(o)) {
+            return if label == "toString" { Ok(Value::Null) } else { Err(Fault::api(7010, "")) };
+        }
         if let Some(Value::HashedData(object)) = &receiver {
             return hashed_data::call(object, &label, &values);
         }
@@ -3820,6 +4029,7 @@ impl<'a> Runtime<'a> {
         // (including link names), and native ignores surplus arguments.
         if label == "toString" {
             match receiver.as_ref() {
+                Some(Value::List(_)) => return Ok(Value::Null),
                 Some(Value::StoredField(field)) => return Ok(Value::String(field.display.clone().into())),
                 Some(Value::WritableField(field)) => return Ok(Value::String(field.snapshot()?.display.into())),
                 _ => {},
@@ -4090,21 +4300,7 @@ impl<'a> Runtime<'a> {
                         Ok(Value::numeric(modified.duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_millis() as f64))
                     }
                     "copyTo" | "read" | "readByte" | "readLine" | "reset" | "skip" => {
-                        if !meta.is_file() || meta.len() > crate::http_form::MAX_UPLOAD_BODY as u64
-                        {
-                            return Err("file stream size/type limit".into());
-                        }
-                        if file.stream()?.is_none() {
-                            let Value::ReadStream(stream) = InputStream::value(
-                                &std::fs::read(path)
-                                    .map_err(|e| Fault::Script(Value::String(e.to_string().into())))?,
-                            ) else {
-                                unreachable!()
-                            };
-                            file.set("\0stream",Value::ReadStream(stream))?;
-                        }
-                        let stream = file.stream()?.unwrap();
-                        stream.borrow_mut().charset = file.charset()?;
+                        let stream = file.input(&meta)?;
                         if method == "skip" {
                             let n = file_access::WriteFile::skip_count(&values)?;
                             let mut stream = stream.borrow_mut();
@@ -4948,8 +5144,10 @@ impl<'a> Runtime<'a> {
                 self.execute_document(oid, scope, attr as u16, Some(values.get(1).cloned().unwrap_or(Value::Document(oid, scope, props))))
             }
             Value::HostMethod(host, method) => {
-                if let (Some(scope), Some(database)) = (host.scope_handle(), &self.dbhost) {
-                    database.borrow_mut().import_scope(&scope)?;
+                self.import_sql_scope(&host)?;
+                if method == "_isExistOID" && matches!(host, super::host::Handle::Rows(_)) {
+                    let id = record_list::oid(values.first().ok_or_else(|| Fault::api(7002, ""))?)?;
+                    return self.sql_call(&host, &method, &[super::host::Arg::Number(id as f64)]);
                 }
                 // SQL may run for a long time. Snapshot arguments before
                 // entering it rather than retaining shared string locks.
@@ -4978,164 +5176,7 @@ impl<'a> Runtime<'a> {
                         _ => Err(Fault::Host("unsupported SQL argument type".into())),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let bound_list=host.bound_list();
-                let query = |scope, sql: &str| {
-                    if let Some(host) = &self.dbhost {
-                        if let Some(list)=&bound_list {return host.borrow().select_list(sql,list);}
-                        if self.cursor_projections { host.borrow().select_cursor(scope, sql) }
-                        else { host.borrow().select(scope, sql) }
-                    } else {
-                        if scope != 0 {
-                            return Err("independent DataBase host not configured".into());
-                        }
-                        if super::sql::parse(sql)?.projection.has_fields() {
-                            return Err("SQL field projection requires database context".into());
-                        }
-                        Ok(super::host::QueryData {
-                            area: None,
-                            oids: self.query.as_ref().ok_or("SQL requires database context")?(sql)?,
-                            cells: vec![],
-                            fulltext: Default::default(),
-                        })
-                    }
-                };
-                let database = self.dbhost.as_ref().map(|h| h.borrow());
-                let result = host.call_with_database(&method, &args, &query,
-                    database.as_ref().map(|h| &***h)).map_err(|e| {
-                    if let Some((code, text)) = super::host::error_parts(&e) {
-                        return Fault::api(code, text);
-                    }
-                    let syntax=e.strip_prefix("CONTAINS syntax (").and_then(|s| s.split_once(')'))
-                        .and_then(|(code, text)|code.parse::<u32>().ok().filter(|c|(720..=728).contains(c)).map(|c|(c,text.strip_prefix(':').unwrap_or(text))));
-                    if let Some((code,text))=syntax {
-                        Fault::api(code, text)
-                    } else {Fault::Host(e)}
-                })?;
-                drop(database);
-                use super::host::ResultValue as H;
-                Ok(match result {
-                    H::Null => Value::Null,
-                    H::Bool(v) => Value::Bool(v),
-                    H::Number(v) => Value::numeric(v),
-                    H::Date(millis) => {
-                        Value::Date(super::date::Date { millis }.handle())
-                    }
-                    H::DateArray(items) => {
-                        let mut map = HashMap::new();
-                        map.insert("length".into(), Value::numeric(items.len() as f64));
-                        for (i, millis) in items.into_iter().enumerate() {
-                            map.insert(
-                                i.to_string(),
-                                Value::Date(super::date::Date { millis }.handle()),
-                            );
-                        }
-                        Value::Array(Rc::new(RefCell::new(map)))
-                    }
-                    H::Decimal(bytes) => Value::Decimal(decimal::Decimal::from_native(&bytes)?),
-                    H::DecimalArray(items) => {
-                        let mut map = HashMap::new();
-                        map.insert("length".into(), Value::numeric(items.len() as f64));
-                        for (i, b) in items.iter().enumerate() {
-                            map.insert(
-                                i.to_string(),
-                                Value::Decimal(decimal::Decimal::from_native(b)?),
-                            );
-                        }
-                        Value::Array(Rc::new(RefCell::new(map)))
-                    }
-                    H::String(v) => Value::String(v.into()),
-                    H::Object(oid, scope) => self.document(oid, scope),
-                    H::FieldStreams(oid, scope, field, kind) => {
-                        let record=std::sync::Arc::new(self.read_document(oid,scope)?);
-                        let mut streams=HashMap::new();
-                        for (index,data) in record.fields.iter().enumerate() {
-                            if data.id==field && data.wire_type==kind {
-                                let value=Value::StoredField(std::sync::Arc::new(document_fields::Field {
-                                    display:String::new(),oid,scope,record:record.clone(),index,text_items:Default::default(),
-                                }));
-                                streams.insert(streams.len().to_string(),self.member(value,"Stream".into())?);
-                            }
-                        }
-                        if streams.is_empty() { Value::Null }
-                        else {streams.insert("length".into(),Value::numeric(streams.len() as f64));Value::Array(Rc::new(RefCell::new(streams)))}
-                    }
-                    H::FieldStream(oid, scope, field, kind, ascii) => {
-                        let value = self.document_attr(
-                            oid,
-                            scope,
-                            &[
-                                Value::numeric(field as f64),
-                                Value::Bool(false),
-                                Value::numeric(kind as f64),
-                            ],
-                        )?;
-                        if matches!(value, Value::Null) {
-                            if ascii { InputStream::value(&[]) } else { Value::Null }
-                        } else if kind == 4 && ascii {
-                            // JDBC getAsciiStream exposes the text characters,
-                            // not the stored KText formatting delimiters.
-                            let field = match value {
-                                Value::StoredField(field) => field,
-                                Value::WritableField(field) => std::sync::Arc::new(field.snapshot()?),
-                                _ => return Err("SQL text stream requires a text field".into()),
-                            };
-                            let plain: Vec<u8> = crate::document::bytes(field.data())?
-                                .iter().copied().filter(|b| !matches!(b, 0 | 1)).collect();
-                            InputStream::value(&plain)
-                        } else {
-                            self.member(value, "Stream".into())?
-                        }
-                    }
-                    H::Annotation(oid, scope) => {
-                        let html = self.sql_annotation_html(oid, scope)?;
-                        // fragment emits <BR> followed by a source newline.
-                        // That newline is HTML whitespace, not a second line
-                        // in the JDBC annotation stream.
-                        static BR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-                        static TAGS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-                        let lines = BR
-                            .get_or_init(|| regex::Regex::new("(?i)<br\\s*/?>\\r?\\n?").unwrap())
-                            .replace_all(&html, "\n");
-                        let text = TAGS
-                            .get_or_init(|| regex::Regex::new("(?s)<[^>]*>").unwrap())
-                            .replace_all(&lines, "")
-                            .replace("&nbsp;", " ")
-                            .replace("&quot;", "\"")
-                            .replace("&#39;", "'")
-                            .replace("&lt;", "<")
-                            .replace("&gt;", ">")
-                            .replace("&amp;", "&");
-                        let (bytes, _, bad) = encoding_rs::WINDOWS_1251.encode(&text);
-                        if bad {
-                            return Err("annotation encoding".into());
-                        }
-                        InputStream::value(&bytes)
-                    }
-                    H::Handle(h) => {
-                        if let Some(db) = &self.dbhost { h.bind_scope(&**db.borrow()); }
-                        Value::Host(h)
-                    },
-                    H::StringArray(items) => {
-                        let len = items.len();
-                        let mut map = items
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, s)| (i.to_string(), Value::String(s.into())))
-                            .collect::<HashMap<_, _>>();
-                        map.insert("length".into(), Value::numeric(len as f64));
-                        Value::Array(Rc::new(RefCell::new(map)))
-                    }
-                    H::IntArray(items) => {
-                        let len = items.len();
-                        let mut map = items
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, n)| (i.to_string(), Value::numeric(n as f64)))
-                            .collect::<HashMap<_, _>>();
-                        map.insert("length".into(), Value::numeric(len as f64));
-                        Value::Array(Rc::new(RefCell::new(map)))
-                    }
-                })
+                self.sql_call(&host, &method, &args)
             }
             Value::FormTabMethod(tab) => {
                 let field = self.tab_field(&tab)?;
@@ -5186,33 +5227,40 @@ impl<'a> Runtime<'a> {
                 Ok(Value::Object(object))
             }
             Value::ListMethod(list, method) => {
+                if method == "AddContext" {
+                    let fuzzy = match values.get(1) {
+                        None => false,
+                        Some(Value::Bool(v)) => *v,
+                        _ => return Err(Fault::api(7002, "")),
+                    };
+                    let text = values.first().map(Value::text).unwrap_or_default();
+                    list.borrow_mut().add_context(text, fuzzy)?;
+                    return Ok(Value::Null);
+                }
+                if method == "ToStream" {
+                    return self.list_to_stream(&list.borrow(), &values);
+                }
+                if method == "FromStream" {
+                    return self.list_from_stream(&mut list.borrow_mut(), &values);
+                }
+                if method == "Index" {
+                    let id = record_list::oid(values.first().ok_or_else(|| Fault::api(7002, ""))?)?;
+                    return self.list_index(&list.borrow(), id);
+                }
+                if method == "isBullet" { return Ok(Value::Bool(true)); }
+                if method == "Weight" {
+                    return self.list_weight(&list.borrow(), &values);
+                }
                 if method == "NumDocByOrder" {
-                    let [index] = values.as_slice() else { return Err("List.NumDocByOrder expects an index".into()); };
-                    let index = index.number()?;
-                    if !index.is_finite() || index < 0.0 || index.fract() != 0.0 {
-                        return Err("List.NumDocByOrder invalid index".into());
-                    }
-                    return Ok(Value::numeric(self.list_item(&list.borrow(), index as usize)?.unwrap_or(0) as f64));
+                    let Some(index) = record_list::position(values.first())? else { return Ok(Value::numeric(0.0)); };
+                    return Ok(Value::numeric(self.list_item(&list.borrow(), index)?.unwrap_or(0) as f64));
                 }
                 if method == "CRC" {
-                    let [index] = values.as_slice() else {return Err("List.CRC expects an index".into());};
-                    let index=index.number()?;
-                    if !index.is_finite() || index<0.0 || index.fract()!=0.0
-                        || self.list_item(&list.borrow(),index as usize)?.is_none() {
-                        return Err("List.CRC index outside list".into());
-                    }
-                    return Ok(Value::numeric(0.0));
+                    return self.list_crc(&list.borrow(), &values);
                 }
                 if method == "IsInArray" {
-                    let [value] = values.as_slice() else {
-                        return Err("List.IsInArray expects a document id".into());
-                    };
-                    let id = value.number()?;
-                    if !(0.0..=u32::MAX as f64).contains(&id) || id.fract() != 0.0 {
-                        return Err("List.IsInArray invalid OID".into());
-                    }
+                    let id = record_list::oid(values.first().ok_or_else(|| Fault::api(7002, ""))?)?;
                     let list = list.borrow();
-                    let id = id as u32;
                     if list.ids.borrow().is_some() {
                         return Ok(Value::Bool(list.ids.contains(id)));
                     }
@@ -5221,47 +5269,48 @@ impl<'a> Runtime<'a> {
                 if method == "Delete" {
                     let removed = match values.as_slice() {
                         [Value::List(other)] => self.list_ids(&other.borrow())?,
-                        [value] => {
-                            let n = value.number()?;
-                            if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 || n.fract() != 0.0 {
-                                return Err("List.Delete invalid OID".into());
-                            }
-                            vec![n as u32]
-                        }
-                        _ => return Err("List.Delete expects a document id or List".into()),
+                        [value] => vec![record_list::oid(value)?],
+                        _ => return Err(Fault::api(7002, "")),
                     };
                     // Removes membership only. Persistent deletion is a
                     // separate Document/Database operation with its own gate.
                     let removed = removed.into_iter()
                         .collect::<std::collections::HashSet<_>>();
                     let target=list.borrow();
-                    let mut ids = self.list_ids(&target)?;
+                    // Like Add, Delete on a fresh area list starts with an
+                    // explicit, empty set instead of loading the entire area.
+                    let mut ids = if target.ids.borrow().is_none() && target.conditions.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.list_ids(&target)?
+                    };
+                    let before = ids.len();
                     ids.retain(|id| !removed.contains(id));
+                    let changed = ids.len() != before;
                     *target.ids.borrow_mut() = Some(ids);
-                    return Ok(Value::Null);
+                    return Ok(Value::Bool(matches!(values.first(), Some(Value::List(_))) || changed));
                 }
                 if method == "Add" {
                     if values.len() != 1 {
-                        return Err("List.Add expects a document id".into());
+                        return Err(Fault::api(7002, ""));
                     }
                     let incoming = if let Value::List(other) = &values[0] {
                         self.list_ids(&other.borrow())?
                     } else {
-                        let n = values[0].number()?;
-                        if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 || n.fract() != 0.0 {
-                            return Err("List.Add invalid OID".into());
-                        }
-                        vec![n as u32]
+                        vec![record_list::oid(&values[0])?]
                     };
                     let list = list.borrow();
                     if !list.conditions.is_empty() && list.ids.borrow().is_none() {
                         self.list_ids(&list)?;
                     }
-                    list.ids.append(&incoming)?;
-                    return Ok(Value::Null);
+                    let changed = list.ids.append(&incoming)?;
+                    return Ok(Value::Bool(matches!(values.first(), Some(Value::List(_))) || changed));
                 }
                 if method == "Find" {
-                    if let [Value::List(other)] = values.as_slice() {
+                    if values.get(1).is_some_and(|v| !matches!(v, Value::Null)) {
+                        return Err("List.Find progress callbacks are not implemented".into());
+                    }
+                    if let Some(Value::List(other)) = values.first() {
                         let incoming = self.list_ids(&other.borrow())?;
                         let target = list.borrow();
                         let mut ids =
@@ -5284,17 +5333,30 @@ impl<'a> Runtime<'a> {
                             ids = valid;
                         }
                         *target.ids.borrow_mut() = Some(ids);
-                    } else if values.is_empty() {
+                    } else if matches!(values.first(), None | Some(Value::Null)) {
                         let mut target=list.borrow_mut();
                         target.query_all = true;
                         self.list_ids(&target)?;
                     } else {
-                        return Err("List.Find expects an optional List".into());
+                        return Err(Fault::api(7002, ""));
                     }
                     return Ok(Value::Null);
                 }
                 if method == "AddEmptyCondition" {
                     return self.list_empty_condition(&mut list.borrow_mut(), &values);
+                }
+                if method == "Condition" {
+                    return list.borrow().condition(&values);
+                }
+                if method == "AddTemplate" {
+                    let ([Value::List(other)] | [Value::List(other), Value::Bool(_)]) = values.as_slice() else {
+                        return Err(Fault::api(7002, ""));
+                    };
+                    let (filters, residuals) = {
+                        let other = other.borrow();
+                        (other.conditions.clone(), other.literal_substrings.clone())
+                    };
+                    return list.borrow_mut().add_template(filters, residuals);
                 }
                 let incoming = if let Some(Value::List(other))=values.get(1) { Some(self.list_ids(&other.borrow())?) } else { None };
                 self.list_condition(&mut list.borrow_mut(), &values, incoming.as_deref())
@@ -5548,30 +5610,35 @@ impl<'a> Runtime<'a> {
                     }
                     Ok(Value::Null)
                 }
-                "__codex_LinkFields" => self.selected_schema_links(&values),
                 "__codex_DeletePreview" => self.deletion_preview(&values),
                 "eval" => {
-                    let [source] = values.as_slice() else {
-                        return Err("eval expects one expression".into());
-                    };
-                    let Value::String(source) = source else {
-                        return Ok(source.clone());
-                    };
-                    if source.borrow().len() > 2 * 1024 * 1024 || self.eval_depth >= 64 {
-                        return Err("eval size/depth limit".into());
-                    }
-                    let ast = parser::parse_named(&format!("return {source};"), "eval")
-                        .map_err(|e| format!("eval expression syntax: {e}"))?;
+                    if self.eval_depth >= 64 { return Err("eval depth limit".into()); }
+                    let statements = match values.first() {
+                        None | Some(Value::Null) => return Err(Fault::api(7005, "")),
+                        Some(Value::String(source)) => {
+                            let text = source.borrow();
+                            if text.len() > 2 * 1024 * 1024 { return Err("eval size limit".into()); }
+                            parser::parse_eval(&text)
+                        }
+                        Some(v @ (Value::Number(_) | Value::Bool(_))) => parser::parse_eval(&v.text()),
+                        _ => return Err(Fault::api(7002, "")),
+                    }.map_err(|code| Fault::api(code, ""))?;
+                    // eval runs in the connection, outside the caller's
+                    // activation. Restore it even on a caught KS exception.
+                    let outer = self.scopes.split_off(1);
+                    let receivers = std::mem::take(&mut self.with_objects);
                     self.eval_depth += 1;
-                    let result = self.list(&ast).map_err(|e| match e {
+                    let result = self.list(&statements);
+                    self.eval_depth -= 1;
+                    self.with_objects = receivers;
+                    self.scopes.extend(outer);
+                    match result.map_err(|e| match e {
                         Fault::Host(s) if s.contains("is not callable") => {
                             Fault::Script(Value::String(s.into()))
                         }
                         other => other,
-                    });
-                    self.eval_depth -= 1;
-                    match result? {
-                        Flow::Return(v) => Ok(v),
+                    })? {
+                        Flow::Return(value) => Ok(value),
                         _ => Err("eval expression did not return a value".into()),
                     }
                 }
@@ -5646,7 +5713,23 @@ impl<'a> Runtime<'a> {
                     if values.len() != 1 {
                         return Err(format!("{n} expects one argument").into());
                     }
-                    if let Value::ReadStream(stream) = &values[0] {
+                    let input = match &values[0] {
+                        Value::ReadStream(stream) => Some(stream.clone()),
+                        Value::File(file) => {
+                            let meta = std::fs::metadata(&file.path)
+                                .map_err(|e| Fault::Script(Value::String(e.to_string().into())))?;
+                            Some(file.input(&meta)?)
+                        }
+                        Value::LogFile(file) => {
+                            let input = InputStream::value(&[]);
+                            self.copy_writable_file(file, std::slice::from_ref(&input))?;
+                            let Value::ReadStream(stream) = input else { unreachable!() };
+                            stream.borrow_mut().position = 0;
+                            Some(stream)
+                        }
+                        _ => None,
+                    };
+                    if let Some(stream) = input {
                         let mut stream=stream.borrow_mut();
                         if stream.closed { return Err("Base64 input stream is closed".into()); }
                         let bytes=&stream.data[stream.position..];
@@ -5656,6 +5739,7 @@ impl<'a> Runtime<'a> {
                             base64::decode_bytes(std::str::from_utf8(bytes).map_err(|_|"Invalid Base64 stream encoding")?)?
                         };
                         stream.position=stream.data.len();
+                        stream.copied_write_end = None;
                         return Ok(InputStream::value(&output));
                     }
                     Ok(Value::String(if n == "FromBase64" {
@@ -5997,7 +6081,7 @@ impl<'a> Runtime<'a> {
         if self.http_stream.is_none() {
             return Ok(());
         }
-        let (code, headers) = self.response_headers()?;
+        let (code, headers) = self.response_headers(false)?;
         let compatible = code == 200 && !headers.iter().any(|(key, value)| {
             key.eq_ignore_ascii_case("Content-Type")
                 && !value.eq_ignore_ascii_case("text/html; charset=windows-1251")
@@ -6016,6 +6100,8 @@ impl<'a> Runtime<'a> {
         self.binary_output.take()
     }
     pub fn render(&mut self, stmts: &[Stmt]) -> Result<String, String> {
+        #[cfg(ks_jit)]
+        jit::begin();
         self.clear_error_diagnostic();
         self.steps = 0;
         self.output.clear();
@@ -6038,7 +6124,10 @@ impl<'a> Runtime<'a> {
         }
     }
     pub fn run(mut self, stmts: &[Stmt]) -> Result<String, String> {
-        self.render(stmts)
+        let result = self.render(stmts);
+        #[cfg(ks_jit)]
+        jit::report(self.steps);
+        result
     }
 }
 // Break closure environment cycles when a catalog runtime is discarded.
@@ -6133,6 +6222,15 @@ fn field_equal(a: &Value, b: &Value) -> bool {
         }
         _ => equal(a, b),
     }
+}
+fn array(values: impl IntoIterator<Item = Value>) -> Value {
+    let mut fields: HashMap<_, _> = values
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (i.to_string(), v))
+        .collect();
+    fields.insert("length".into(), Value::numeric(fields.len() as f64));
+    Value::Array(Rc::new(RefCell::new(fields)))
 }
 fn equal(a: &Value, b: &Value) -> bool {
     match (a, b) {

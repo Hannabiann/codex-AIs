@@ -23,7 +23,8 @@ impl Runtime<'_> {
     // conversion method may call KS again, so hold no map borrows over invoke.
     fn concatenation_text(&mut self, value: &Value) -> Result<Option<String>, Fault> {
         match value {
-            Value::Array(_) => return Ok(None),
+            Value::Array(_) | Value::Database(_) | Value::List(_) => return Ok(None),
+            Value::ReadOnlyObject(o) if record_list::is_condition(o) => return Ok(None),
             Value::Native(n) if n == "stream.unbound" => return Ok(None),
             Value::Object(o) if class::name(value).is_none() => {
                 if let Some(Value::Function(f)) = Self::property(o, "toString")? {

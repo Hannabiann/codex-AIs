@@ -13,6 +13,7 @@ pub(crate) mod settings;
 pub(crate) mod registry;
 #[path = "writer_user_index.rs"]
 mod user_index;
+use super::word_tokens::text_key;
 
 /// VirtualText containing one unformatted run. Native ToStream requires
 /// the object descriptor even when there are no styles or embedded images.
@@ -1076,19 +1077,10 @@ fn linked_items(groups: BTreeMap<u32, Vec<u32>>) -> Vec<Vec<u8>> {
     }
     result
 }
-fn text_key(bytes: &[u8]) -> Vec<u8> {
-    // DB40 keys use a single-byte uppercase table. Unicode case conversion
-    // alone is not equivalent: e.g. CP1251 0xb5 (micro sign) uppercases to a
-    // Greek letter absent from CP1251. Encoding that result inserts an HTML
-    // numeric reference and changes both words and their frequencies.
-    static UPPER: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
-    let upper = UPPER.get_or_init(|| std::array::from_fn(|n| {
-        let byte = n as u8;
-        let text = super::decode(&[byte]).to_uppercase();
-        let (encoded, _, errors) = encoding_rs::WINDOWS_1251.encode(&text);
-        if !errors && encoded.len() == 1 { encoded[0] } else { byte }
-    }));
-    bytes.iter().map(|b| upper[*b as usize]).collect()
+pub(crate) fn annotation_crc(bytes: &[u8]) -> u16 {
+    let mut key = text_key(bytes);
+    key.push(0);
+    crc16(&key)
 }
 fn oid_map(ids: impl Iterator<Item = u32>) -> Vec<u8> {
     let mut groups = BTreeMap::<u32, Vec<u16>>::new();

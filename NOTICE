@@ -1,20 +1,26 @@
 codex-AIs
 Copyright (C) 2026 codex-AIs contributors
 
-This project's Rust implementation and original documentation are provided
-under GNU General Public License version 3 only (GPL-3.0-only). See LICENSE.
+The original code and documentation contributed to codex-AIs are licensed
+under the GNU General Public License, version 3 only (GPL-3.0-only).
+See LICENSE. This notice does not add terms to that license.
 
-The name is inspired by Kodeks. AI acknowledges
-AI-assisted development. This is an independent compatibility project and
-does not imply endorsement by the original software vendor.
+codex-AIs is an independent compatibility project. References to Kodeks,
+kodweb and other products identify interfaces,
+formats and versions used in compatibility tests. They do not imply
+affiliation, sponsorship or endorsement.
 
-Operational data, DB4/DBS volumes, original executables, vendor KS source collections,
-Microsoft Office templates and binaries are not included or relicensed.
-Identifiers, protocol names, short compatibility patterns and SHA-256 source
-fingerprints describe interoperability with user-supplied data.
+The project does not grant rights to the external application distribution,
+updates, original server executables, DB4/DBS volumes, operational records,
+KS application libraries, Office add-ins, templates or third-party manuals.
+Users obtain those materials separately under the applicable terms.
+Compatibility code uses identifiers, protocol names, fingerprints and
+text patterns to recognize and process user-supplied scripts.
 
-Third-party Rust dependencies keep their own licenses. Inspect Cargo.lock
-and THIRD_PARTY_LICENSES.md / docs/licenses when redistributing a binary. No third-party dependency source has been copied into this tree.
+Third-party components retain their respective licenses and notices.
+The vendor/ directory contains source code for libxml2, libxslt, Duktape
+and oxml. See THIRD_PARTY_LICENSES.md, docs/licenses/ and the individual
+component directories. See docs/RIGHTS.md for the distribution overview.
 
 Development used AI assistance. The authors do not claim that every change
 was written manually. Review, reproducible builds and independent testing

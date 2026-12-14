@@ -673,7 +673,19 @@ impl Runtime<'_> {
             if !d.locked || d.oid == 0 {
                 return Err(Fault::api(658, "Document must be locked before writing"));
             }
-            self.allow_document_write()?;
+            if let Some((area, oid)) = self.receipt_target {
+                let correct_target = d.oid == oid && d.area == area && !d.imported
+                    && d.write_volume.is_none()
+                    && d.expected.as_ref().is_some_and(|r| {
+                        r.integer(1024) == Some(oid) && r.area == area
+                            && (area != 7367 || r.string(43) == Some(b"55"))
+                    });
+                if !correct_target {
+                    return Err("Status receipt does not match the electronic letter or execution document".into());
+                }
+            } else {
+                self.allow_document_write()?;
+            }
             d.check_lock()?;
             let record = d.record();
             let mut host = self.dbhost.as_ref().ok_or("Document writer missing")?.borrow_mut();

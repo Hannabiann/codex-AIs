@@ -12,11 +12,7 @@ mod ks_words;
 // Native string indexing uses field 1 as a title (weight 0x600). The hard
 // boundaries differ from punctuation: all contiguous punctuation-separated
 // combinations are indexed, except title words containing digits, /, \ or -.
-fn punctuation(b: u8) -> bool {
-    b"'\".,:;!?~)([]/\\-^%{}=*&#$+<>|".contains(&b)
-        || b == 16
-        || (127..=191).contains(&b) && b != 185
-}
+use crate::db::word_tokens::punctuation;
 pub(super) fn words(bytes: &[u8]) -> BTreeSet<Vec<u8>> {
     let mut out = BTreeSet::new();
     let cleaned = bytes

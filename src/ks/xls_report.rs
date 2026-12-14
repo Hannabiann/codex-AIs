@@ -2,6 +2,10 @@
 //! formulas, drawings, print settings and other compound-file streams survive.
 //! MS-XLS: SST, LabelSst, Index, DBCell. MS-CFB: FAT and directory entries.
 use std::collections::{BTreeMap, HashSet};
+#[path = "xls_cache.rs"]
+mod cache;
+#[path = "xls_pack.rs"]
+mod pack;
 const FREE: u32 = 0xffff_ffff;
 const END: u32 = 0xffff_fffe;
 const FAT: u32 = 0xffff_fffd;
@@ -208,6 +212,66 @@ impl Compound {
         dst[..bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
+    // Moving the workbook's tail to the free list alone does not shrink
+    // the file when directory, VBA or picture sectors follow the workbook.
+    // Move ordinary sectors down in order. Mini-sector IDs remain relative
+    // to the root mini stream. The allocator below rebuilds FAT and DIFAT.
+    fn compact(&mut self) -> Result<()> {
+        let n = self.bytes.len() / self.size - 1;
+        if self.fat.len() < n {
+            return Err("CFB FAT shorter than file".into());
+        }
+        let mut ids = vec![FREE; n];
+        let mut count = 0;
+        for (old, new) in ids.iter_mut().enumerate() {
+            if matches!(self.fat[old], FREE | FAT | DIF) {
+                continue;
+            }
+            *new = count as u32;
+            if old != count {
+                let src = (old + 1) * self.size;
+                self.bytes
+                    .copy_within(src..src + self.size, (count + 1) * self.size);
+            }
+            count += 1;
+        }
+        let remap = |id: u32| -> Result<u32> {
+            if id == END {
+                return Ok(END);
+            }
+            ids.get(id as usize)
+                .copied()
+                .filter(|n| *n != FREE)
+                .ok_or_else(|| "CFB reference to missing sector".into())
+        };
+        let mut fat = Vec::with_capacity(count);
+        for (id, &new) in ids.iter().enumerate() {
+            if new != FREE {
+                fat.push(remap(self.fat[id])?);
+            }
+        }
+        for id in &mut self.dirs {
+            *id = remap(*id)?;
+        }
+        put32(&mut self.bytes, 48, self.dirs[0])?;
+        if u32at(&self.bytes, 64)? != 0 {
+            let first = remap(u32at(&self.bytes, 60)?)?;
+            put32(&mut self.bytes, 60, first)?;
+        }
+        let cutoff = u32at(&self.bytes, 56)?;
+        for entry in self.directory.chunks_exact_mut(128) {
+            let size = u32at(entry, 120)?;
+            if (entry[66] == 5 && size != 0) || (entry[66] == 2 && size >= cutoff) {
+                let head = remap(u32at(entry, 116)?)?;
+                put32(entry, 116, head)?;
+            }
+        }
+        self.bytes.truncate((count + 1) * self.size);
+        self.fat = fat;
+        self.fats.clear();
+        self.difs.clear();
+        Ok(())
+    }
     fn replace(mut self, workbook: &[u8]) -> Result<Vec<u8>> {
         if workbook.len() < 4096 || workbook.len() > LIMIT {
             return Err("XLS replacement size unsupported".into());
@@ -231,6 +295,7 @@ impl Compound {
         put32(&mut self.directory, p + 116, chain[0])?;
         put32(&mut self.directory, p + 120, workbook.len() as u32)?;
         put32(&mut self.directory, p + 124, 0)?;
+        self.compact()?;
         for (i, id) in self.dirs.clone().into_iter().enumerate() {
             let part = self.directory[i * self.size..(i + 1) * self.size].to_vec();
             self.write_sector(id, &part)?;
@@ -364,7 +429,7 @@ impl Segments<'_> {
         }
         Ok(b)
     }
-    fn string(&mut self) -> Result<String> {
+    fn string(&mut self) -> Result<SharedString> {
         let mut n = u16at(&self.raw(2)?, 0)? as usize;
         let flags = self.raw(1)?[0];
         let runs = if flags & 8 != 0 {
@@ -412,11 +477,22 @@ impl Segments<'_> {
             }
             n -= take;
         }
-        self.raw(runs * 4 + extra)?;
-        String::from_utf16(&chars).map_err(|_| "invalid SST UTF-16".into())
+        let rich = self.raw(runs * 4)?;
+        let phonetic = self.raw(extra)?;
+        let text = String::from_utf16(&chars).map_err(|_| "invalid SST UTF-16")?;
+        Ok(SharedString {
+            text,
+            rich,
+            phonetic,
+        })
     }
 }
-fn strings(records: &[Record]) -> Result<Vec<String>> {
+struct SharedString {
+    text: String,
+    rich: Vec<u8>,
+    phonetic: Vec<u8>,
+}
+fn strings(records: &[Record]) -> Result<Vec<SharedString>> {
     let Some(start) = records.iter().position(|r| r.kind == 0xfc) else {
         return Err("BIFF SST missing".into());
     };
@@ -440,7 +516,11 @@ fn strings(records: &[Record]) -> Result<Vec<String>> {
     (0..n).map(|_| reader.string()).collect()
 }
 fn number_rk(n: f64) -> Option<u32> {
+    let original = n;
     for (n, flag) in [(n, 0), (n * 100.0, 1)] {
+        if flag == 1 && n / 100.0 != original {
+            continue;
+        }
         if n.fract() == 0.0 && (-536870912.0..=536870911.0).contains(&n) {
             return Some(((n as i32 as u32) << 2) | 2 | flag);
         }
@@ -493,7 +573,7 @@ pub(super) fn expand(template: &[u8], values: &BTreeMap<String, String>) -> Resu
             let text = sst
                 .get(u32at(&r.data, 6)? as usize)
                 .ok_or("LabelSst string index outside SST")?;
-            if let Some(path) = text.strip_prefix("xpath:") {
+            if let Some(path) = text.text.strip_prefix("xpath:") {
                 if !path.starts_with('/')
                     || !path
                         .chars()
@@ -519,12 +599,28 @@ pub(super) fn expand(template: &[u8], values: &BTreeMap<String, String>) -> Resu
     if replacements == 0 {
         return Err("XLS template has no XPath cells".into());
     }
+    finish(c, original, rs, sst)
+}
+fn finish(
+    c: Compound,
+    original: Vec<u8>,
+    mut rs: Vec<Record>,
+    sst: Vec<SharedString>,
+) -> Result<Vec<u8>> {
+    cache::refresh(&mut rs, &sst);
+    pack::numbers(&mut rs)?;
+    pack::dictionary(&mut rs, &sst)?;
     let mut map = BTreeMap::new();
     let mut at = 0;
     for r in &mut rs {
         r.at = at;
-        map.insert(r.old, at);
+        if r.old != usize::MAX {
+            map.insert(r.old, at);
+        }
         at += 4 + r.data.len();
+        if at > LIMIT {
+            return Err("XLS workbook size limit".into());
+        }
     }
     map.insert(original.len(), at);
     let locate = |old: usize| {
@@ -572,6 +668,9 @@ pub(super) fn expand(template: &[u8], values: &BTreeMap<String, String>) -> Resu
         workbook.extend_from_slice(&r.kind.to_le_bytes());
         workbook.extend_from_slice(&(r.data.len() as u16).to_le_bytes());
         workbook.extend_from_slice(&r.data);
+    }
+    if workbook.len() < 4096 {
+        workbook.resize(4096, 0);
     }
     c.replace(&workbook)
 }

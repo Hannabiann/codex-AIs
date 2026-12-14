@@ -6,6 +6,34 @@ use super::{
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, String>;
+
+pub(crate) fn binary_opcode(op: &str) -> Option<u16> {
+    Some(match op {
+        "+" => 4,
+        "-" => 5,
+        "*" => 6,
+        "/" => 7,
+        "%" => 8,
+        "<" => 0xc,
+        ">" => 0xd,
+        "<=" => 0xe,
+        ">=" => 0xf,
+        "<<" => 0x10,
+        ">>" => 0x11,
+        ">>>" => 0x12,
+        "==" => 0x13,
+        "!=" => 0x14,
+        "|" => 0x16,
+        "&" => 0x17,
+        "^" => 0x18,
+        "instanceof" => 0x4c,
+        "in" => 0x4d,
+        "===" => 0x4e,
+        "!==" => 0x4f,
+        _ => return None,
+    })
+}
+
 #[derive(Default)]
 struct Region {
     breaks: Vec<usize>,
@@ -201,30 +229,7 @@ impl Emitter {
                 if compound {
                     self.op(0xa);
                 }
-                self.op(match op {
-                    "+" => 4,
-                    "-" => 5,
-                    "*" => 6,
-                    "/" => 7,
-                    "%" => 8,
-                    "<" => 0xc,
-                    ">" => 0xd,
-                    "<=" => 0xe,
-                    ">=" => 0xf,
-                    "<<" => 0x10,
-                    ">>" => 0x11,
-                    ">>>" => 0x12,
-                    "==" => 0x13,
-                    "!=" => 0x14,
-                    "|" => 0x16,
-                    "&" => 0x17,
-                    "^" => 0x18,
-                    "instanceof" => 0x4c,
-                    "in" => 0x4d,
-                    "===" => 0x4e,
-                    "!==" => 0x4f,
-                    _ => return Err(format!("KS compiler binary {op}")),
-                });
+                self.op(binary_opcode(op).ok_or_else(|| format!("KS compiler binary {op}"))?);
             }
             Expr::Conditional(c, a, b) => {
                 self.expression(c)?;

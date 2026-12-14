@@ -2,13 +2,54 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
+    hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
+
+/// A word can occur in several families. Store one compact entry per
+/// occurrence instead of allocating a String and Vec for each word.
+/// The signature only selects candidates, never decides membership.
+#[derive(Default)]
+struct Families {
+    groups: Vec<String>,
+    index: Vec<(u32, u32)>,
+}
+impl Families {
+    fn decode(blocks: &[(&[u8], usize)], hash: &RandomState) -> Result<Self, String> {
+        let mut part = Self::default();
+        for &(bytes, size) in blocks {
+            let plain = if bytes.len() == size {
+                bytes.to_vec()
+            } else {
+                inflate(bytes, size)?
+            };
+            if plain.last() != Some(&0) {
+                return Err("unterminated kodeks.spl word family".into());
+            }
+            for g in super::decode(&plain).split('\0').filter(|s| !s.is_empty()) {
+                let group = g.replace('Ё', "Е");
+                // The total decoded dictionary is bounded at 64 MiB.
+                let id = part.groups.len() as u32;
+                for word in group.split_whitespace() {
+                    if word.len() > 128 {
+                        return Err("kodeks.spl word length limit".into());
+                    }
+                    part.index.push((hash.hash_one(word) as u32, id));
+                }
+                part.groups.push(group);
+            }
+        }
+        part.index.sort_unstable();
+        part.index.dedup();
+        Ok(part)
+    }
+}
+
 #[derive(Default)]
 pub struct Dictionary {
-    groups: Vec<String>,
-    words: HashMap<String, Vec<usize>>,
+    hash: RandomState,
+    families: Vec<Families>,
 }
 impl Dictionary {
     pub fn parse(data: &[u8]) -> Result<Self, String> {
@@ -21,7 +62,7 @@ impl Dictionary {
         if n == 0 || at < 256 || at.checked_add(n * 10) != Some(data.len()) {
             return Err("invalid kodeks.spl directory".into());
         }
-        let mut out = Self::default();
+        let mut blocks = Vec::with_capacity(n);
         let mut budget = 0;
         for p in (at..data.len()).step_by(10) {
             let packed = u16at(p);
@@ -42,39 +83,67 @@ impl Dictionary {
             if budget > 64 * 1024 * 1024 {
                 return Err("kodeks.spl decoded size limit".into());
             }
-            let bytes = &data[off..off + packed];
-            let plain = if packed == size {
-                bytes.to_vec()
-            } else {
-                inflate(bytes, size)?
-            };
-            if plain.last() != Some(&0) {
-                return Err("unterminated kodeks.spl word family".into());
-            }
-            for g in super::decode(&plain).split('\0').filter(|s| !s.is_empty()) {
-                let group = g.replace('Ё', "Е");
-                let id = out.groups.len();
-                for word in group.split_whitespace() {
-                    if word.len() > 128 {
-                        return Err("kodeks.spl word length limit".into());
-                    }
-                    out.words.entry(word.to_owned()).or_default().push(id);
-                }
-                out.groups.push(group);
-            }
+            blocks.push((&data[off..off + packed], size));
         }
-        Ok(out)
+        let hash = RandomState::new();
+        // SPL blocks are independent. Bound this one-time initialization
+        // per process, including the calling thread, even on large machines.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+            .min(blocks.len().div_ceil(128))
+            .max(1);
+        let chunk = blocks.len().div_ceil(workers).max(1);
+        let families = std::thread::scope(|scope| -> Result<Vec<Families>, String> {
+            let mut tasks = Vec::new();
+            let mut parts = Vec::new();
+            let mut chunks = blocks.chunks(chunk);
+            let first = chunks.next().unwrap_or_default();
+            for batch in chunks {
+                match std::thread::Builder::new()
+                    .spawn_scoped(scope, || Families::decode(batch, &hash))
+                {
+                    Ok(task) => tasks.push(task),
+                    Err(_) => parts.push(Families::decode(batch, &hash)?),
+                }
+            }
+            parts.push(Families::decode(first, &hash)?);
+            for task in tasks {
+                parts.push(
+                    task.join()
+                        .map_err(|_| "kodeks.spl decode thread failed")??,
+                );
+            }
+            Ok(parts)
+        })?;
+        Ok(Self { hash, families })
     }
     pub fn forms(&self, word: &str) -> BTreeSet<String> {
+        self.forms_with_origin(word).0
+    }
+
+    /// Generated endings have no canonical spelling in the SPL dictionary.
+    pub fn forms_with_origin(&self, word: &str) -> (BTreeSet<String>, bool) {
         let mut out = BTreeSet::from([word.to_owned()]);
-        if let Some(ids) = self.words.get(word) {
-            for id in ids {
-                out.extend(self.groups[*id].split_whitespace().map(str::to_owned));
+        let key = self.hash.hash_one(word) as u32;
+        let mut found = false;
+        for part in &self.families {
+            let start = part.index.partition_point(|&(k, _)| k < key);
+            for &(k, id) in &part.index[start..] {
+                if k != key {
+                    break;
+                }
+                let group = &part.groups[id as usize];
+                if group.split_whitespace().any(|w| w == word) {
+                    out.extend(group.split_whitespace().map(str::to_owned));
+                    found = true;
+                }
             }
-        } else {
+        }
+        if !found {
             fallback(word, &mut out);
         }
-        out
+        (out, found || self.families.is_empty())
     }
 }
 /// One immutable dictionary per data root, shared by request workers.

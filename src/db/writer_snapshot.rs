@@ -9,6 +9,8 @@ use std::{
 #[derive(Debug, Default)]
 pub(in crate::db) struct Snapshot {
     pub bytes: OnceLock<Arc<Vec<u8>>>,
+    // Text hints expire with this exact file generation, including for reports.
+    pub text_hints: super::super::mainkey::text_scan::Hints,
 }
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Identity(u64, u64);

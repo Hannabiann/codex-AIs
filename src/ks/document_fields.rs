@@ -78,6 +78,9 @@ impl Field {
         // Native SStringField is used for both type 2 and type 3; numbers
         // stored as strings must not be silently converted to floating point.
         match (&self.data().value, self.data().wire_type) {
+            // K5 TextField exposes its text through the text methods. Its
+            // scalar Value property is undefined, including nonempty fields.
+            (DbValue::Text(_) | DbValue::TextWithMetadata { .. }, 4) => Ok(Value::Null),
             (DbValue::String(bytes), 2 | 3) => Ok(Value::String(crate::db::decode(bytes).into())),
             (DbValue::Integer(oid), 5) => Ok(Value::numeric(*oid as i32 as f64)),
             (DbValue::Decimal(bytes),13) => Ok(Value::Decimal(super::decimal::Decimal::from_native(bytes)?)),
@@ -133,26 +136,8 @@ impl Runtime<'_> {
         area: u16,
         key: &Value,
     ) -> Result<Option<(u16, u16)>, Fault> {
-        // The Word attributes dialog posts the selected case under this
-        // classifier alias. Some court schemas declare only the case link.
-        if self.document_write_allowed
-            && self.path.trim_end_matches('/') == "/99"
-            && area == 7341
-            && matches!(key, Value::String(s) if *s.borrow().as_str()==*"Наим.классиф.")
-        {
-            if let Some(host) = &self.dbhost {
-                let schema = host.borrow().shared_schema(scope)?;
-                if let Some(fields) = schema.areas.get(&area).map(|a| &a.fields) {
-                    if !fields.values().any(|f| f.name == "Наим.классиф.") {
-                        if let Some(f) = fields.values().find(|f| {
-                            f.kind == 5 && f.reference == 7340 && f.name == "Дело (1; Ndela)"
-                        }) {
-                            return Ok(Some((f.id, f.kind)));
-                        }
-                    }
-                }
-            }
-        }
+        // Use the mounted schema even for Word. Treating a client-only
+        // classifier as a case link can put an unrelated EID in the queue.
         let structure = self.member(self.database_for(scope)?, "Struct".into())?;
         let area = self.member(structure, area.to_string())?;
         if matches!(area, Value::Null) {

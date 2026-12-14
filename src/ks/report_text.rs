@@ -22,6 +22,7 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8], scope: u32) -> R
             map.insert("List".into(), Value::List(Rc::new(super::super::shared_cell::LocalCell::new(
                 record_list::RecordList {
                     scope, area:*area, order:None, conditions:Vec::new(),
+                    condition_error: [0; 3],
                     literal_substrings:Vec::new(), query_all:false,
                     ids:record_list::ListIds::new(Some(ids.clone())),
                 }

@@ -3,6 +3,11 @@
 mod network;
 #[path = "settings_html.rs"]
 mod html;
+#[path = "settings_jit.rs"]
+mod jit;
+pub(crate) use jit::initialize as initialize_jit;
+#[cfg(ks_jit)]
+pub(crate) use jit::{jit_enabled, loop_jit_enabled, mixed_jit_enabled};
 use std::{
     collections::HashSet,
     io::{Read, Write},
@@ -24,6 +29,7 @@ pub struct Settings {
     pub keep_alive_seconds: u64,
     pub listen_scope: crate::listen_config::Scope,
     pub ks_execution: crate::ks_policy::Mode,
+    pub ks_jit: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -40,10 +46,11 @@ impl Default for Settings {
             keep_alive_seconds: 60,
             listen_scope: crate::listen_config::Scope::All,
             ks_execution: crate::ks_policy::Mode::Optimized,
+            ks_jit: false,
         }
     }
 }
-const FIELDS: [(&str, &str, usize, usize); 12] = [
+const FIELDS: [(&str, &str, usize, usize); 13] = [
     ("connections", "Одновременные HTTP-соединения", 8, 4096),
     ("queue", "Ожидающие запросы KS", 1, 256),
     ("header_seconds", "Чтение HTTP-заголовков, секунд", 1, 300),
@@ -61,13 +68,14 @@ const FIELDS: [(&str, &str, usize, usize); 12] = [
     ("interface_workers", "Исполнители интерфейса (входят в общее число)", 1, 8),
     ("log_retention_days", "Хранить ZIP-архивы логов, дней (0 — бессрочно)", 0, 3650),
     ("ks_execution", "Исполнение KS", 0, 0),
+    ("ks_jit", "JIT-компиляция KS", 0, 1),
 ];
 impl Settings {
     /// Active connections retain their configured limit. An additional bounded
     /// window reads headers / waits for admission without buffering request bodies.
     pub(crate) fn socket_limit(&self) -> usize { self.connections * 2 + 4 }
 
-    fn values(&self) -> [String; 12] {
+    fn values(&self) -> [String; FIELDS.len()] {
         [
             self.connections.to_string(),
             self.queue.to_string(),
@@ -81,10 +89,11 @@ impl Settings {
             self.interface_workers.to_string(),
             self.log_retention_days.to_string(),
             self.ks_execution.text().into(),
+            u8::from(self.ks_jit).to_string(),
         ]
     }
     fn from_pairs(pairs: &[(String, String)]) -> Result<Self, String> {
-        let mut values = [0; 12];
+        let mut values = [0; FIELDS.len()];
         let mut workers = crate::worker_config::Mode::Auto;
         let mut listen_scope = crate::listen_config::Scope::All;
         let mut ks_execution = crate::ks_policy::Mode::Optimized;
@@ -107,6 +116,9 @@ impl Settings {
             if key == "ks_execution" {
                 ks_execution = crate::ks_policy::Mode::parse(value)?;
                 continue;
+            }
+            if key == "ks_jit" && !matches!(value.as_str(), "0" | "1") {
+                return Err("Для JIT-компиляции KS допустимы только 0 и 1".into());
             }
             let n = value
                 .parse::<usize>()
@@ -136,6 +148,7 @@ impl Settings {
             keep_alive_seconds: values[7] as u64,
             listen_scope,
             ks_execution,
+            ks_jit: values[12] == 1,
         })
     }
     fn parse(text: &str) -> Result<Self, String> {
@@ -162,6 +175,7 @@ impl Settings {
             ("log_retention_days", Self::default().log_retention_days.to_string()),
             ("listen_scope", Self::default().listen_scope.text().into()),
             ("ks_execution", Self::default().ks_execution.text().into()),
+            ("ks_jit", u8::from(Self::default().ks_jit).to_string()),
             (
                 "keep_alive_seconds",
                 Self::default().keep_alive_seconds.to_string(),
@@ -367,6 +381,10 @@ impl Store {
                     Err(e) => {
                         status = "400 Bad Request";
                         error = Some(e);
+                    }
+                    Ok(settings) if !cfg!(ks_jit) && settings.ks_jit != self.active.ks_jit => {
+                        status = "400 Bad Request";
+                        error = Some("Для изменения режима JIT нужна сборка с поддержкой ks-jit.".into());
                     }
                     Ok(settings) => match self.save(settings) {
                         Ok(()) => {

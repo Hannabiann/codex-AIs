@@ -57,6 +57,22 @@ pub(crate) fn events_bounded(source: &str, bytes: usize) -> Result<Vec<Event>, S
     if source.len() > bytes {
         return Err("XML size limit".into());
     }
+    // XML 1.0 §2.11. Normalize physical line endings before tokenization,
+    // including CDATA. A character reference such as &#13; must survive.
+    // Only the parser view changes, never the bytes of a signed attachment.
+    let normalized;
+    let source = if let Some((head, tail)) = source.split_once('\r') {
+        let mut text = String::with_capacity(source.len());
+        text.push_str(head);
+        for line in tail.split('\r') {
+            text.push('\n');
+            text.push_str(line.strip_prefix('\n').unwrap_or(line));
+        }
+        normalized = text;
+        normalized.as_str()
+    } else {
+        source
+    };
     let mut rest = source.trim_start_matches('\u{feff}');
     let mut stack = Vec::new();
     let mut result = Vec::new();

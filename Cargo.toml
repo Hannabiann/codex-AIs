@@ -1,12 +1,16 @@
 [package]
 name = "codex-ais"
-version = "0.46.0"
+version = "0.47.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Portable Rust compatibility server for Kodeks applications"
 rust-version = "1.89"
 
 [features]
+# Include the optional backend on supported CPUs. Execution is opt-in in
+# /admin?advanced. Use --no-default-features to omit Cranelift altogether.
+default = ["ks-jit"]
+ks-jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
 # Local crash/cancellation experiments only; never enabled in release artifacts.
 fault-injection = []
 
@@ -35,6 +39,13 @@ indexmap = "=2.14.2"
 sha1 = "=0.10.6"
 sha2 = "=0.10.9"
 md-5 = "=0.10.6"
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+cranelift-codegen = { version = "=0.124.3", optional = true }
+cranelift-frontend = { version = "=0.124.3", optional = true }
+cranelift-jit = { version = "=0.124.3", optional = true }
+cranelift-module = { version = "=0.124.3", optional = true }
+cranelift-native = { version = "=0.124.3", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"

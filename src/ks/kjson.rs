@@ -141,7 +141,7 @@ pub(super) fn parse(source: &str) -> Result<Value, String> {
                         let millis = s.strip_prefix(r"\/Date(").and_then(|s| s.strip_suffix(r")\/"))
                             .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
                             .and_then(|s| if s.is_empty() { Some(0.0) } else { s.parse::<f64>().ok() }).filter(|n| n.is_finite());
-                        (if let Some(millis) = millis { Value::Date(super::super::date::Date { millis }.handle()) } else { Value::String(s.into()) }, true)
+                        (if let Some(millis) = millis { Value::Date(super::super::date::Date::from_millis(millis).handle()) } else { Value::String(s.into()) }, true)
                     }
                 },
                 Kind::Number => Self::number(t.text).map(|v| (v, true)).unwrap_or((Value::Null, false)),
@@ -277,7 +277,9 @@ pub(super) fn stringify(values: &[Value]) -> Result<String, Fault> {
                 Value::Decimal(n) => self.out.push_str(&n.ks_text()),
                 Value::Date(d) => {
                     self.out.push_str(r#""\\/Date("#);
-                    write!(self.out, "{}", d.borrow().millis as i64).unwrap();
+                    // KJSON rounds to the nearest millisecond, with ties away
+                    // from zero. Keep the fractional OLE value for Date.getTime().
+                    write!(self.out, "{}", d.borrow().millis.round() as i64).unwrap();
                     self.out.push_str(r#")\\/""#);
                 }
                 Value::String(s) => self.quote(&s.borrow())?,

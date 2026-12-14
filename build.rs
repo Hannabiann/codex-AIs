@@ -1,6 +1,13 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(ks_jit)");
+    if env::var_os("CARGO_FEATURE_KS_JIT").is_some()
+        && matches!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64" | "aarch64"))
+        && env::var("CARGO_CFG_TARGET_POINTER_WIDTH").as_deref() == Ok("64")
+    {
+        println!("cargo:rustc-cfg=ks_jit");
+    }
     build_xslt();
     println!("cargo:rerun-if-changed=assets/codex-AIs.ico");
     println!("cargo:rerun-if-env-changed=RC");
