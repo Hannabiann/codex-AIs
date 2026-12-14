@@ -15,6 +15,7 @@ mod product;
 mod rich_text;
 mod runtime_logs;
 mod server;
+mod shutdown;
 mod settings;
 mod vm;
 mod worker_config;
@@ -537,6 +538,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "usage: codex-AIs [serve|inspect|extract VOLUME OBJECT source|code OUTPUT]".into(),
             )
         }
+    }
+    if command == "serve" {
+        shutdown::install()?;
     }
     let root = listen_config::data_root(std::env::var_os("KODEKS_DATA_DIR").map(PathBuf::from),
         &std::env::current_exe()?,&std::env::current_dir()?,command=="serve");

@@ -1,5 +1,6 @@
 use crate::{
     db::{Db4Engine, VirtualDir},
+    shutdown,
     vm,
 };
 use std::{collections::HashMap, sync::Arc};
@@ -820,7 +821,9 @@ impl Dispatcher {
                 if request.method != "GET" || !request.body.is_empty() || !request.uploads.is_empty() {
                     return Some(Lane::Owner);
                 }
-                Some(match name.as_str() {
+                // Word uses mixed case (notably testConnection). Only the
+                // scheduler folds it; KS receives the original request.
+                Some(match name.to_ascii_lowercase().as_str() {
                     "getfile" | "getblank" | "testconnection" => Lane::Interface,
                     "getdelo" | "getlistattr" => Lane::Search,
                     _ => Lane::Owner,
@@ -898,6 +901,22 @@ pub fn dispatch_http(
     }
     if let (Some((monitor, id)), Some(user)) = (&request.monitor, &request.user) {
         monitor.user(*id, &user.login);
+    }
+    // The Word signing script requires a persisted document. Reject a
+    // missing identity before running any of its side effects.
+    if dir.mapped_to.eq_ignore_ascii_case("spdas.dbs") && request.method == "GET" {
+        let query = request.target.split_once('?').map_or("", |(_, q)| q);
+        if object_name(&path, query, dir).is_ok_and(|s| s.eq_ignore_ascii_case("signdoc")) {
+            let mut ids = query.split('&').filter_map(|pair| {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                percent_decode(k).ok()?.eq_ignore_ascii_case("numdoc").then_some(v)
+            });
+            let id = ids.next().and_then(|v| percent_decode(v).ok())
+                .and_then(|v| v.parse::<u32>().ok());
+            if id.unwrap_or(0) == 0 || ids.next().is_some() {
+                return message("400 Bad Request", "signdoc: select a saved document (numdoc) before signing");
+            }
+        }
     }
     let mut metadata = None;
     let sessions = std::cell::RefCell::new(sessions);
@@ -986,7 +1005,8 @@ fn start_dispatcher(
     monitor: Arc<crate::monitor::Monitor>,
     settings: &crate::settings::Settings,
     worker_count: usize,
-) -> std::io::Result<Arc<Dispatcher>> {
+) -> std::io::Result<(Arc<Dispatcher>, Vec<std::thread::JoinHandle<()>>)> {
+    let mut threads = Vec::with_capacity(worker_count);
     let (warm_tx, warm_rx) = tokio::sync::mpsc::channel(32);
     let mut warm_rx = Some(warm_rx);
     let shared_catalogs = vm::SharedCatalogs::default();
@@ -1014,7 +1034,7 @@ fn start_dispatcher(
         };
         let mut warming = if index == 0 { warm_rx.take() } else { None };
         let shared_catalogs = shared_catalogs.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name(format!("ks-runtime-{}", index + 1))
             .spawn(move || {
                 // Rc-based KS values stay on this thread. Startup objects,
@@ -1025,7 +1045,7 @@ fn start_dispatcher(
                 };
                 // A saved daily exchange must run after restart even when no
                 // browser has opened /20a yet. Only the owner starts At jobs.
-                if index == 0 {
+                if index == 0 && !shutdown::requested() {
                     for dir in engine.virtual_dirs.iter().filter(|d| exchange_startup_needed(d)) {
                         if let Err(e) = sessions.warm(engine.clone(), dir) {
                             crate::runtime_logs::error("KS scheduled exchange startup", &e.0);
@@ -1126,15 +1146,20 @@ fn start_dispatcher(
                         }
                         Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
                         Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                            if shutdown::idle_worker_can_exit(index) {
+                                break;
+                            }
                             std::thread::sleep(std::time::Duration::from_millis(10))
                         }
                     }
                     // One owner drains the shared At timers. Heavy queue jobs
                     // execute elsewhere and can schedule their next invocation.
-                    if index == 0 && tick.elapsed() >= std::time::Duration::from_millis(100) {
+                    if index == 0 && !shutdown::requested()
+                        && tick.elapsed() >= std::time::Duration::from_millis(100) {
                         match sessions.due() {
                             Ok(paths) => {
                                 for path in paths {
+                                    if shutdown::requested() { break; }
                                     if scheduled_exchange::accepts(&path) {
                                         exchanges.enqueue(path.clone(), sessions.daily_time(&path), &monitor);
                                         continue;
@@ -1164,14 +1189,17 @@ fn start_dispatcher(
                             }
                             Err(e) => crate::runtime_logs::error("At clock", &e),
                         }
-                        exchanges.flush(&heavy_sender, &queue, &monitor, |path| sessions.daily_time(path));
+                        if !shutdown::requested() {
+                            exchanges.flush(&heavy_sender, &queue, &monitor, |path| sessions.daily_time(path));
+                        }
                         monitor.schedules(sessions.scheduled());
                         tick = std::time::Instant::now();
                     }
                 }
             })?;
+        threads.push(worker);
     }
-    Ok(Arc::new(Dispatcher {
+    Ok((Arc::new(Dispatcher {
         layout,
         workers,
         queue,
@@ -1188,9 +1216,10 @@ fn start_dispatcher(
         interface_reserve: Arc::new(tokio::sync::Semaphore::new(1)),
         static_cache: Arc::new(static_cache::Cache::default()),
         static_checks: Arc::new(tokio::sync::Semaphore::new(4)),
-    }))
+    }), threads))
 }
 pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()> {
+    if shutdown::requested() { return Ok(()); }
     let settings = Arc::new(crate::settings::Store::load()?);
     crate::ks_policy::initialize(settings.active.ks_execution)?;
     crate::settings::initialize_jit(settings.active.ks_jit)?;
@@ -1212,7 +1241,7 @@ pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()
     monitor.start_resources();
     monitor.bind_http_admission(connections.clone());
     let status_checks = Arc::new(tokio::sync::Semaphore::new(4));
-    let dispatcher = start_dispatcher(
+    let (dispatcher, mut threads) = start_dispatcher(
         engine.clone(),
         monitor.clone(),
         &settings.active,
@@ -1223,12 +1252,27 @@ pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()
         dispatcher.owner_reserve.clone(),
         dispatcher.interface_reserve.clone(),
     ]);
-    loop {
+    let (closing, _) = tokio::sync::watch::channel(false);
+    let signal = shutdown::signal();
+    tokio::pin!(signal);
+    let result = loop {
         // Headers have their own bounded window. /admin?status is recognized
         // before waiting for an ordinary HTTP slot, even if KS admission is full.
-        let permit = sockets.clone().acquire_owned().await
-            .map_err(std::io::Error::other)?;
-        let (stream, peer) = listener.accept().await?;
+        let accepted = tokio::select! {
+            biased;
+            _ = &mut signal => break Ok(()),
+            accepted = async {
+                let permit = sockets.clone().acquire_owned().await.map_err(std::io::Error::other)?;
+                let (stream, peer) = listener.accept().await?;
+                Ok::<_, std::io::Error>((permit, stream, peer))
+            } => accepted,
+        };
+        let (permit, stream, peer) = match accepted {
+            Ok(_) if shutdown::requested() => break Ok(()),
+            Ok(socket) => socket,
+            Err(error) => break Err(error),
+        };
+        let stop = closing.subscribe();
         monitor.connected();
         let monitor = monitor.clone();
         let status_checks = status_checks.clone();
@@ -1250,13 +1294,36 @@ pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()
                 status_checks,
                 settings,
                 connections,
+                stop,
             )
             .await
             {
                 crate::runtime_logs::error("HTTP connection", &format!("client={peer}: {err}"));
             }
         });
-    }
+    };
+    shutdown::request();
+    drop(listener);
+    closing.send_replace(true);
+    // Closing a console can detach stderr. Never panic on a failed status write.
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "Stopping: waiting for active HTTP requests and KS/DB jobs.");
+    // Each connection holds a socket permit through its final response.
+    let _all = sockets.acquire_many(settings.active.socket_limit() as u32).await;
+    shutdown::http_drained();
+    // The timer queue has an internal sender, so dropping Dispatcher alone
+    // cannot wake every worker. Finish the owner after all replicas.
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut failed = false;
+        while let Some(worker) = threads.pop() {
+            if threads.is_empty() { shutdown::replicas_done(); }
+            failed |= worker.join().is_err();
+        }
+        failed
+    }).await.map_err(std::io::Error::other)?;
+    if joined { return Err(std::io::Error::other("KS/DB worker failed")); }
+    let _ = writeln!(std::io::stderr(), "Stopped: HTTP and KS/DB jobs finished.");
+    result
 }
 async fn connection(
     mut stream: TcpStream,
@@ -1267,10 +1334,12 @@ async fn connection(
     status_checks: Arc<tokio::sync::Semaphore>,
     settings: Arc<crate::settings::Store>,
     connections: Arc<tokio::sync::Semaphore>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let mut pending = Vec::new();
     let mut active_connection = None;
     for sequence in 0..1000 {
+        if shutdown::requested() { return Ok(()); }
         // Idle keep-alive sockets do not occupy a KS executor or an active request.
         if pending.is_empty() {
             let mut buffer = [0u8; 2048];
@@ -1279,17 +1348,19 @@ async fn connection(
             } else {
                 settings.active.keep_alive_seconds
             };
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(seconds),
-                stream.read(&mut buffer),
-            )
-            .await
-            {
+            let read = tokio::select! {
+                _ = stop.changed() => return Ok(()),
+                read = tokio::time::timeout(
+                    std::time::Duration::from_secs(seconds), stream.read(&mut buffer)
+                ) => read,
+            };
+            match read {
                 Ok(Ok(0)) | Err(_) => return Ok(()),
                 Ok(Err(e)) => return Err(e),
                 Ok(Ok(n)) => pending.extend_from_slice(&buffer[..n]),
             }
         }
+        if shutdown::requested() { return Ok(()); }
         let id = monitor.start("", &peer, false);
         let control = Arc::new(crate::execution::Control::default());
         let _guard = crate::monitor::RequestGuard {
@@ -1312,6 +1383,7 @@ async fn connection(
             sequence < 999 && connections.available_permits() > 0,
             &connections,
             &mut active_connection,
+            &mut stop,
         )
         .await
         {
@@ -1370,6 +1442,7 @@ async fn connection_request(
     allow_keep_alive: bool,
     connections: &Arc<tokio::sync::Semaphore>,
     active_connection: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<bool> {
     let mut request = std::mem::take(pending);
     let mut keep_alive = false;
@@ -1384,7 +1457,11 @@ async fn connection_request(
                     "Request headers too large",
                 );
             }
-            let n = match tokio::time::timeout_at(header_deadline, stream.read(&mut buffer)).await {
+            let read = tokio::select! {
+                _ = stop.changed() => return Ok(false),
+                read = tokio::time::timeout_at(header_deadline, stream.read(&mut buffer)) => read,
+            };
+            let n = match read {
                 Ok(v) => v?,
                 Err(_) => break message("408 Request Timeout", "Request timeout"),
             };
@@ -1395,8 +1472,8 @@ async fn connection_request(
         }
         if request.windows(4).any(|s| s == b"\r\n\r\n") {
             let line = request.split(|&b| b == b'\n').next().unwrap_or(&[]);
-            let text = String::from_utf8_lossy(line);
-            let parts: Vec<_> = text.split_whitespace().collect();
+            let text = crate::http_form::uri_text(line);
+            let parts: Vec<_> = text.split_ascii_whitespace().collect();
             if parts.len() != 3
                 || !parts[1].starts_with('/')
                 || !matches!(parts[2], "HTTP/1.0" | "HTTP/1.1")
@@ -1663,6 +1740,7 @@ async fn connection_request(
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         .map(|(_, v)| v.as_str())
         .unwrap_or(response.mime);
+    keep_alive &= !shutdown::requested();
     let connection = if keep_alive { "keep-alive" } else { "close" };
     let mut header = format!("HTTP/1.1 {}\r\nContent-Type: {content_type}\r\nConnection: {connection}\r\nX-Content-Type-Options: nosniff\r\n", response.status);
     if !matches!(response.status, "204 No Content" | "304 Not Modified") {

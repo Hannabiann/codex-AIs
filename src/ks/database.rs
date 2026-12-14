@@ -258,6 +258,10 @@ pub trait DatabaseHost {
                     .filter(|f| f.id == id && f.wire_type == kind)
                 {
                     let p = match &f.value {
+                        crate::db::fields::Value::Date([0, 0, 0, 0]) => {
+                            values.push(super::date::SqlDate::EMPTY);
+                            continue;
+                        }
                         crate::db::fields::Value::Date(b) => [
                             i16::from_le_bytes([b[0], b[1]]) as i64,
                             b[2] as i64 - 1,
@@ -278,7 +282,7 @@ pub trait DatabaseHost {
                         ],
                         _ => return Err("SQL date field type mismatch".into()),
                     };
-                    values.push(super::date::Date::from_parts(p)?.millis);
+                    values.push(super::date::SqlDate::from_parts(p)?);
                 }
                 row.push(if kind == 12 { ColumnValues::Timestamps(values) }
                          else { ColumnValues::Dates(values) });

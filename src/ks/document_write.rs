@@ -236,8 +236,16 @@ fn scalar(kind: u16, value: &Value) -> Result<Data, Fault> {
             let date = match value {
                 Value::Date(d) => d.borrow().clone(),
                 Value::Number(n) => crate::ks::date::Date::from_number(n.as_f64())?,
-                v => crate::ks::date::Date::from_text(&v.text())?,
+                v => {
+                    // A conversion failure in NewField/Value is catchable
+                    // by KS. Keep the date formats accepted by DB import.
+                    crate::ks::date::Date::from_field_text(&v.text())
+                        .map_err(|code| Fault::api(code, ""))?
+                }
             };
+            if kind == 1 && date.empty_field {
+                return Ok(Data::Date([0; 4]));
+            }
             let p = date.parts();
             if !(100..=9999).contains(&p[0]) {
                 // Invalid user/form dates are a native script exception; the
@@ -789,7 +797,18 @@ impl Runtime<'_> {
                         return Err(Fault::api(7002, ""));
                     }
                 } else {
-                    scalar(kind, v)?
+                    match scalar(kind, v) {
+                        // NewField allocates a DATE before parsing its value.
+                        // If KS catches a bad date, Attr(id,false) and SQL
+                        // still see that slot. Attr(id) skips zero dates.
+                        Err(e @ Fault::Script(Value::ApiException(786 | 787, _))) if kind == 1 => {
+                            doc.borrow_mut().fields.push(Some(Field {
+                                id, wire_type: kind, value: Data::Date([0; 4]),
+                            }));
+                            return Err(e);
+                        }
+                        value => value?,
+                    }
                 }
             } else {
                 match kind {

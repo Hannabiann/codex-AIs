@@ -1,6 +1,7 @@
 //! KS SQL handles, independent result cursors and native getter conversions.
 use std::sync::Arc;
 use super::shared_cell::SnapshotCell;
+use super::date::SqlDate;
 #[derive(Clone, Debug)]
 pub enum Handle {
     Manager,
@@ -157,8 +158,8 @@ pub enum ResultValue {
     String(String),
     IntArray(Vec<i32>),
     StringArray(Vec<String>),
-    Date(f64),
-    DateArray(Vec<f64>),
+    Date(SqlDate),
+    DateArray(Vec<SqlDate>),
     Decimal([u8; 34]),
     DecimalArray(Vec<[u8; 34]>),
     Handle(Handle),
@@ -259,8 +260,8 @@ pub enum ColumnValues {
     IdentityOid(u32),
     Strings(Vec<String>),
     Links(Vec<u32>),
-    Dates(Vec<f64>),
-    Timestamps(Vec<f64>),
+    Dates(Vec<SqlDate>),
+    Timestamps(Vec<SqlDate>),
     Decimals(Vec<[u8; 34]>),
     StreamRef { oid: u32, field: u16, kind: u16, present: bool },
 }
@@ -707,8 +708,8 @@ impl Handle {
                                 if method == "_getString" { return Ok(V::Null); }
                                 converted = v
                                     .iter()
-                                    .map(|&millis| {
-                                        let p = super::date::Date::from_millis(millis).parts();
+                                    .map(|value| {
+                                        let p = value.as_date().parts();
                                         format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:02}",
                                             p[0], p[1] + 1, p[2], p[3], p[4], p[5], p[6] / 10)
                                     })

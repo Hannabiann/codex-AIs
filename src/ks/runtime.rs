@@ -541,10 +541,7 @@ impl Value {
             Self::ApiException(7075, s) => format!("OLE-automation error. {s}"),
             Self::String(s) => s.to_string(),
             Self::ScriptException(s) | Self::ApiException(_, s) => s.clone(),
-            Self::Date(d) => {
-                let p = d.borrow().parts();
-                format!("{:02}.{:02}.{:4}", p[2], p[1] + 1, p[0])
-            }
+            Self::Date(d) => d.borrow().local_text(),
             Self::ReadOnlyObject(o) => o
                 .borrow()
                 .get("\0text")
@@ -3853,16 +3850,14 @@ impl<'a> Runtime<'a> {
             H::Null => Value::Null,
             H::Bool(v) => Value::Bool(v),
             H::Number(v) => Value::numeric(v),
-            H::Date(millis) => {
-                Value::Date(super::date::Date::from_millis(millis).handle())
-            }
+            H::Date(value) => Value::Date(value.as_date().handle()),
             H::DateArray(items) => {
                 let mut map = HashMap::new();
                 map.insert("length".into(), Value::numeric(items.len() as f64));
-                for (i, millis) in items.into_iter().enumerate() {
+                for (i, value) in items.into_iter().enumerate() {
                     map.insert(
                         i.to_string(),
-                        Value::Date(super::date::Date::from_millis(millis).handle()),
+                        Value::Date(value.as_date().handle()),
                     );
                 }
                 Value::Array(Rc::new(RefCell::new(map)))
@@ -4924,11 +4919,7 @@ impl<'a> Runtime<'a> {
                 if method == "toString" {
                     let date = d.borrow();
                     date.get("getFullYear")?;
-                    let [year, month, day, ..] = date.parts();
-                    Ok(Value::String(format!(
-                        "{day:02}.{:02}.{year:4}",
-                        month + 1
-                    ).into()))
+                    Ok(Value::String(date.local_text().into()))
                 } else if method == "toGMTString" || method == "toUTCString" {
                     let date = d.borrow();
                     let text = if method == "toUTCString" { date.utc_string() } else { date.gmt_string() }

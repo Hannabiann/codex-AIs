@@ -543,9 +543,16 @@ impl Runtime<'_> {
         let query_fields = if command.eq_ignore_ascii_case("find") {
             crate::http_form::decode_for(&request.target, "application/x-www-form-urlencoded", query.as_bytes())?
         } else {
-            query.split('&').filter_map(|p| p.split_once('=')).map(|(k,v)|
-                Ok((crate::server::percent_decode(k)?,crate::server::percent_decode(&v.replace('+'," "))?))
-            ).collect::<Result<Vec<_>,String>>()?
+            // Only the first bare token selects a KS script. The rest are
+            // empty string properties on Connection, including Word's
+            // &setcond flag. Omitting it silently drops the SQL predicate.
+            query.split('&').filter(|p| !p.is_empty()).enumerate()
+                .filter_map(|(i, p)| p.split_once('=').or_else(|| (i != 0).then_some((p, ""))))
+                .map(|(k, v)| Ok((
+                    crate::server::percent_decode(k)?,
+                    crate::server::percent_decode(&v.replace('+', " "))?,
+                )))
+                .collect::<Result<Vec<_>, String>>()?
         };
         // Never grant the general editor capability to the exchange endpoint.
         // Read the same decoded fields as KS and reject ambiguous receipts.

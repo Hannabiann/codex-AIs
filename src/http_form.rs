@@ -2,8 +2,26 @@
 const MAX_FIELDS: usize = 16_384;
 pub const MAX_UPLOAD_BODY: usize = 64 * 1024 * 1024;
 
-
-
+/// Older clients mix literal Windows-1251 bytes with %HH in the same
+/// parameter. Keep the octets intact until percent_decode has the whole
+/// value. A lossy UTF-8 conversion here would permanently replace Cyrillic.
+pub(crate) fn uri_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii() {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
 #[derive(Clone, Debug)]
 pub struct Upload {
     pub name: String,
@@ -18,6 +36,43 @@ pub fn upload_route(target: &str) -> bool {
             query.split('&').next(),
             Some("savetempfile" | "regdelo" | "regdoc" | "ispravlenieForm" | "regElectroExecDoc")
         )
+}
+
+// Both plain forms and uploads use the same MIME framing. A preamble is
+// allowed, but a delimiter must begin a line and match the full parameter.
+fn multipart_start<'a>(content_type: &str, bytes: &'a [u8]) -> Result<(String, Option<&'a [u8]>), String> {
+    let mut params = content_type.split(';').skip(1).filter_map(|s| {
+        let (key, val) = s.split_once('=')?;
+        key.trim().eq_ignore_ascii_case("boundary").then(|| val.trim())
+    });
+    let raw = params.next().ok_or("multipart boundary missing")?;
+    let boundary = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(raw);
+    if params.next().is_some() || boundary.is_empty() || boundary.len() > 70
+        || boundary.ends_with(' ')
+        || !boundary.bytes().all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&b))
+    {
+        return Err("invalid multipart boundary".into());
+    }
+    let marker = format!("--{boundary}");
+    let mut cursor = bytes;
+    loop {
+        if let Some(after) = cursor.strip_prefix(marker.as_bytes()) {
+            if let Some(rest) = after.strip_prefix(b"\r\n") {
+                return Ok((marker, Some(rest)));
+            }
+            if cursor.len() == bytes.len() && (after == b"--" || after == b"--\r\n") {
+                return Ok((marker, None));
+            }
+        }
+        let n = cursor.windows(2).position(|w| w == b"\r\n")
+            .ok_or("multipart opening boundary missing")?;
+        // A broken first delimiter must not silently discard field one
+        // and make field two look like a valid start of the message.
+        if cursor[..n].windows(marker.len()).any(|w| w == marker.as_bytes()) {
+            return Err("invalid multipart opening boundary".into());
+        }
+        cursor = &cursor[n + 2..];
+    }
 }
 
 /// Split multipart data as bytes. File bodies must never pass through a text decoder.
@@ -39,25 +94,9 @@ pub fn decode_request(
     if bytes.len() > MAX_UPLOAD_BODY {
         return Err("upload body limit (64 MiB)".into());
     }
-    let boundary = content_type
-        .split(';')
-        .skip(1)
-        .find_map(|s| s.trim().strip_prefix("boundary="))
-        .ok_or("multipart boundary missing")?
-        .trim_matches('"');
-    if boundary.is_empty()
-        || boundary.len() > 70
-        || !boundary
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=?".contains(&b))
-    {
-        return Err("invalid multipart boundary".into());
-    }
-    let marker = format!("\r\n--{boundary}").into_bytes();
-    let opening = format!("--{boundary}\r\n");
-    let mut rest = bytes
-        .strip_prefix(opening.as_bytes())
-        .ok_or("multipart opening boundary missing")?;
+    let (marker, parts) = multipart_start(content_type, bytes)?;
+    let Some(mut rest) = parts else { return Ok((Vec::new(), Vec::new())); };
+    let marker = format!("\r\n{marker}").into_bytes();
     let command = target.split_once('?').unwrap().1.split('&').next().unwrap();
     let mut fields = Vec::new();
     let mut uploads: Vec<Upload> = Vec::new();
@@ -296,7 +335,7 @@ pub fn decode_for(
     let kind = content_type.split(';').next().unwrap_or("").trim();
     let mut out = Vec::new();
     if kind.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
-        for pair in text(bytes).split('&').filter(|s| !s.is_empty()) {
+        for pair in uri_text(bytes).split('&').filter(|s| !s.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             add(
                 &mut out,
@@ -306,25 +345,10 @@ pub fn decode_for(
             )?;
         }
     } else if kind.eq_ignore_ascii_case("multipart/form-data") {
-        let boundary = content_type
-            .split(';')
-            .skip(1)
-            .find_map(|p| p.trim().strip_prefix("boundary="))
-            .ok_or("multipart boundary missing")?
-            .trim_matches('"');
-        if boundary.is_empty()
-            || boundary.len() > 70
-            || !boundary
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=?".contains(&b))
-        {
-            return Err("invalid multipart boundary".into());
-        }
-        let body = text(bytes);
-        let marker = format!("--{boundary}");
-        let mut rest = body
-            .strip_prefix(&format!("{marker}\r\n"))
-            .ok_or("multipart opening boundary missing")?;
+        let (marker, parts) = multipart_start(content_type, bytes)?;
+        let Some(parts) = parts else { return Ok(out); };
+        let body = text(parts);
+        let mut rest = body.as_str();
         loop {
             let (headers, part) = rest
                 .split_once("\r\n\r\n")

@@ -5,6 +5,31 @@ pub struct Date {
     // Calendar methods use the original Automation day. Converting a day
     // to Unix milliseconds and back can move it across a rounding boundary.
     ole_day: f64,
+    // SQL represents a physically present zero DATE as OLE day zero,
+    // but its text differs from a genuine 30 December 1899.
+    pub(super) empty_field: bool,
+}
+
+/// Keep projected dates compact. DB4 calendar components always produce
+/// finite milliseconds, leaving a separate tag for an all-zero field.
+/// A missing field is still represented by an empty column vector.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SqlDate(f64);
+
+impl SqlDate {
+    pub(super) const EMPTY: Self = Self(f64::NEG_INFINITY);
+
+    pub(super) fn from_parts(parts: [i64; 7]) -> Result<Self, String> {
+        Ok(Self(Date::from_parts(parts)?.millis))
+    }
+
+    pub(super) fn as_date(self) -> Date {
+        if self == Self::EMPTY {
+            Date { empty_field: true, ..Date::from_ole(0.0) }
+        } else {
+            Date::from_millis(self.0)
+        }
+    }
 }
 /// Date has no thread-affine resources. A shared cell preserves mutations and
 /// aliases; read access takes a copy so comparing a date to itself cannot lock
@@ -58,18 +83,33 @@ impl Date {
     // Keep that rounding, including fractions of a millisecond. Before the
     // OLE epoch, the fractional part is the *absolute* time of day.
     pub(super) fn from_ole(ole: f64) -> Self {
-        Self { millis: (ole - OLE_EPOCH) * DAY as f64, ole_day: ole }
+        Self { millis: (ole - OLE_EPOCH) * DAY as f64, ole_day: ole, empty_field: false }
     }
     // DB and KJSON supply milliseconds directly, unlike new Date(number).
     pub(super) fn from_millis(millis: f64) -> Self {
-        Self { millis, ole_day: millis / DAY as f64 + OLE_EPOCH }
+        Self { millis, ole_day: millis / DAY as f64 + OLE_EPOCH, empty_field: false }
+    }
+    pub(super) fn local_text(&self) -> String {
+        if self.empty_field {
+            return "00.00.   0".into();
+        }
+        let [year, month, day, ..] = self.parts();
+        format!("{day:02}.{:02}.{year:4}", month + 1)
     }
     pub(super) fn ole(&self) -> f64 { self.ole_day }
 
-    pub(super) fn from_script_text(text: &str) -> Result<Self, u32> {
+    fn incomplete(text: &str) -> bool {
         let components = text.split(|c: char| c.is_whitespace()
-            || matches!(c, '.' | '/' | '-' | ':' | ',' | 'T')).filter(|s| !s.is_empty()).count();
-        if components < 3 { return Err(787); }
+            || matches!(c, '.' | '/' | '-' | ':' | ',' | 'T')).filter(|s| !s.is_empty()).take(3).count();
+        components < 3
+    }
+
+    pub(super) fn from_field_text(text: &str) -> Result<Self, u32> {
+        Self::from_text(text).map_err(|_| if Self::incomplete(text) { 787 } else { 786 })
+    }
+
+    pub(super) fn from_script_text(text: &str) -> Result<Self, u32> {
+        if Self::incomplete(text) { return Err(787); }
         // The KS parser reads day/month/year, unlike the ISO form accepted by
         // internal import helpers. A year-first ISO date is not a KS calendar.
         if text.trim().as_bytes().get(4) == Some(&b'-') { return Err(786); }
