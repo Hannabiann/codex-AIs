@@ -121,7 +121,7 @@ fn script_io(operation: &str, path: &Path, error: std::io::Error) -> Fault {
 
 // Match paths before touching the source filesystem: data/log and its parents
 // need not exist. Parent components are resolved before deciding permissions.
-fn log_relative(root: &Path, name: &str) -> Option<PathBuf> {
+pub(super) fn log_relative(root: &Path, name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let canonical_root = root;
     let root = PathBuf::from(super::super::path::script_path(&root.to_string_lossy()));
@@ -401,6 +401,12 @@ impl Runtime<'_> {
         }
         if let Some(path) = self.attachment_destination(name)? {
             if create {
+                if self.letter_attachment.is_some() && !self.is_script_temp_file(&path) {
+                    let staged = self.stage_receipt(&path)?;
+                    let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true)
+                        .open(&staged).map_err(|e| script_io("Receipt", &path, e))?;
+                    return Ok(Value::LogFile(WriteFile::new(name, file)));
+                }
                 if !self.attachment_write_allowed && !self.is_script_temp_file(&path) {
                     return Err("attachment writes require authenticated registration".into());
                 }
@@ -516,7 +522,14 @@ impl Runtime<'_> {
             }
         }
         if let Some(path) = self.attachment_destination(&name)? {
-            if !self.attachment_write_allowed && !self.is_script_temp_file(&path) {
+            // mp_createFile(CREATE_ALWAYS) calls Unlink even for a new file.
+            // A receipt has no permission to delete or truncate any archive.
+            if operation == "Unlink" && self.letter_attachment.is_some() && !self.is_script_temp_file(&path) {
+                self.check_receipt_path(&path)?;
+                return Ok(Value::Bool(false));
+            }
+            if !self.attachment_write_allowed && !self.is_script_temp_file(&path)
+                && !(operation == "MkDir" && self.letter_attachment.is_some()) {
                 return Err("attachment changes require authenticated registration".into());
             }
             let result = match operation {

@@ -187,6 +187,10 @@ use std::sync::{
 use std::{collections::BTreeMap, path::Path};
 #[path = "writer_journal.rs"]
 mod journal;
+#[path = "writer_lock.rs"]
+mod locks;
+use locks::volume_lock;
+pub(crate) use locks::cleanup_volume_locks;
 #[path = "writer_cascade.rs"]
 pub(crate) mod cascade;
 #[path = "writer_report.rs"]
@@ -424,7 +428,14 @@ fn publish_checked(
     started: std::time::Instant,
 ) -> Result<(), String> {
     report::writable()?;
-    if cascade::active() { return cascade::stage(path, old, bytes); }
+    if cascade::active() {
+        let result = cascade::stage(path, old, bytes);
+        if std::env::var_os("KODEKS_PROFILE_WRITES").is_some_and(|s| s == "1") {
+            eprintln!("DB40 stage: volume={} update_us={}",
+                path.file_name().unwrap_or_default().to_string_lossy(), started.elapsed().as_micros());
+        }
+        return result;
+    }
     publish_checked_inner(path, old, bytes, started, false)
 }
 fn read_image(path: &Path) -> Result<std::sync::Arc<Vec<u8>>, String> {
@@ -519,7 +530,7 @@ fn publish_checked_inner(
 }
 // Preserve the full external-change check without allocating another complete
 // volume just to compare it. The publication and volume locks are held by caller.
-fn matches_image(path: &Path, expected: &[u8]) -> Result<bool, String> {
+pub(crate) fn matches_image(path: &Path, expected: &[u8]) -> Result<bool, String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     if file.metadata().map_err(|e| e.to_string())?.len() != expected.len() as u64 {
@@ -594,8 +605,15 @@ fn publish_volume_with(
     new: &[u8],
     publish: impl FnOnce(&Path, &Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
-    let rollback = source.with_extension("rollback");
-    if rollback.try_exists().map_err(|e| e.to_string())? {
+    // ReplaceFileW renames the old volume here. A shared reader can keep that
+    // name delete-pending after remove_file succeeds. Reusing the PID-only
+    // name then fails even at try_exists (Windows ERROR_ACCESS_DENIED).
+    // Keep the public backup and recovery journal at their stable names.
+    static NEXT_ROLLBACK: AtomicU64 = AtomicU64::new(1);
+    let serial = NEXT_ROLLBACK.fetch_add(1, Ordering::Relaxed);
+    let rollback = source.with_extension(format!("{serial}.rollback"));
+    if rollback.try_exists().map_err(|e| format!("DB40 rollback lookup {}: {e}",
+        rollback.file_name().unwrap_or_default().to_string_lossy()))? {
         return Err(format!(
             "DB40 recovery file already exists: {}",
             rollback.display()
@@ -634,29 +652,6 @@ fn publish_volume_with(
     Err(format!(
         "DB40 volume publication failed; original volume retained/restored: {original_error}"
     ))
-}
-fn volume_lock(path: &Path) -> Result<std::fs::File, String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(0);
-    }
-    let file = options
-        .open(journal::sidecar(path, ".codex-lock"))
-        .map_err(|e| format!("DB40 volume is busy: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(format!(
-                "DB40 volume is busy: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-    }
-    Ok(file)
 }
 fn replace_volume(source: &Path, destination: &Path, rollback: &Path) -> std::io::Result<()> {
     #[cfg(windows)]

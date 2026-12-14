@@ -36,6 +36,7 @@ pub(crate) enum Shortcut {
     EmptyRegistry,
     DeleteTraversal,
     SchemaIteration,
+    LazyTopicFilters,
 }
 
 static ACTIVE: OnceLock<Mode> = OnceLock::new();
@@ -46,7 +47,8 @@ pub(crate) fn initialize(mode: Mode) -> std::io::Result<()> {
 
 pub(crate) fn enabled(shortcut: Shortcut) -> bool {
     match shortcut {
-        Shortcut::EmptyRegistry | Shortcut::DeleteTraversal | Shortcut::SchemaIteration => {
+        Shortcut::EmptyRegistry | Shortcut::DeleteTraversal | Shortcut::SchemaIteration
+        | Shortcut::LazyTopicFilters => {
             ACTIVE.get().copied().unwrap_or_default() == Mode::Optimized
         }
     }

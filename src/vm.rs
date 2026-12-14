@@ -191,6 +191,10 @@ impl Sessions {
                 continue;
             }
             if result.as_ref().err().is_some_and(|e|crate::db::writer::cascade::is_conflict(&e.0)) {
+                if object == "processingEletters" {
+                    return Ok(("Письмо изменено другим запросом. Повторите приём статуса.".as_bytes().to_vec(),
+                        409, vec![("Content-Type".into(), "text/plain; charset=utf-8".into())]));
+                }
                 let text="<!doctype html><meta charset=windows-1251><title>Удаление не выполнено</title><h1>База изменяется другими запросами</h1><p>Изменения этого удаления не сохранены. Повторите удаление после завершения одновременных операций.</p>";
                 return Ok((encoding_rs::WINDOWS_1251.encode(text).0.into_owned(),409,vec![("Content-Type".into(),"text/html; charset=windows-1251".into())]));
             }
@@ -235,7 +239,9 @@ impl Sessions {
         }
         let cascade=if (dir.path.trim_end_matches('/')=="/20a" && object.eq_ignore_ascii_case("DeleteObject")
             && request.method=="POST" && request.user.is_some() && !crate::server::deletion_preview(request))
-            || kod_restore::classic_save(request) {
+            || kod_restore::classic_save(request)
+            || (dir.path.trim_end_matches('/') == "/20a" && object == "processingEletters"
+                && request.method == "POST" && request.user.is_some() && !request.uploads.is_empty()) {
             let root=engine.volumes.first().and_then(|v|v.path.parent()).ok_or_else(||VmError("Data root missing".into()))?;
             Some(crate::db::writer::cascade::Transaction::begin(root).map_err(VmError)?)
         }else{None};
@@ -259,11 +265,11 @@ impl Sessions {
             if dir.path.trim_end_matches('/')=="/20a" && object=="adminsettings" {
                 self.runtimes.get_mut(&dir.path).unwrap().load_system_settings_view().map_err(VmError)?;
             }
-            self.runtimes
-                .get_mut(&dir.path)
-                .unwrap()
-                .begin_request(request)
-                .map_err(VmError)?;
+            if let Some((code, message)) = self.runtimes.get_mut(&dir.path).unwrap()
+                .begin_request(request).map_err(VmError)? {
+                return Ok((encoding_rs::WINDOWS_1251.encode(message).0.into_owned(), code,
+                    vec![("Content-Type".into(), "text/plain; charset=windows-1251".into())]));
+            }
             let settings_file = if dir.path.trim_end_matches('/') == "/20a"
                 && object == "RaspredSettingsBlockedInnForJudges" {
                 if let Some(reply) = distribution::guard_child(&engine, request).map_err(VmError)? { return Ok(reply); }
@@ -349,6 +355,9 @@ impl Sessions {
             let (code, mut headers) = self.runtimes[&dir.path]
                 .response_headers(body.is_empty())
                 .map_err(VmError)?;
+            if code < 400 {
+                self.runtimes[&dir.path].verify_letter_attachment(request).map_err(VmError)?;
+            }
             if let Some(guard) = settings_file {
                 if code < 400 { guard.commit().map_err(VmError)?; }
                 body = distribution::blocking::decorate(&guard, request, body).map_err(VmError)?;
@@ -359,6 +368,10 @@ impl Sessions {
             }
             Ok((body, code, headers))
         })();
+        if self.runtimes[&dir.path].receipt_archive_occupied() {
+            result = Ok(("Файл ответа уже существует. Статус и вложение не изменены.".as_bytes().to_vec(),
+                409, vec![("Content-Type".into(), "text/plain; charset=utf-8".into())]));
+        }
         // Native KS may catch an interrupted DB read and render an error page.
         // A changed transaction must retry even when that script returned normally.
         if cascade.is_some() && crate::db::writer::cascade::changed_since_begin()
@@ -554,6 +567,9 @@ impl Sessions {
         }
         if let Some(bytes) = runtime.take_binary_output() {
             return Ok(bytes);
+        }
+        if html.is_empty() {
+            return Ok(Vec::new());
         }
         let html = crate::classifier_html::adapt(html, object);
         let html = if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") { crate::runtime_logs::admin_html(html, object) } else { html };

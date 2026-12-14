@@ -277,6 +277,10 @@ impl Runtime<'_> {
             return Ok(Value::Bool(true));
         }
         if matches!(method, "Lock" | "Unlock") && args.is_empty() {
+            if method == "Lock" && props.borrow().get("Area").map(Value::number)
+                .transpose()?.is_none_or(|area| area == f64::from(u16::MAX)) {
+                return Err(Fault::api(695, "No writable volume for this document area"));
+            }
             props
                 .borrow_mut()
                 .insert("Locked".into(), Value::Bool(method == "Lock"));

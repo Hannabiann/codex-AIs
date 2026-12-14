@@ -810,7 +810,10 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         let in_target = self
             .record_mount(scope, oid)?
             .is_some_and(|(_, mount)| super::script_volume_path(&self.root, &mount.key) == path);
-        super::writer::commit(&path, record, if in_target { expected } else { None })?;
+        super::writer::commit(&path, record, if in_target { expected } else { None })
+            .map_err(|e| if e.contains("(os error ") {
+                format!("DB40 write {}: {e}", path.file_name().unwrap_or_default().to_string_lossy())
+            } else { e })?;
         self.refresh_writes();
         Ok(())
     }

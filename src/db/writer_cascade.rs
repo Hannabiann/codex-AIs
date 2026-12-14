@@ -11,6 +11,11 @@ use std::{
 
 const DIRECTORY: &str = "codex-AIs.transactions";
 const MAGIC: &[u8] = b"CAISTX01";
+const DELTA_MAGIC: &[u8] = b"CAISTX02";
+const MAX_MANIFEST: usize = 16 * 1024 * 1024;
+// Tag 0/1 entries in either version retain their external full images.
+const DELTA: u8 = 2;
+const INLINE_ZIP: u8 = 3;
 const CONFLICT: &str = "CASCADE_CONFLICT: база изменилась во время подготовки операции";
 const EXTERNAL_CONFLICT: &str = "CASCADE_CONFLICT: файл изменён вне отслеживаемой записи";
 const MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
@@ -32,6 +37,7 @@ struct Archive {
     before: Option<Vec<u8>>,
 }
 struct State {
+    started: std::time::Instant,
     root: PathBuf,
     directory: PathBuf,
     lease: File,
@@ -149,6 +155,18 @@ fn regular(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+// A KS receipt creates one new <letter>-<sequence>.zip under the numeric
+// document directory. Never accept arbitrary upload names in a recovery log.
+fn receipt_path(relative: &Path) -> bool {
+    let positive = |s: &str| s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u32>().is_ok_and(|n| n != 0);
+    relative.components().count() >= 3
+        && !relative.components().any(|c| matches!(c, Component::Normal(s) if s.to_string_lossy().contains(':')))
+        && relative.parent().and_then(Path::file_name).and_then(|s| s.to_str()).is_some_and(positive)
+        && relative.file_name().and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".zip")).and_then(|s| s.split_once('-'))
+            .is_some_and(|(letter, sequence)| positive(letter) && positive(sequence))
+}
 fn destination(root: &Path, relative: &str, volume: bool) -> Result<PathBuf, String> {
     let relative = Path::new(relative);
     if relative
@@ -165,13 +183,13 @@ fn destination(root: &Path, relative: &str, volume: bool) -> Result<PathBuf, Str
         {
             return Err("Transaction volume must be DB4 or DBS".into());
         }
-    } else if !relative
+    } else if !receipt_path(relative) && (!relative
         .components()
         .next()
         .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("DelObject"))
         || !relative
             .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("kod"))
+            .is_some_and(|x| x.eq_ignore_ascii_case("kod")))
     {
         return Err("Transaction archive must be inside DelObject".into());
     }
@@ -233,6 +251,7 @@ fn cleanup(root: &Path, directory: &Path) -> Result<(), String> {
 }
 impl Transaction {
     pub(crate) fn begin(root: &Path) -> Result<Self, String> {
+        let started = std::time::Instant::now();
         super::report::writable()?;
         check_recovery()?;
         crate::execution::check()?;
@@ -255,8 +274,9 @@ impl Transaction {
         let directory = folder.join(format!("tx-{}-{now}-{id}", std::process::id()));
         io(fs::create_dir(&directory))?;
         sync_directory(&folder)?;
-        let lease = volume_lock(&directory.join("lease"))?;
+        let lease = locks::transaction_lease(&directory)?;
         let state = State {
+            started,
             root,
             directory,
             lease,
@@ -271,11 +291,16 @@ impl Transaction {
         Ok(Self(std::marker::PhantomData))
     }
     pub(crate) fn commit(self) -> Result<(), String> {
+        let started = std::time::Instant::now();
         let state = CURRENT
             .with(|s| s.borrow_mut().take())
             .ok_or("Deletion transaction missing")?;
         READERS.with(|s| s.borrow_mut().clear());
+        if profile_writes() {
+            eprintln!("DB40 group start: stage_us={}", state.started.elapsed().as_micros());
+        }
         let result = commit(&state);
+        let published = started.elapsed();
         let State {
             root,
             directory,
@@ -287,6 +312,10 @@ impl Transaction {
             if let Err(e) = cleanup(&root, &directory) {
                 crate::runtime_logs::error("cascade cleanup", &e);
             }
+        }
+        if profile_writes() {
+            eprintln!("DB40 group: publish_us={} cleanup_us={}",
+                published.as_micros(), (started.elapsed() - published).as_micros());
         }
         result
     }
@@ -397,7 +426,10 @@ pub(crate) fn archive(path: &Path) -> Result<Option<PathBuf>, String> {
         if let Some(a) = s.archives.get(&key) {
             return Ok(Some(a.staged.clone()));
         }
-        let before = if path.exists() {
+        let before = if io(path.try_exists())? {
+            if receipt_path(&path) {
+                return Err("Receipt archive already exists".into());
+            }
             Some(read_bounded(&path)?)
         } else {
             None
@@ -477,15 +509,38 @@ fn prepare(s: &State) -> Result<(Vec<Entry>, Vec<u8>), String> {
             after: Arc::new(read_bounded(&a.staged)?),
         });
     }
-    let mut manifest = MAGIC.to_vec();
+    // Keep the compact group journal independent of the inner page journals:
+    // the latter still protect each in-place write against a torn page.
+    let receipt = s.archives.len() == 1 && s.archives.values()
+        .all(|a| a.before.is_none() && receipt_path(&a.path));
+    let mut manifest = if receipt { DELTA_MAGIC } else { MAGIC }.to_vec();
+    // Leave half the manifest budget for paths, lengths and legacy entries.
+    let mut budget = if receipt { MAX_MANIFEST / 2 } else { 0 };
     manifest.extend((entries.len() as u32).to_le_bytes());
     for (i, e) in entries.iter().enumerate() {
         crate::execution::check()?;
         let path = relative(&s.root, &e.path)?;
+        let tag = manifest.len();
         manifest.push(u8::from(e.volume));
         manifest.push(u8::from(e.before.is_some()));
         manifest.extend((path.len() as u32).to_le_bytes());
         manifest.extend(path.as_bytes());
+        if budget > 0 {
+            let delta = if e.volume {
+                journal::group_delta(e.before.as_ref().unwrap(), &e.after, budget)
+            } else {
+                None
+            };
+            let payload = if e.volume { delta.as_deref() }
+                else { (e.after.len() <= budget).then_some(e.after.as_slice()) };
+            if let Some(data) = payload {
+                manifest[tag] = if e.volume { DELTA } else { INLINE_ZIP };
+                manifest.extend((data.len() as u32).to_le_bytes());
+                manifest.extend(data);
+                budget -= data.len();
+                continue;
+            }
+        }
         for (kind, data) in [("before", e.before.as_ref()), ("after", Some(&e.after))] {
             if let Some(data) = data {
                 save(&s.directory.join(format!("{i}.{kind}")), data)?;
@@ -495,7 +550,7 @@ fn prepare(s: &State) -> Result<(Vec<Entry>, Vec<u8>), String> {
         }
     }
     manifest.extend(crc32fast::hash(&manifest).to_le_bytes());
-    if manifest.len() > 16 * 1024 * 1024 {
+    if manifest.len() > MAX_MANIFEST {
         return Err("Cascade manifest exceeds size limit".into());
     }
     save(&s.directory.join("manifest.tmp"), &manifest)?;
@@ -520,7 +575,63 @@ impl Drop for PublicationPanicGuard {
         }
     }
 }
+fn profile_writes() -> bool {
+    std::env::var_os("KODEKS_PROFILE_WRITES").is_some_and(|s| s == "1")
+}
+fn publish_entry(e: &Entry) -> Result<(), String> {
+    if !e.volume {
+        return install_archive(&e.path, Some(&e.after));
+    }
+    publish_checked_inner(
+        &e.path,
+        e.before.as_ref().unwrap().clone(),
+        e.after.clone(),
+        std::time::Instant::now(),
+        true,
+    )
+}
+fn after_publish(i: usize) -> Result<(), String> {
+    fault_point(&format!("published:{i}"))?;
+    if crate::execution::cancelled() {
+        return Err("Запрос отменён до фиксации каскада".into());
+    }
+    Ok(())
+}
+fn publish_entries(entries: &[Entry], receipt: bool) -> Result<(), String> {
+    // The owner holds MUTATIONS, every volume lock and PUBLICATION. Run at
+    // most two independent page journals alongside it. Leave cancellation,
+    // ZIP publication and the commit decision on the owner. The scope joins
+    // every writer even on error, before restore_entries can touch the files.
+    let volumes = entries.iter().take_while(|e| e.volume).count();
+    let mut next = 0;
+    if receipt && (2..=3).contains(&volumes) {
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for entry in &entries[1..volumes] {
+                match std::thread::Builder::new().spawn_scoped(scope, || publish_entry(entry)) {
+                    Ok(handle) => workers.push(handle),
+                    Err(_) => break, // Process the remaining volumes sequentially.
+                }
+            }
+            publish_entry(&entries[0])?;
+            after_publish(0)?;
+            next = 1;
+            for worker in workers {
+                worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                after_publish(next)?;
+                next += 1;
+            }
+            Ok::<(), String>(())
+        })?;
+    }
+    for (i, entry) in entries.iter().enumerate().skip(next) {
+        publish_entry(entry)?;
+        after_publish(i)?;
+    }
+    Ok(())
+}
 fn commit(s: &State) -> Result<(), String> {
+    let started = std::time::Instant::now();
     // Avoid writing a doomed transaction journal after concurrent imports.
     // The authoritative check remains under MUTATIONS below.
     if EPOCH.load(Ordering::Acquire) != s.base_epoch {
@@ -530,6 +641,7 @@ fn commit(s: &State) -> Result<(), String> {
         return Ok(());
     }
     let (entries, manifest) = prepare(s)?;
+    let prepared = started.elapsed().as_micros();
     fault_point("prepared")?;
     let _mutation = crate::execution::lock(&MUTATIONS)?;
     // Also covers newly added links (phantoms) discovered by arbitrary native KS SQL.
@@ -557,29 +669,15 @@ fn commit(s: &State) -> Result<(), String> {
     let _panic = PublicationPanicGuard;
     save(&s.directory.join("applying"), &marker(&manifest))?;
     sync_directory(&s.directory)?;
+    let ready = started.elapsed().as_micros();
     let applied = (|| {
-        for (i, e) in entries.iter().enumerate() {
-            if e.volume {
-                publish_checked_inner(
-                    &e.path,
-                    e.before.as_ref().unwrap().clone(),
-                    e.after.clone(),
-                    std::time::Instant::now(),
-                    true,
-                )?;
-            } else {
-                install_archive(&e.path, Some(&e.after))?;
-            }
-            fault_point(&format!("published:{i}"))?;
-            if crate::execution::cancelled() {
-                return Err("Запрос отменён до фиксации каскада".into());
-            }
-        }
+        publish_entries(&entries, manifest.starts_with(DELTA_MAGIC))?;
         save(&s.directory.join("commit"), &marker(&manifest))?;
         sync_directory(&s.directory)?;
         fault_point("committed")?;
         Ok::<(), String>(())
     })();
+    let applied_us = started.elapsed().as_micros();
     let committed = match has_marker(&s.directory.join("commit"), &manifest) {
         Ok(v) => v,
         Err(e) => {
@@ -608,6 +706,11 @@ fn commit(s: &State) -> Result<(), String> {
     }
     RECOVERY_REQUIRED.store(false, Ordering::Release);
     finish(&s.directory, &manifest)?;
+    if profile_writes() {
+        eprintln!("DB40 group steps: prepare_us={prepared} locks_us={} apply_us={} finish_us={} files={} manifest_bytes={}",
+            ready - prepared, applied_us - ready, started.elapsed().as_micros() - applied_us,
+            entries.len(), manifest.len());
+    }
     if committed {
         crate::execution::committed();
     }
@@ -636,7 +739,7 @@ fn install_archive(path: &Path, data: Option<&[u8]>) -> Result<(), String> {
             &format!(".codex-tx-{}-{nonce}-{}.tmp", std::process::id(), tick()),
         );
         save(&temp, data)?;
-        let result = io(crate::settings::replace_file(&temp, path));
+        let result = io(crate::settings::publish_file(&temp, path, !receipt_path(path)));
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
@@ -684,6 +787,11 @@ fn restore_entries(entries: &[Entry], committed: bool) -> Result<(), String> {
                     true,
                 )?;
             }
+        } else if committed && receipt_path(&e.path) && io(e.path.try_exists())? {
+            // Replaying a committed transaction with its ZIP already in place.
+            if !matches_image(&e.path, &e.after)? {
+                return Err("Receipt archive changed externally; recovery files retained".into());
+            }
         } else {
             install_archive(&e.path, target.map(|v| v.as_slice()))?;
         }
@@ -691,9 +799,10 @@ fn restore_entries(entries: &[Entry], committed: bool) -> Result<(), String> {
     Ok(())
 }
 fn decode(root: &Path, dir: &Path, bytes: &[u8]) -> Result<Vec<Entry>, String> {
+    let compact = bytes.starts_with(DELTA_MAGIC);
     if bytes.len() < 16
-        || bytes.len() > 16 * 1024 * 1024
-        || &bytes[..8] != MAGIC
+        || bytes.len() > MAX_MANIFEST
+        || !(compact || bytes.starts_with(MAGIC))
         || crc32fast::hash(&bytes[..bytes.len() - 4])
             != u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap())
     {
@@ -719,10 +828,13 @@ fn decode(root: &Path, dir: &Path, bytes: &[u8]) -> Result<Vec<Entry>, String> {
     let mut total = 0usize;
     for i in 0..count {
         let flags = take(bytes, &mut pos, end, 2)?;
-        if flags.iter().any(|v| *v > 1) || flags == [1, 0] {
-            return Err("Invalid cascade entry flags".into());
-        }
-        let volume = flags[0] == 1;
+        let volume = match flags {
+            [0, 0 | 1] => false,
+            [1, 1] => true,
+            [DELTA, 1] if compact => true,
+            [INLINE_ZIP, 0] if compact => false,
+            _ => return Err("Invalid cascade entry flags".into()),
+        };
         let existed = flags[1] == 1;
         let n = u32::from_le_bytes(take(bytes, &mut pos, end, 4)?.try_into().unwrap()) as usize;
         let path = destination(
@@ -731,8 +843,28 @@ fn decode(root: &Path, dir: &Path, bytes: &[u8]) -> Result<Vec<Entry>, String> {
                 .map_err(|_| "Invalid cascade path")?,
             volume,
         )?;
+        if !volume && compact && (!receipt_path(&path) || existed) {
+            return Err("Invalid receipt archive in group journal".into());
+        }
+        if !volume && existed && receipt_path(&path) {
+            return Err("Cannot replace an existing receipt archive".into());
+        }
         if !paths.insert(path_key(&path)) {
             return Err("Duplicate cascade destination".into());
+        }
+        if matches!(flags[0], DELTA | INLINE_ZIP) {
+            let size = u32::from_le_bytes(take(bytes, &mut pos, end, 4)?.try_into().unwrap()) as usize;
+            let data = take(bytes, &mut pos, end, size)?;
+            let (before, after) = if volume {
+                let (old, new) = journal::group_images(data, &read_bounded(&path)?)?;
+                (Some(Arc::new(old)), new)
+            } else {
+                (None, data.to_vec())
+            };
+            total = total.checked_add(before.as_ref().map_or(0, |v| v.len()) + after.len())
+                .filter(|n| *n <= MEMORY_LIMIT).ok_or("Cascade recovery memory limit")?;
+            entries.push(Entry { path, volume, before, after: Arc::new(after) });
+            continue;
         }
         let mut images = Vec::new();
         for (kind, present) in [("before", existed), ("after", true)] {
@@ -816,7 +948,7 @@ pub(crate) fn recover_root(root: &Path) -> Result<usize, String> {
             cleanup(&root, &dir)?;
             continue;
         }
-        let lease = volume_lock(&dir.join("lease"))?;
+        let lease = locks::transaction_lease(&dir)?;
         if !dir.join("manifest").exists() && dir.join("applying").exists() {
             return Err("Cascade manifest missing; recovery files retained".into());
         }
@@ -865,7 +997,7 @@ pub(crate) fn recover_root(root: &Path) -> Result<usize, String> {
     }
     Ok(count)
 }
-fn fault_point(phase: &str) -> Result<(), String> {
+pub(super) fn fault_point(phase: &str) -> Result<(), String> {
     #[cfg(feature = "fault-injection")]
     {
         if std::env::var("CODEX_CASCADE_FAULT").ok().as_deref() == Some(phase) {

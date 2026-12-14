@@ -33,29 +33,41 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
     }
 
     // A section index can contain most of a court's cases. Do not resolve its
-    // complete historical membership before an independent exact lookup of a
-    // single case. Keep native LIKE/OR/NOT planning unchanged: its choice of
-    // index vs record comparison can depend on the number of candidates.
+    // complete historical membership before an independent exact lookup.
+    // Only top-level conjuncts can restrict every solution. In particular,
+    // never select a driver from just one branch of an OR or from a NOT.
     fn sql_link_restriction(
         &self, scope: u32, area: &super::super::schema::Area, predicate: &P,
     ) -> Result<Option<Vec<u32>>, String> {
-        fn terms<'a>(p: &'a P, out: &mut Vec<&'a P>) -> bool {
+        fn sensitive(p: &P) -> bool {
             match p {
-                P::And(a, b) => terms(a, out) && terms(b, out),
-                P::Or(..) | P::Not(..) | P::Text { like: true, .. } => false,
-                _ => { out.push(p); true }
+                P::And(a, b) | P::Or(a, b) => sensitive(a) || sensitive(b),
+                P::Not(inner) => sensitive(inner),
+                // Native LIKE can switch semantics at ten candidates.
+                P::Text { pattern, .. } => pattern.requires_index_semantics(),
+                _ => false,
+            }
+        }
+        fn terms<'a>(p: &'a P, out: &mut Vec<&'a P>) {
+            match p {
+                P::And(a, b) => { terms(a, out); terms(b, out); }
+                P::Or(..) | P::Not(..) => {}
+                _ => out.push(p),
             }
         }
         let mut parts = Vec::new();
-        if !terms(predicate, &mut parts) || !parts.iter().any(|p| historical_section(p, area)) {
+        terms(predicate, &mut parts);
+        if !parts.iter().any(|p| historical_section(p, area)) || sensitive(predicate) {
             return Ok(None);
         }
         let driver = parts.into_iter().filter(|p| match p {
             P::Oid(_) | P::None => true,
             P::Set { attribute: None, ids } => ids.len() <= 64,
             P::OidRange { lower, upper } => upper.saturating_sub(*lower) <= 64,
-            P::Text { attribute, kind: 2, like: false, .. } =>
-                area.fields.get(attribute).is_some_and(|f| f.flags & 1 != 0),
+            // Evaluate the original LIKE, not an equality substitution.
+            P::Text { attribute, kind: 2, like, folded, .. } =>
+                (!like || !folded.contains(['*', '?']))
+                    && area.fields.get(attribute).is_some_and(|f| f.flags & 1 != 0),
             _ => false,
         }).min_by_key(|p| p.index_cost());
         let Some(driver) = driver else { return Ok(None) };
@@ -68,7 +80,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                 Err(e) => return Err(e),
             } };
         // Large selections use the existing complete, reusable membership cache.
-        Ok((ids.len() <= 64).then_some(ids))
+        Ok((ids.len() <= 4096).then_some(ids))
     }
 
     fn resolve_sql_links_in(

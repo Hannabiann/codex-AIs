@@ -205,6 +205,16 @@ fn quoted(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 impl RecordList {
+    // Only defer simple, validated predicates. Context errors, incomplete
+    // ranges, manual membership and explicit sort keys stay eager.
+    pub(super) fn deferred_filter(&self) -> bool {
+        self.ids.borrow().is_none() && self.order.is_none()
+            && self.condition_error == [0; 3] && self.literal_substrings.is_empty()
+            && !self.conditions.is_empty()
+            && self.conditions.iter().all(|c| matches!(c.detail,
+                ConditionDetail::Plain | ConditionDetail::Links(_)))
+    }
+
     pub(super) fn context(&self) -> Option<&str> {
         self.conditions.iter().rev().find_map(|c| match &c.detail {
             ConditionDetail::FreeText(text) => Some(text.as_str()),

@@ -529,6 +529,7 @@ struct Dispatcher {
 enum Lane {
     Owner,
     Interface,
+    DocumentFrame,
     Heavy,
     Search,
 }
@@ -536,7 +537,7 @@ impl Lane {
     fn label(self) -> &'static str {
         match self {
             Self::Owner => "Владелец",
-            Self::Interface => "Интерфейс",
+            Self::Interface | Self::DocumentFrame => "Интерфейс",
             Self::Heavy => "Тяжёлые",
             Self::Search => "Поиск",
         }
@@ -738,6 +739,13 @@ fn lane(target: &str, request: &RequestContext) -> Lane {
     if matches!(name.as_str(), "pfind" | "find" | "freetext") {
         return Lane::Search;
     }
+    // Document frames are independent UI reads. In particular bar can
+    // initialize the search catalogue while Word is waiting to save an act.
+    if method == "GET" && !has_body && request.uploads.is_empty()
+        && (name.eq_ignore_ascii_case("bar") || name.eq_ignore_ascii_case("holder"))
+    {
+        return Lane::DocumentFrame;
+    }
     if matches!(
         name.as_str(),
         "DeleteObject"
@@ -815,9 +823,8 @@ impl Dispatcher {
                 if !tail.is_empty() && !tail.starts_with('/') { return None; }
                 let q = request.target.split_once('?').map_or("", |(_, q)| q);
                 let name = object_name(&decoded, q, dir).ok()?;
-                // Verified stock read paths; getdoc can create a case code,
-                // hrlist can publish cache objects. Both keep their owner, as
-                // do all mutations and unknown extensions of the Word API.
+                // Keep getdoc (which can create a case code), mutations
+                // and unknown extensions on the owner.
                 if request.method != "GET" || !request.body.is_empty() || !request.uploads.is_empty() {
                     return Some(Lane::Owner);
                 }
@@ -825,7 +832,10 @@ impl Dispatcher {
                 // scheduler folds it; KS receives the original request.
                 Some(match name.to_ascii_lowercase().as_str() {
                     "getfile" | "getblank" | "testconnection" => Lane::Interface,
-                    "getdelo" | "getlistattr" => Lane::Search,
+                    // hrlist's cash branch invokes FindOrCreateHashObject:
+                    // this host runs the factory in the request, without
+                    // publishing a user-dependent list to another session.
+                    "getdelo" | "getlistattr" | "hrlist" => Lane::Search,
                     _ => Lane::Owner,
                 })
             }).unwrap_or(Lane::Owner)
@@ -836,14 +846,17 @@ impl Dispatcher {
         // A full heavy queue must not consume the last admission slot for the
         // UI or Word. These reserves do not admit heavy requests.
         let reserve = match (&lane, count) {
-            (Lane::Interface, n) if n >= 3 => Some(&self.interface_reserve),
+            (Lane::Interface | Lane::DocumentFrame, n) if n >= 3 => Some(&self.interface_reserve),
             (Lane::Owner | Lane::Interface, n) if n >= 2 => Some(&self.owner_reserve),
             _ => None,
         };
         let queued = admission::acquire(&self.queue, reserve).await.map_err(|_| ())?;
         let index = match lane {
             Lane::Owner => 0,
-            Lane::Interface => self.layout.interface(),
+            // With two workers there is no dedicated UI queue. Keep frame
+            // construction off the Word owner and its reserved queue slot.
+            Lane::DocumentFrame if count == 2 => self.layout.bulk,
+            Lane::Interface | Lane::DocumentFrame => self.layout.interface(),
             Lane::Search => self.layout.search,
             Lane::Heavy => self.layout.bulk,
         };
@@ -1318,6 +1331,9 @@ pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()
         while let Some(worker) = threads.pop() {
             if threads.is_empty() { shutdown::replicas_done(); }
             failed |= worker.join().is_err();
+        }
+        if !failed {
+            crate::db::writer::cleanup_volume_locks();
         }
         failed
     }).await.map_err(std::io::Error::other)?;

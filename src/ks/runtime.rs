@@ -56,6 +56,8 @@ mod error_diagnostics;
 
 #[path = "attachment_files.rs"]
 mod attachment_files;
+#[path = "letter_receipt.rs"]
+mod letter_receipt;
 #[path = "context_mark.rs"]
 mod context_mark;
 #[path = "database_lifetime.rs"]
@@ -646,9 +648,13 @@ pub struct Runtime<'a> {
     document_vars: RefCell<HashMap<(u32, u32), Object>>,
     // Active lock owners, not an OID-wide view of uncommitted fields.
     document_edits: RefCell<HashMap<(u32, u32), document_write::Edit>>,
+    defer_topic_filters: bool,
+    history_callback: bool,
     document_write_allowed: bool,
-    // A status receipt may change only the existing record being acknowledged.
+    // A receipt can acknowledge one record. Its optional attachment additionally
+    // binds the linked PDF and a local export queue entry for this letter.
     receipt_target: Option<(u16, u32)>,
+    letter_attachment: Option<letter_receipt::Attachment>,
     bras_export_allowed: bool,
     cursor_projections: bool,
     schedule_export_allowed: bool,
@@ -739,8 +745,11 @@ impl<'a> Runtime<'a> {
             schema_fields: Default::default(),
             document_vars: Default::default(),
             document_edits: Default::default(),
+            defer_topic_filters: false,
+            history_callback: false,
             document_write_allowed: false,
             receipt_target: None,
+            letter_attachment: None,
             bras_export_allowed: false,
             cursor_projections: false,
             schedule_export_allowed: false,
@@ -2682,6 +2691,7 @@ impl<'a> Runtime<'a> {
                 Ok(Value::String("5.3.2.120 (32 bit)".into()))
             }
             (Value::Application(_), "Toolbar" | "UserAgent" | "Protocol") => Ok(Value::Null),
+            (Value::Application(_), "GenerateGUID") => Ok(Value::Native("Application.GenerateGUID".into())),
             (Value::Application(_), "RegInfo") => {
                 // Compatibility metadata previously saved by the installed original.
                 // This does not fabricate a registration key or validate a new license.
@@ -2775,6 +2785,7 @@ impl<'a> Runtime<'a> {
                 Ok(Value::Native("At".into()))
             }
             (Value::Array(o) | Value::Arguments(o), _) => Ok(o.borrow().get(&key).cloned().unwrap_or(Value::Null)),
+            (Value::Native(n), "GenerateGUID") if n == "Application" => Ok(Value::Native("Application.GenerateGUID".into())),
             (Value::Native(n), "Config") if n == "Application" => Ok(Value::ReadOnlyObject(
                 self.config
                     .clone()
@@ -5004,7 +5015,7 @@ impl<'a> Runtime<'a> {
                             "Document.Delete expects optional marker flag and volume array".into(),
                         );
                     }
-                    if self.document_edits.borrow().contains_key(&(scope, oid)) {
+                    if self.document_locked_by_other((scope, oid), None) {
                         return Err("Cannot delete a locked document".into());
                     }
                     if let Some(volumes) = values.get(1) {
@@ -5327,7 +5338,12 @@ impl<'a> Runtime<'a> {
                     } else if matches!(values.first(), None | Some(Value::Null)) {
                         let mut target=list.borrow_mut();
                         target.query_all = true;
-                        self.list_ids(&target)?;
+                        // Topic scripts call Find() to describe the search
+                        // branches. The call returns null. A consumer of the
+                        // actual rows will materialize the ordinary KS list.
+                        if !self.defer_topic_filters || !target.deferred_filter() {
+                            self.list_ids(&target)?;
+                        }
                     } else {
                         return Err(Fault::api(7002, ""));
                     }
@@ -5526,6 +5542,16 @@ impl<'a> Runtime<'a> {
                     Ok(Value::Null)
                 }
                 name if name.starts_with("format.") => self.format_call(name, receiver, values.clone()),
+                "Application.GenerateGUID" => {
+                    // GUID text as returned by the host, including the braces.
+                    let mut b = crate::settings::random_bytes::<16>()
+                        .map_err(|e| format!("Application.GenerateGUID: {e}"))?;
+                    b[6] = (b[6] & 0x0f) | 0x40;
+                    b[8] = (b[8] & 0x3f) | 0x80;
+                    let hex = format!("{:032X}", u128::from_be_bytes(b));
+                    Ok(Value::String(format!("{{{}-{}-{}-{}-{}}}", &hex[..8], &hex[8..12],
+                        &hex[12..16], &hex[16..20], &hex[20..]).into()))
+                }
                 "RegInfo.GetAttribute" => {
                     if values.len() != 1 {
                         return Err("RegInfo.GetAttribute expects one id".into());

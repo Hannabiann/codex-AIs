@@ -51,6 +51,8 @@ impl Runtime<'_> {
                 &format!("SELECT OID FROM \"{}\"", area.name.replace('"', "\"\"")),
             )?
         };
+        let defer = !self.document_write_allowed && !self.scheduled_request
+            && crate::ks_policy::enabled(crate::ks_policy::Shortcut::LazyTopicFilters);
         for id in ids {
             let record = self.read_document(id, 0)?;
             for field in record
@@ -59,7 +61,10 @@ impl Runtime<'_> {
                 .filter(|f| f.id == 20 && f.wire_type == 5)
             {
                 if let crate::db::fields::Value::Integer(script) = field.value {
-                    self.execute_document(script, 0, 3, Some(self.document(id, 0)))?;
+                    let previous = std::mem::replace(&mut self.defer_topic_filters, defer);
+                    let result = self.execute_document(script, 0, 3, Some(self.document(id, 0)));
+                    self.defer_topic_filters = previous;
+                    result?;
                 }
             }
         }
@@ -76,14 +81,22 @@ impl Runtime<'_> {
             let branch=self.member(pool.clone(),index)?;
             let a=self.member(branch.clone(),"Area".into())?.number()? as u16;
             area=Some(if area.is_none_or(|old|old==a){a}else{u16::MAX});
-            let fields=self.member(branch,"Fields".into())?;
+            let fields=self.member(branch,"\0find_fields".into())?;
             if let Value::Array(fields)=fields {
                 let count=fields.borrow().get("length").ok_or("Array length missing")?.number()? as usize;
                 for i in 0..count {
                     let item=fields.borrow().get(&i.to_string()).ok_or("Find attribute missing")?.text();
                     let (number,name)=item.split_once(';').unwrap_or((&item,""));
                     let attr=number.trim().parse::<u16>().map_err(|_|"Invalid find attribute")?;
-                    if seen.insert((a,attr)){attrs.push(object(HashMap::from([("Name".into(),Value::String(name.trim().into())),("Attr".into(),Value::numeric(attr as f64)),("Area".into(),Value::numeric(a as f64))])));}
+                    if seen.insert((a,attr)) {
+                        // KS returns the label verbatim, including any space
+                        // following the separator in the topic definition.
+                        attrs.push(object(HashMap::from([
+                            ("Name".into(), Value::String(name.into())),
+                            ("Attr".into(), Value::numeric(attr as f64)),
+                            ("Area".into(), Value::numeric(a as f64)),
+                        ])));
+                    }
                 }
             }
         }
@@ -114,16 +127,17 @@ impl Runtime<'_> {
         } else {
             self.member(values[5].clone(), "Level".into())?.number()? + 1.0
         };
+        // The public KS property is Condition (a List). FindAttrs also
+        // needs the metadata supplied by the topic, but it is not a public
+        // Fields property and must not appear in property enumeration.
         let item = object(HashMap::from([
-            ("Topic".into(), values[0].clone()),
             ("Razdel".into(), values[1].clone()),
             ("Area".into(), values[2].clone()),
             ("Name".into(), values[3].clone()),
-            ("Conditions".into(), values[4].clone()),
-            ("Parent".into(), values[5].clone()),
+            ("Condition".into(), values[4].clone()),
             ("Level".into(), Value::numeric(level)),
             (
-                "Fields".into(),
+                "\0find_fields".into(),
                 values.get(6).cloned().unwrap_or(Value::Null),
             ),
         ]));
@@ -320,7 +334,9 @@ impl Runtime<'_> {
             );
         }
     }
-    pub fn begin_request(&mut self, request: &crate::server::RequestContext) -> Result<(), String> {
+    /// An HTTP rejection stops dispatch before the mounted script runs.
+    pub fn begin_request(&mut self, request: &crate::server::RequestContext)
+        -> Result<Option<(u16, &'static str)>, String> {
         self.preview_request = crate::deletion_preview::Request::parse(request, &self.path);
         self.begin_connection(request, false)
     }
@@ -334,13 +350,13 @@ impl Runtime<'_> {
                 ..Default::default()
             },
             true,
-        )
+        ).map(|_| ())
     }
     fn begin_connection(
         &mut self,
         request: &crate::server::RequestContext,
         scheduled: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Option<(u16, &'static str)>, String> {
         self.end_request();
         self.refresh_system_settings()?;
         self.scheduled_request = scheduled;
@@ -401,9 +417,15 @@ impl Runtime<'_> {
             && request.method == "POST" && matches!(path, "/20a" | "/20a/")
             && command.eq_ignore_ascii_case("senddocs");
         self.exchange_access.scheduled = exchange::scheduled_target(scheduled, &self.path, &request.target);
+        // After signing, Word calls the history script with an authenticated
+        // GET. KS selects the owner (case, basis or act) from the event rules.
+        self.history_callback = !scheduled && request.user.is_some()
+            && request.method == "GET" && matches!(path, "/20a" | "/20a/")
+            && command.eq_ignore_ascii_case("histfromspd")
+            && request.body.is_empty() && request.form.is_empty() && request.uploads.is_empty();
         self.document_write_allowed = !scheduled
             && request.user.is_some()
-            && (self.registration_write_allowed || matches!(path, "/99" | "/99/")
+            && (self.registration_write_allowed || self.history_callback || matches!(path, "/99" | "/99/")
                 // /users is authenticated against its own configured ACL before
                 // KS starts. Its native account form saves groups, H (disabled)
                 // and expiration in UserBase via POST users?users.
@@ -557,7 +579,7 @@ impl Runtime<'_> {
         // Never grant the general editor capability to the exchange endpoint.
         // Read the same decoded fields as KS and reject ambiguous receipts.
         if !scheduled && request.user.is_some() && request.method == "POST"
-            && matches!(path, "/20a" | "/20a/") && request.uploads.is_empty()
+            && matches!(path, "/20a" | "/20a/")
             && (command == "processingEletters" || command == "regElectroExecDoc")
         {
             let get = |name: &str| {
@@ -566,15 +588,33 @@ impl Runtime<'_> {
                 let (key, value) = values.next()?;
                 (key == name && values.next().is_none()).then_some(value.as_str())
             };
-            let area = match (command, get("mode")) {
+            let mode = get("mode");
+            if command == "processingEletters" && mode.is_none() && query_fields.iter()
+                .chain(&request.form).any(|(k, v)| k.eq_ignore_ascii_case("mode") && v == "setLetterState")
+            {
+                return Ok(Some((400, "Неоднозначный режим приёма статуса ЭЗП.")));
+            }
+            let area = match (command, mode) {
                 ("processingEletters", Some("setLetterState")) => Some(7367),
-                ("regElectroExecDoc", Some("setExeDocState")) => Some(7505),
+                ("regElectroExecDoc", Some("setExeDocState")) if request.uploads.is_empty() => Some(7505),
                 _ => None,
             };
             if let Some(area) = area {
-                let oid = get("oid").and_then(|v| v.parse::<u32>().ok())
-                    .filter(|&v| v != 0).ok_or("Invalid status receipt object")?;
+                let Some(oid) = get("oid").and_then(|v| v.parse::<u32>().ok()).filter(|&v| v != 0)
+                    else { return Ok(Some((400, "Требуется один корректный номер объекта (oid)."))); };
                 self.receipt_target = Some((area, oid));
+            }
+            if command == "processingEletters" {
+                if query_fields.iter().chain(&request.form).any(|(k,_)| k.eq_ignore_ascii_case("pdffile")) {
+                    return Ok(Some((400, "Поле pdffile должно содержать файл.")));
+                }
+                if !request.uploads.is_empty() && (!matches!(self.receipt_target, Some((7367,_)))
+                    || !matches!(request.uploads.as_slice(), [f] if f.name == "pdffile" && !f.data.is_empty())) {
+                    return Ok(Some((400, "Вложение допустимо только при приёме статуса ЭЗП.")));
+                }
+                if let Some(rejection) = self.prepare_letter_receipt(request)? {
+                    return Ok(Some(rejection));
+                }
             }
         }
         for (key, value) in query_fields {
@@ -781,7 +821,7 @@ impl Runtime<'_> {
         directory
             .borrow_mut()
             .insert("Request".into(), self.scopes[0].borrow()["Request"].clone());
-        Ok(())
+        Ok(None)
     }
     pub fn end_request(&mut self) {
         self.registry_write_allowed = false;
@@ -805,7 +845,10 @@ impl Runtime<'_> {
         self.numeric_arrays.clear();
         self.schema_fields.clear();
         self.document_write_allowed = false;
+        self.history_callback = false;
+        self.defer_topic_filters = false;
         self.receipt_target = None;
+        self.letter_attachment = None;
         self.bras_export_allowed = false;
         self.cursor_projections = false;
         self.schedule_export_allowed = false;
@@ -1024,9 +1067,9 @@ impl Runtime<'_> {
     pub fn response_headers(&self, empty_body: bool) -> Result<(u16, Vec<(String, String)>), String> {
         let fields = self.http_output.borrow();
         let code = match fields.get("Code") {
-            // A successful status callback produces no document. Only use
+            // A successful status or history callback produces no document. Only use
             // the implicit 204 when KS did not supply a status or a body.
-            None if empty_body && self.receipt_target.is_some() => 204,
+            None if empty_body && (self.receipt_target.is_some() || self.history_callback) => 204,
             None => 200,
             Some(Value::Number(n)) if n.fract() == 0.0 && *n >= 100.0 && *n <= 599.0 => n.as_f64() as u16,
             _ => return Err("invalid HTTP response code".into()),

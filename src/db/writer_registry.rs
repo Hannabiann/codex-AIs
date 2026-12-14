@@ -123,7 +123,9 @@ impl Transaction {
         };
         // The image is immutable. Decode outside the write locks. Commit
         // still checks the entire original image under the publication lock.
-        if image.len() > MAX_CACHED_IMAGE || cascade::active() || report::active() {
+        // A grouped write to unrelated volumes still sees the committed
+        // config. Never share a private overlay or a pinned report image.
+        if image.len() > MAX_CACHED_IMAGE || cascade::generation(&path).is_some() || report::active() {
             return Ok(Decoded::parse(path, image, root)?.transaction());
         }
         let mut last = crate::execution::lock(&LAST_CONFIG)?;

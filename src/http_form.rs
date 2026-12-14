@@ -34,7 +34,7 @@ pub fn upload_route(target: &str) -> bool {
     matches!(path, "/20a" | "/20a/")
         && matches!(
             query.split('&').next(),
-            Some("savetempfile" | "regdelo" | "regdoc" | "ispravlenieForm" | "regElectroExecDoc")
+            Some("savetempfile" | "regdelo" | "regdoc" | "ispravlenieForm" | "regElectroExecDoc" | "processingEletters")
         )
 }
 
@@ -97,6 +97,7 @@ pub fn decode_request(
     let (marker, parts) = multipart_start(content_type, bytes)?;
     let Some(mut rest) = parts else { return Ok((Vec::new(), Vec::new())); };
     let marker = format!("\r\n{marker}").into_bytes();
+    let delimiter = memchr::memmem::Finder::new(&marker);
     let command = target.split_once('?').unwrap().1.split('&').next().unwrap();
     let mut fields = Vec::new();
     let mut uploads: Vec<Upload> = Vec::new();
@@ -117,33 +118,45 @@ pub fn decode_request(
                     .map(|(_, v)| v.trim())
             })
             .ok_or("multipart disposition missing")?;
-        if !disposition.starts_with("form-data;") {
+        let mut params = disposition.split(';');
+        if !params.next().unwrap_or_default().trim().eq_ignore_ascii_case("form-data") {
             return Err("invalid multipart disposition".into());
         }
-        let parameter = |name: &str| {
-            disposition
-                .split(';')
-                .skip(1)
-                .find_map(|p| p.trim().strip_prefix(name))
-                .and_then(|s| s.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-        };
-        let name = parameter("name=").ok_or("multipart field name missing")?;
+        // Service clients also send unquoted MIME tokens. Reject ambiguous
+        // parameters rather than treating a binary part as a text control.
+        let mut field_name = None;
+        let mut file_name = None;
+        for param in params {
+            let Some((key, raw)) = param.trim().split_once('=') else { continue };
+            let slot = if key.trim().eq_ignore_ascii_case("name") { &mut field_name }
+                else if key.trim().eq_ignore_ascii_case("filename") { &mut file_name }
+                else { continue };
+            let raw = raw.trim();
+            let value = if let Some(s) = raw.strip_prefix('"') {
+                s.strip_suffix('"').ok_or("invalid multipart quoting")?
+            } else if !raw.is_empty() && !raw.contains([' ', '\t', '"']) {
+                raw
+            } else { return Err("invalid multipart parameter".into()) };
+            if slot.replace(value).is_some() { return Err("duplicate multipart parameter".into()); }
+        }
+        let name = field_name.ok_or("multipart field name missing")?;
         let body = &rest[end + 4..];
-        let end = body
-            .windows(marker.len())
-            .enumerate()
-            .find_map(|(i, w)| {
-                (w == marker
-                    && (body[i + marker.len()..].starts_with(b"--")
-                        || body[i + marker.len()..].starts_with(b"\r\n")))
-                .then_some(i)
+        // A ZIP may contain the boundary text followed by ordinary data.
+        // Only a full delimiter line ends the part. Candidates cannot
+        // overlap: the validated boundary contains neither CR nor LF.
+        let end = delimiter
+            .find_iter(body)
+            .find(|&i| {
+                let tail = &body[i + marker.len()..];
+                tail.starts_with(b"--") || tail.starts_with(b"\r\n")
             })
             .ok_or("multipart closing boundary missing")?;
         let value = &body[..end];
-        if let Some(filename) = parameter("filename=") {
+        if let Some(filename) = file_name {
             if !filename.is_empty() {
                 let allowed = match command {
                     "ispravlenieForm" => name == "filekod",
+                    "processingEletters" => name == "pdffile" && !value.is_empty(),
                     "regElectroExecDoc" => matches!(name, "att_data_path_0" | "att_data_path_1" | "att_data_path_2" | "att_data_path_3" | "att_data_path_4" | "att_data_path_5"),
                     _ => name == "datum",
                 };

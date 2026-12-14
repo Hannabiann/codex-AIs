@@ -6,6 +6,39 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 
 pub(super) type Edit = Rc<DraftCell>;
+
+// Called with the sole lock-table entry borrowed, never cloned. Stored
+// documents have a properties -> read_draft -> properties cycle. Neither
+// that back-reference nor the lock table itself is a live KS handle.
+// Document aliases retain properties; editable fields retain the draft.
+fn lock_has_owner(doc: &Edit) -> bool {
+    if Rc::strong_count(&doc.properties) != 1 || std::sync::Arc::strong_count(&doc.state) != 1 {
+        return true;
+    }
+    let Ok(props) = doc.properties.try_borrow() else { return true };
+    let backref = matches!(props.get("\0read_draft"),
+        Some(Value::EditDocument(d)) if Rc::ptr_eq(d, doc));
+    Rc::strong_count(doc) > 1 + usize::from(backref)
+}
+
+impl Runtime<'_> {
+    /// Reap abandoned locks only on contention. A KS function can return
+    /// without Unlock, leaving no live reference to its local Document.
+    /// Discard its draft without ever publishing uncommitted changes.
+    pub(super) fn document_locked_by_other(&self, key: (u32, u32), caller: Option<&Edit>) -> bool {
+        let mut edits = self.document_edits.borrow_mut();
+        let Some(owner) = edits.get(&key) else { return false };
+        if caller.is_some_and(|doc| same(owner, doc)) {
+            return false;
+        }
+        if lock_has_owner(owner) {
+            return true;
+        }
+        owner.borrow_mut().locked = false;
+        edits.remove(&key);
+        false
+    }
+}
 type Streams = HashMap<usize, std::sync::Arc<crate::ks::shared_cell::Cell<super::StreamData>>>;
 #[derive(Debug)]
 pub(super) struct DraftState {
@@ -611,6 +644,10 @@ impl Runtime<'_> {
             if d.locked {
                 return Ok(Value::Bool(true));
             }
+            // A manually assigned OID does not supply a storage area.
+            if d.area == u16::MAX && d.expected.is_none() && !d.imported {
+                return Err(Fault::api(695, "No writable volume for this document area"));
+            }
             if let Some((scope, volume)) = selected {
                 if !d.imported {
                     return Err("Explicit volume selection currently requires a document read from a stream".into());
@@ -624,7 +661,9 @@ impl Runtime<'_> {
                 d.write_volume = Some(self.dbhost.as_ref().ok_or("Document writer missing")?.borrow().write_volume(d.scope, d.area)?);
             }
             if d.oid == 0 {
-                self.allow_document_write()?;
+                if !self.receipt_queue(d.scope, d.area) {
+                    self.allow_document_write()?;
+                }
                 let oid = self
                     .dbhost
                     .as_ref()
@@ -650,12 +689,7 @@ impl Runtime<'_> {
                     return Err("Документ изменён. Откройте актуальную редакцию.".into());
                 }
             }
-            if self
-                .document_edits
-                .borrow()
-                .get(&(d.scope, d.oid))
-                .is_some_and(|other| !same(other, &doc))
-            {
+            if self.document_locked_by_other((d.scope, d.oid), Some(&doc)) {
                 return Err(Fault::api(610, "Object is locked"));
             }
             self.document_edits
@@ -681,21 +715,23 @@ impl Runtime<'_> {
             if !d.locked || d.oid == 0 {
                 return Err(Fault::api(658, "Document must be locked before writing"));
             }
+            d.check_lock()?;
+            let record = d.record();
             if let Some((area, oid)) = self.receipt_target {
                 let correct_target = d.oid == oid && d.area == area && !d.imported
+                    && (area != 7367 || d.scope == 0)
                     && d.write_volume.is_none()
                     && d.expected.as_ref().is_some_and(|r| {
                         r.integer(1024) == Some(oid) && r.area == area
                             && (area != 7367 || r.string(43) == Some(b"55"))
                     });
-                if !correct_target {
+                if !correct_target && (d.imported || d.write_volume.is_some()
+                    || !self.receipt_related_write(d.scope, d.oid, d.expected.as_ref(), &record)) {
                     return Err("Status receipt does not match the electronic letter or execution document".into());
                 }
             } else {
                 self.allow_document_write()?;
             }
-            d.check_lock()?;
-            let record = d.record();
             let mut host = self.dbhost.as_ref().ok_or("Document writer missing")?.borrow_mut();
             if let Some(volume) = &d.write_volume {
                 // Name lookup/replacement belongs to KS. Write addresses only
@@ -704,6 +740,7 @@ impl Runtime<'_> {
             } else {
                 host.write_document(d.scope, &record, d.expected.as_ref())?;
             }
+            self.receipt_wrote(d.scope, d.oid);
             d.expected = Some(record);
             return Ok(Value::Bool(true));
         }

@@ -206,7 +206,11 @@ pub struct Store {
 
 
 pub(crate) fn nonce() -> std::io::Result<String> {
-    let mut bytes = [0u8; 32];
+    let bytes = random_bytes::<32>()?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+pub(crate) fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
     #[cfg(windows)]
     {
         #[link(name = "bcrypt")]
@@ -234,9 +238,14 @@ pub(crate) fn nonce() -> std::io::Result<String> {
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     #[cfg(not(any(windows, unix)))]
     return Err(std::io::Error::other("System random source unavailable"));
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(bytes)
 }
 pub(crate) fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    publish_file(source, destination, true)
+}
+/// Publish a synced file from the same directory. With replace=false, even a
+/// concurrent creator between the caller's check and publication wins.
+pub(crate) fn publish_file(source: &Path, destination: &Path, replace: bool) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -250,14 +259,20 @@ pub(crate) fn replace_file(source: &Path, destination: &Path) -> std::io::Result
             .encode_wide()
             .chain(Some(0))
             .collect();
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 1 | 8) } == 0 {
+        let flags = 8 | u32::from(replace); // WRITE_THROUGH, optionally REPLACE_EXISTING
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        std::fs::rename(source, destination)
+        if replace {
+            std::fs::rename(source, destination)
+        } else {
+            std::fs::hard_link(source, destination)?;
+            std::fs::remove_file(source)
+        }
     }
 }
 pub(crate) fn atomic_write(path: &Path, text: &[u8]) -> std::io::Result<()> {

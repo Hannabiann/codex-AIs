@@ -363,6 +363,31 @@ fn patch_from_file(
 }
 
 /// Return None for dense changes, which retain the full-image replacement path.
+// A group holds a separate durable decision. Its compact records use the
+// same page format but never include a per-volume commit marker.
+pub(super) fn group_delta(old: &[u8], new: &[u8], limit: usize) -> Option<Vec<u8>> {
+    if old.len().max(new.len()) > MAX_IMAGE {
+        return None;
+    }
+    let mut budget = limit.min(MAX_JOURNAL).checked_sub(52)?;
+    for at in (0..old.len().max(new.len())).step_by(PAGE) {
+        let a = part(old, at);
+        let b = part(new, at);
+        if a != b {
+            budget = budget.checked_sub(16 + a.len() + b.len())?;
+        }
+    }
+    Some(Journal::between(old, new).encode())
+}
+pub(super) fn group_images(encoded: &[u8], current: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let journal = Journal::decode(encoded)?;
+    if journal.committed || current.len() < journal.old_len.min(journal.new_len) {
+        return Err("Invalid DB40 group delta or truncated volume".into());
+    }
+    // At a crash the inner page journal may still be pending. Both images
+    // must independently match the full-volume checksums before any repair.
+    Ok((journal.image(current, false)?, journal.image(current, true)?))
+}
 pub(super) fn plan(old: &[u8], new: &[u8]) -> Option<Vec<u8>> {
     if old.len().max(new.len()) > MAX_IMAGE {
         return None;
@@ -463,7 +488,13 @@ fn publish_shared_inner(
     if exists(base)? {
         return Err("DB40 pending journal must be recovered before writing".into());
     }
-    match apply_shared(base, old, new, encoded, shared, |_| Ok(())) {
+    match apply_shared(base, old, new, encoded, shared, |_step| {
+        #[cfg(feature = "fault-injection")]
+        if _step == Step::BasePage {
+            super::cascade::fault_point("page")?;
+        }
+        Ok(())
+    }) {
         Ok(n) => Ok(n),
         Err(error) => match recover(base) {
             Ok(Some(true)) => Ok(encoded.len()),

@@ -162,6 +162,11 @@ impl Runtime<'_> {
                 }
             }
         }
+        // Log probes use the redirected KS log namespace, never the
+        // attachment repositories. Keep the normal log destination checks.
+        if self.log_root.is_some() && super::file_access::log_relative(data, name).is_some() {
+            return Ok(None);
+        }
         let path = resolved(&path).map_err(|e| {
             Fault::Script(Value::String(format!("Attachment path {}: {e}", path.display()).into()))
         })?;

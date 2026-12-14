@@ -41,6 +41,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if command == "recover" {
         let root = args.get(2).ok_or("usage: codex-AIs recover DATA_ROOT")?;
         let count = db::writer::recover_directory(std::path::Path::new(root))?;
+        db::writer::cleanup_volume_locks();
         println!("Recovered {count} DB40 journals");
         return Ok(());
     }
