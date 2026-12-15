@@ -75,6 +75,58 @@ fn multipart_start<'a>(content_type: &str, bytes: &'a [u8]) -> Result<(String, O
     }
 }
 
+// A quoted filename can contain semicolons. Only split parameters outside
+// the quotes. Keep the original spelling of legacy Windows paths here.
+fn upload_disposition(line: &str) -> Result<(&str, Option<&str>), String> {
+    let (kind, mut rest) = line.split_once(';').ok_or("multipart field name missing")?;
+    if !kind.trim().eq_ignore_ascii_case("form-data") {
+        return Err("invalid multipart disposition".into());
+    }
+    let (mut field, mut file) = (None, None);
+    while !rest.trim().is_empty() {
+        let (key, raw) = rest.split_once('=').ok_or("invalid multipart parameter")?;
+        let key = key.trim();
+        if key.is_empty() || key.contains([';', '"']) {
+            return Err("invalid multipart parameter".into());
+        }
+        let raw = raw.trim_start();
+        let value;
+        if let Some(quoted) = raw.strip_prefix('"') {
+            let mut escaped = false;
+            let end = quoted.bytes().position(|b| {
+                let close = !escaped && b == b'"';
+                escaped = !escaped && b == b'\\';
+                close
+            }).ok_or("invalid multipart quoting")?;
+            value = &quoted[..end];
+            let tail = quoted[end + 1..].trim_start();
+            rest = if tail.is_empty() {
+                tail
+            } else {
+                tail.strip_prefix(';').ok_or("invalid multipart quoting")?
+            };
+        } else {
+            let (token, tail) = raw.split_once(';').unwrap_or((raw, ""));
+            value = token.trim_end();
+            if value.is_empty() || value.contains([' ', '\t', '"']) {
+                return Err("invalid multipart parameter".into());
+            }
+            rest = tail;
+        }
+        let slot = if key.eq_ignore_ascii_case("name") {
+            &mut field
+        } else if key.eq_ignore_ascii_case("filename") {
+            &mut file
+        } else {
+            continue;
+        };
+        if slot.replace(value).is_some() {
+            return Err("duplicate multipart parameter".into());
+        }
+    }
+    Ok((field.ok_or("multipart field name missing")?, file))
+}
+
 /// Split multipart data as bytes. File bodies must never pass through a text decoder.
 pub fn decode_request(
     target: &str,
@@ -118,28 +170,7 @@ pub fn decode_request(
                     .map(|(_, v)| v.trim())
             })
             .ok_or("multipart disposition missing")?;
-        let mut params = disposition.split(';');
-        if !params.next().unwrap_or_default().trim().eq_ignore_ascii_case("form-data") {
-            return Err("invalid multipart disposition".into());
-        }
-        // Service clients also send unquoted MIME tokens. Reject ambiguous
-        // parameters rather than treating a binary part as a text control.
-        let mut field_name = None;
-        let mut file_name = None;
-        for param in params {
-            let Some((key, raw)) = param.trim().split_once('=') else { continue };
-            let slot = if key.trim().eq_ignore_ascii_case("name") { &mut field_name }
-                else if key.trim().eq_ignore_ascii_case("filename") { &mut file_name }
-                else { continue };
-            let raw = raw.trim();
-            let value = if let Some(s) = raw.strip_prefix('"') {
-                s.strip_suffix('"').ok_or("invalid multipart quoting")?
-            } else if !raw.is_empty() && !raw.contains([' ', '\t', '"']) {
-                raw
-            } else { return Err("invalid multipart parameter".into()) };
-            if slot.replace(value).is_some() { return Err("duplicate multipart parameter".into()); }
-        }
-        let name = field_name.ok_or("multipart field name missing")?;
+        let (name, file_name) = upload_disposition(disposition)?;
         let body = &rest[end + 4..];
         // A ZIP may contain the boundary text followed by ordinary data.
         // Only a full delimiter line ends the part. Candidates cannot
@@ -148,7 +179,7 @@ pub fn decode_request(
             .find_iter(body)
             .find(|&i| {
                 let tail = &body[i + marker.len()..];
-                tail.starts_with(b"--") || tail.starts_with(b"\r\n")
+                tail.starts_with(b"\r\n") || tail == b"--" || tail.starts_with(b"--\r\n")
             })
             .ok_or("multipart closing boundary missing")?;
         let value = &body[..end];

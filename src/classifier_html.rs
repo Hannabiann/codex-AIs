@@ -1,6 +1,29 @@
 //! Preserve native classifier/calendar forms while replacing their obsolete popup
 //! unload handshake. The initial about:blank unload listener is discarded
 //! during navigation in modern browsers. Results use same-origin postMessage.
+use std::sync::LazyLock;
+
+// Newer forms keep the old listener inside a block comment next to the
+// active timer. Consume the comment whole, including any example callbacks.
+// Older forms still have a live listener and need the popup handshake.
+static LISTENER: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?s)/\*.*?\*/|childWindow\.addEventListener\('unload',function\(\)\{.*?\}\s*\);",
+    )
+    .unwrap()
+});
+static CALLBACK: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(callbackDialog(?:Run)?Classif)\(childWindow\.returnValue, oName, flag, childWindow\.dialogArguments\);",
+    ).unwrap()
+});
+static CALENDAR: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"callbackDialog\(childWindow\.returnValue,\s*oName,\s*flag,\s*postfix\);",
+    )
+    .unwrap()
+});
+
 pub fn adapt(html: String, object: &str) -> String {
     let html = if matches!(object, "makeVacation" | "newJudAndHoliday") {
         // The native helper replaces an existing hidden input by default.
@@ -47,18 +70,12 @@ pub fn adapt(html: String, object: &str) -> String {
     // Match one listener before inspecting its callback. A single regex that
     // searches for a classifier callback across arbitrary text can start at a
     // preceding calendar listener and swallow whole JavaScript functions.
-    let listener =
-        regex::Regex::new(r"(?s)childWindow\.addEventListener\('unload',function\(\)\{.*?\}\s*\);")
-            .unwrap();
-    let callback = regex::Regex::new(
-        r"(callbackDialog(?:Run)?Classif)\(childWindow\.returnValue, oName, flag, childWindow\.dialogArguments\);",
-    ).unwrap();
-    let calendar = regex::Regex::new(
-        r"callbackDialog\(childWindow\.returnValue,\s*oName,\s*flag,\s*postfix\);",
-    )
-    .unwrap();
-    let mut html = listener
+    let mut html = if html.contains("childWindow.addEventListener('unload'") {
+        LISTENER
         .replace_all(&html, |c: &regex::Captures| {
+            if c[0].starts_with("/*") {
+                return c[0].to_string();
+            }
             if object == "ispravlenieForm" {
                 let editor_calendar = c[0].contains("callbackDialog(childWindow.returnValue, oName, inputInnerId, oSelect, oType)");
                 let editor_classifier = c[0].contains("callbackDialogClassif(childWindow.returnValue, oName, oInnerId, oSelect, childWindow.dialogArguments)");
@@ -86,7 +103,7 @@ pub fn adapt(html: String, object: &str) -> String {
                     "#);
                 }
             }
-            let callback_match = callback.captures(&c[0]);
+            let callback_match = CALLBACK.captures(&c[0]);
             let (kind, callback_name, argument, changed) =
                 if let Some(callback_match) = &callback_match {
                     (
@@ -95,7 +112,7 @@ pub fn adapt(html: String, object: &str) -> String {
                         "vFeatures",
                         "args[2] = event.data.changed ? 1 : 0;",
                     )
-                } else if calendar.is_match(&c[0]) {
+                } else if CALENDAR.is_match(&c[0]) {
                     ("calendar", "callbackDialog", "postfix", "")
                 } else {
                     return c[0].to_string();
@@ -121,7 +138,10 @@ pub fn adapt(html: String, object: &str) -> String {
     "#
             )
         })
-        .into_owned();
+        .into_owned()
+    } else {
+        html
+    };
     if object == "classifforispr" || object == "ulistforispr" {
         html = html.replace("window.close();", r#"{ if (window.opener) window.opener.postMessage({kind:'kodeks-classifier-result', value:window.returnValue || '', changed:!!(window.dialogArguments && window.dialogArguments[2])}, location.origin); window.close(); }"#);
     }
