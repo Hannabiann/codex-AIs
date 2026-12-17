@@ -164,16 +164,20 @@ pub(super) fn parse(source: &str) -> Result<Value, String> {
                     (Value::Array(Rc::new(RefCell::new(fields))), valid)
                 }
                 Kind::Object => {
-                    let mut fields = HashMap::new();
+                    let mut fields = object_slots::empty();
+                    let mut first = true;
                     let mut t = self.separator();
                     let valid = loop {
-                        if t.kind == Kind::EndObject && fields.is_empty() { break true; }
+                        if t.kind == Kind::EndObject && first { break true; }
                         if t.kind != Kind::String { break false; }
                         let Some(key) = Self::string(&t) else { break false; };
                         if self.token().kind != Kind::Colon { break false; }
                         let (v, valid) = self.value(depth + 1)?;
                         if !valid { break false; }
-                        fields.insert(key, v);
+                        first = false;
+                        let mut key = key;
+                        if let Some(end) = key.find('\0') { key.truncate(end); }
+                        object_slots::insert(&mut fields, key, v);
                         t = self.separator();
                         if t.kind == Kind::EndObject { break true; }
                         if t.kind != Kind::Comma { break false; }
@@ -332,7 +336,7 @@ pub(super) fn stringify(values: &[Value]) -> Result<String, Fault> {
                     }
                     self.parents.pop();
                 }
-                Value::StoredField(_) | Value::RegistryKey(_) | Value::RegistryValue(_) => return Err(boxed_scalar::mismatch()),
+                Value::StoredField(_) | Value::Definition(_) | Value::RegistryKey(_) | Value::RegistryValue(_) => return Err(boxed_scalar::mismatch()),
                 Value::Native(name) if matches!(name.as_str(), "Math" | "KJSON") => return Err(boxed_scalar::mismatch()),
                 _ => return Err("KJSON.stringify unsupported value type".into()),
             }

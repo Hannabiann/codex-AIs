@@ -2,6 +2,7 @@
 //! is used for money. Values exceeding the supported precision fail explicitly.
 #[path = "decimal_field.rs"]
 mod field_format;
+pub(crate) use field_format::binary::SqlNumber;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decimal {
     pub coefficient: i128,
@@ -44,13 +45,16 @@ impl Decimal {
                     exponent += 1;
                 }
             }
-            if self.coefficient < 0 {
-                let mut carry = 1u16;
-                for b in fraction.iter_mut().rev() {
-                    let n = (!*b) as u16 + carry;
-                    *b = n as u8;
-                    carry = n >> 8;
-                }
+        }
+        Self::pack_native(fraction, exponent, self.coefficient < 0)
+    }
+    fn pack_native(mut fraction:[u8;25], exponent:i64, negative:bool) -> [u8;34] {
+        if negative {
+            let mut carry = 1u16;
+            for b in fraction.iter_mut().rev() {
+                let n = (!*b) as u16 + carry;
+                *b = n as u8;
+                carry = n >> 8;
             }
         }
         let e = exponent.to_be_bytes();

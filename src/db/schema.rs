@@ -17,6 +17,7 @@ pub struct Area {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Schema {
+    pub signed: bool,
     pub areas: BTreeMap<u16, Area>,
 }
 #[derive(Debug)]
@@ -168,6 +169,7 @@ impl Schema {
         } else {
             Cursor { b: raw, p: 0 }
         };
+        let mut signed = false;
         let count = if modern {
             let _version = c.u16()?;
             let n = c.u32()? as usize;
@@ -176,8 +178,8 @@ impl Schema {
             c.short()?;
             c.take(256)?;
             c.short()?;
-            let signed = c.u16()?;
-            if signed != 0 {
+            signed = c.u16()? != 0;
+            if signed {
                 c.short()?;
             }
             Some(c.u16()? as usize)
@@ -249,6 +251,6 @@ impl Schema {
         if c.p != c.b.len() {
             return Err(format!("unparsed schema bytes: {}", c.b.len() - c.p));
         }
-        Ok(Self { areas })
+        Ok(Self { areas, signed })
     }
 }

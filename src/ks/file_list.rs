@@ -15,29 +15,18 @@ impl From<std::io::Error> for Error {
         Self::Io(e.to_string())
     }
 }
+// The KS Date in File and DirStat uses the same two-second timestamp.
+// Round toward the next even second, including for dates before 1970.
+pub(super) fn modified_millis(time: std::time::SystemTime) -> f64 {
+    let ticks = match time.duration_since(UNIX_EPOCH) {
+        Ok(delta) => delta.as_nanos().div_ceil(2_000_000_000) as i128,
+        Err(error) => -((error.duration().as_nanos() / 2_000_000_000) as i128),
+    };
+    (ticks * 2000) as f64
+}
 pub fn list(path: &Path, mask: &str, mode: u32) -> Result<Vec<Entry>, Error> {
-    if mask.len() > 1024 || mask.contains('/') || mask.contains('\\') || mask.contains('\0') {
-        return Err(Error::Limit(
-            "File.list requires a filename mask of at most 1024 bytes".into(),
-        ));
-    }
-    if mode > 3 {
-        return Err(Error::Limit(
-            "File.list supported modes: 0/1 files, 2 directories, 3 both".into(),
-        ));
-    }
+    let re = pattern(mask, mode)?;
     let mode = if mode == 0 { 1 } else { mode };
-    let mask = if mask == "*.*" { "*" } else { mask };
-    let mut pattern = String::from("(?i)^");
-    for c in mask.chars() {
-        match c {
-            '*' => pattern.push_str(".*"),
-            '?' => pattern.push('.'),
-            _ => pattern.push_str(&regex::escape(&c.to_string())),
-        }
-    }
-    pattern.push('$');
-    let re = regex::Regex::new(&pattern).map_err(|e| Error::Limit(e.to_string()))?;
     let mut out = Vec::new();
     for (scanned, item) in std::fs::read_dir(path)?.enumerate() {
         if scanned >= 100_000 {
@@ -60,16 +49,36 @@ pub fn list(path: &Path, mask: &str, mode: u32) -> Result<Vec<Entry>, Error> {
         if out.len() >= 10000 {
             return Err(Error::Limit("File.list result limit (10000)".into()));
         }
-        let time = meta
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::Limit("File.list timestamp before 1970 is not supported".into()))?;
-        // Native FileTimeToDosDateTime supplies two-second resolution.
         out.push(Entry {
             name,
             size: meta.len(),
-            modified: ((time.as_secs() / 2) * 2000) as f64,
+            modified: modified_millis(meta.modified()?),
         });
     }
     Ok(out)
+}
+
+pub(super) fn pattern(mask: &str, mode: u32) -> Result<regex::Regex, Error> {
+    if mask.len() > 1024 || mask.contains('/') || mask.contains('\\') || mask.contains('\0') {
+        return Err(Error::Limit(
+            "File.list requires a filename mask of at most 1024 bytes".into(),
+        ));
+    }
+    if mode > 3 {
+        return Err(Error::Limit(
+            "File.list supported modes: 0/1 files, 2 directories, 3 both".into(),
+        ));
+    }
+    let mask = if mask == "*.*" { "*" } else { mask };
+    let mut pattern = String::from("(?i)^");
+    for c in mask.chars() {
+        match c {
+            '*' => pattern.push_str(".*"),
+            '?' => pattern.push('.'),
+            _ => pattern.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    pattern.push('$');
+    let re = regex::Regex::new(&pattern).map_err(|e| Error::Limit(e.to_string()))?;
+    Ok(re)
 }

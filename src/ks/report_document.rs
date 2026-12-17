@@ -75,7 +75,7 @@ pub(super) fn text_object() -> Value {
     object(HashMap::from([
         ("\0text_object".into(), Value::Bool(true)),
         ("Type".into(), Value::numeric(1.0)),
-        ("Format".into(), Value::numeric(0x3000 as f64)),
+        ("Format".into(), Value::integer(0)),
         (
             "Text".into(),
             InputStream::value(&[]),
@@ -200,6 +200,133 @@ fn clone_part(value: &Value, depth: usize) -> Result<Value, Fault> {
         kind => Err(format!("Report insertion type {kind} is not implemented").into()),
     }
 }
+// Fields with the same attribute can occur more than once. Store an
+// ordered group only for duplicates; the common single-field case remains
+// one direct lookup. The collection is local to this Document handle.
+pub(super) fn text_fields(field: &Value) -> Result<Vec<Value>, Fault> {
+    match field {
+        Value::RichField(_) => Ok(vec![field.clone()]),
+        Value::Array(_) => elements(field),
+        _ => Err(Fault::api(7002, "Text field expected")),
+    }
+}
+
+pub(super) fn field_handle(field: &Value) -> Result<Value, Fault> {
+    let Value::RichField(f) = field else { return Err(Fault::api(7002, "")); };
+    let shared = f.borrow_mut().share();
+    Ok(Value::RichField(Rc::new(RefCell::new(form_doc::RichText {
+        attr: f.borrow().attr, report: true, shared: Some(shared), ..Default::default()
+    }))))
+}
+
+fn next_or_delete_text(fields: &Object, field: &Value, remove: bool) -> Result<Value, Fault> {
+    let mut found = None;
+    for (id, stored) in fields.borrow().iter() {
+        let group = text_fields(stored)?;
+        if let Some(i) = group.iter().position(|f| equal(f, field)) {
+            found = Some((id.clone(), group, i));
+            break;
+        }
+    }
+    let Some((id, mut group, i)) = found else { return Ok(Value::Null); };
+    if !remove {
+        return group.get(i + 1).map(field_handle).transpose().map(|v| v.unwrap_or(Value::Null));
+    }
+    group.remove(i);
+    let mut fields = fields.borrow_mut();
+    match group.len() {
+        0 => { fields.remove(&id); }
+        1 => { fields.insert(id, group.remove(0)); }
+        _ => { fields.insert(id, array(group)); }
+    }
+    Ok(Value::Bool(true))
+}
+
+fn stream_bytes(text: &Value) -> Result<Vec<u8>, Fault> {
+    if let Value::ReadStream(s) = text { return Ok(s.borrow().data.clone()); }
+    let string = text_value(text)?;
+    let (bytes, _, lossy) = encoding_rs::WINDOWS_1251.encode(&string);
+    if lossy { return Err(Fault::api(7002, "Text is not representable in CP1251")); }
+    Ok(bytes.into_owned())
+}
+
+fn text_data(field: &Value) -> Result<crate::db::fields::Value, Fault> {
+    let mut runs = Vec::new();
+    let mut size = 0usize;
+    for part in elements(field)? {
+        let obj = map(&part)?;
+        let part = obj.borrow();
+        if part.get("Type").map(Value::number).transpose()? != Some(1.0)
+            || part.contains_key("\0font_ranges") || part.contains_key("\0font_default") {
+            // Keep table structure and styles via the same path as FromStream.
+            drop(part);
+            let writer = Rc::new(RefCell::new(HashMap::from([
+                ("documentArea".into(), object(HashMap::new())),
+                ("\0styles".into(), report_rtf::styles()),
+            ])));
+            let bytes = report_rtf::render(field, &writer)?;
+            return Ok(crate::db::writer::rtf_import::parse(&bytes)?);
+        }
+        let bytes = stream_bytes(part.get("Text").ok_or("Missing text object stream")?)?;
+        size = size.saturating_add(bytes.len());
+        if size > crate::db::fields::MAX_FIELD || runs.len() >= u16::MAX as usize {
+            return Err("Text field too large".into());
+        }
+        let format = part.get("Format").map(Value::number).transpose()?.unwrap_or(0.0);
+        runs.push((format as i64 as u16, bytes));
+    }
+    Ok(crate::db::writer::text_paragraphs(runs)?)
+}
+
+fn text_length(v: &Value, depth: usize) -> Result<usize, Fault> {
+    if depth > 32 { return Err("Report nesting limit".into()); }
+    let mut len: usize = 0;
+    for part in elements(v)? {
+        let part = map(&part)?;
+        let part = part.borrow();
+        if let Some(t) = part.get("Text") {
+            let n = match t {
+                Value::ReadStream(s) => s.borrow().data.len(),
+                _ => stream_bytes(t)?.len(),
+            };
+            len = len.checked_add(n).ok_or("Text length overflow")?;
+        }
+        if let Some(rows) = part.get("Rows") {
+            for row in elements(rows)? {
+                for cell in elements(&row)? {
+                    len = len.checked_add(text_length(&cell, depth + 1)?).ok_or("Text length overflow")?;
+                }
+            }
+        }
+    }
+    Ok(len)
+}
+
+fn document_record(props: &Object) -> Result<(u32, crate::db::fields::Record), Fault> {
+    use crate::db::fields::{Field, Record, Value as Data};
+    let p = props.borrow();
+    let oid = p["NumDoc"].number()? as u32;
+    let area = p["Area"].number()? as u16;
+    let mut record = match p.get("\0scalar_draft") {
+        Some(Value::EditDocument(draft)) => draft.borrow().record(),
+        _ => Record { area, flags: 0, fields: Default::default() },
+    };
+    record.area = area;
+    let list = Arc::make_mut(&mut record.fields);
+    if oid != 0 && !list.iter().any(|f| f.id == 1024) {
+        list.push(Field { id: 1024, wire_type: 5, value: Data::Integer(oid) });
+    }
+    for (key, group) in map(&p["\0fields"])?.borrow().iter() {
+        let id = key.parse().map_err(|_| Fault::api(7002, "Invalid attribute"))?;
+        for f in text_fields(group)? {
+            if list.len() >= u16::MAX as usize { return Err("Too many fields in document".into()); }
+            list.push(Field { id, wire_type: 4, value: text_data(&f)? });
+        }
+    }
+    crate::db::writer::canonicalize(&mut record);
+    Ok((oid, record))
+}
+
 impl Runtime<'_> {
     pub(super) fn new_report_document(&self) -> Result<Value, Fault> {
         let properties = Rc::new(RefCell::new(HashMap::from([
@@ -223,7 +350,29 @@ impl Runtime<'_> {
         let props = doc.borrow().properties.clone();
         let read = props.borrow().get("\0read_draft").cloned();
         if let Some(Value::EditDocument(draft)) = read { return self.edit_call(draft, method, args); }
+        if method == "SaveTo" {
+            let (oid, record) = document_record(&props)?;
+            return self.save_kod_document(oid, &record, args);
+        }
+        if method == "TextLength" {
+            let fields = map(&props.borrow()["\0fields"])?;
+            let mut length = 0usize;
+            for group in fields.borrow().values() {
+                for field in text_fields(group)? {
+                    length = length.checked_add(text_length(&field, 0)?).ok_or("Text too long")?;
+                }
+            }
+            return Ok(Value::numeric(length as f64));
+        }
         if matches!(method, "Next" | "DeleteField") {
+            if let Some(field @ Value::RichField(_)) = args.first() {
+                let fields = map(&props.borrow()["\0fields"])?;
+                let result = next_or_delete_text(&fields, field, method == "DeleteField")?;
+                if method == "DeleteField" && result.truth() {
+                    props.borrow_mut().insert("\0updated".into(), Value::Bool(true));
+                }
+                return Ok(result);
+            }
             let scalar = props.borrow().get("\0scalar_draft").cloned();
             if let Some(Value::EditDocument(draft)) = scalar { return self.edit_call(draft, method, args); }
             if method == "Next" { return Ok(Value::Null); }
@@ -286,6 +435,34 @@ impl Runtime<'_> {
                 .insert("Locked".into(), Value::Bool(method == "Lock"));
             return Ok(Value::Bool(true));
         }
+        // The report scripts lock an anonymous area-0 document, build a rich
+        // text field, Write/Unlock it, parse the field and Delete the buffer.
+        // This is a request-local lifetime. Never reserve a DB4 identity, or
+        // turn a write to an actual OID into an apparent success.
+        if matches!(method, "Write" | "Delete")
+            && args.is_empty()
+            && !self.document_write_allowed
+            && crate::db::writer::report::active()
+        {
+            let mut p = props.borrow_mut();
+            if p["Area"].number()? == 0.0 && p["NumDoc"].number()? == 0.0 {
+                if method == "Delete" {
+                    p.remove("\0scalar_draft");
+                    p.insert("\0fields".into(), object(HashMap::new()));
+                    p.insert("Locked".into(), Value::Bool(false));
+                    drop(p);
+                    doc.borrow_mut().compiled.clear();
+                    return Ok(Value::Bool(true));
+                }
+                if !matches!(p.get("Locked"), Some(Value::Bool(true))) {
+                    return Err(Fault::api(658, "Document must be locked before writing"));
+                }
+                let fields = map(&p["\0fields"])?;
+                if fields.borrow().contains_key("4") {
+                    return Ok(Value::Bool(true));
+                }
+            }
+        }
         if !matches!(method, "NewField" | "Attr") || args.is_empty() || args.len() > 3 {
             return Err(
                 "Detached report documents cannot be saved; expected Attr or NewField".into(),
@@ -342,23 +519,35 @@ impl Runtime<'_> {
             return self.edit_call(draft, method, args);
         }
         if method == "Attr" {
-            return Ok(fields.borrow().get(&key).cloned().unwrap_or(Value::Null));
+            let group = fields.borrow().get(&key).cloned();
+            return match group {
+                None => Ok(Value::Null),
+                Some(value @ Value::RichField(_)) => field_handle(&value),
+                Some(value) => text_fields(&value)?.first().map(field_handle)
+                    .transpose().map(|f| f.unwrap_or(Value::Null)),
+            };
         }
-        let value = if kind == 4 {
-            if args.get(1).is_some_and(|v| !matches!(v, Value::Null)) {
-                return Err("Report text field requires InsertText".into());
+        if args.get(1).is_some_and(|v| !matches!(v, Value::Null)) {
+            return Err("Report text field requires InsertText".into());
+        }
+        let value = Value::RichField(Rc::new(RefCell::new(form_doc::RichText {
+            attr: key.parse().map_err(|_| Fault::api(7002, "Invalid field number"))?,
+            report: true,
+            ..Default::default()
+        })));
+        let mut store = fields.borrow_mut();
+        if let Some(group) = store.get_mut(&key) {
+            match group {
+                Value::RichField(_) => *group = array([group.clone(), value.clone()]),
+                Value::Array(_) => append(group, value.clone())?,
+                _ => return Err(Fault::api(7002, "Invalid text field")),
             }
-            Value::RichField(Rc::new(RefCell::new(form_doc::RichText {
-                report: true,
-                ..Default::default()
-            })))
         } else {
-            object(HashMap::from([(
-                "Value".into(),
-                args.get(1).cloned().unwrap_or(Value::Null),
-            )]))
-        };
-        fields.borrow_mut().insert(key, value.clone());
+            store.insert(key, value.clone());
+        }
+        drop(store);
+        drop(p);
+        props.borrow_mut().insert("\0updated".into(), Value::Bool(true));
         Ok(value)
     }
     pub(super) fn report_collection_call(&self,method:&str,target:Value,args:&[Value])->Result<Value,Fault> {
@@ -387,30 +576,8 @@ impl Runtime<'_> {
                 append(&target, part.clone())?;
                 Ok(part)
             }
-            "TextLength" if args.is_empty() => {
-                fn length(v: &Value, depth: usize) -> Result<usize, Fault> {
-                    if depth > 32 {
-                        return Err("Report nesting limit".into());
-                    }
-                    let mut n = 0;
-                    for part in elements(v)? {
-                        let m = map(&part)?;
-                        let m = m.borrow();
-                        if let Some(t) = m.get("Text") {
-                            n += text_value(t)?.len();
-                        }
-                        if let Some(rows) = m.get("Rows") {
-                            for row in elements(rows)? {
-                                for cell in elements(&row)? {
-                                    n += length(&cell, depth + 1)?;
-                                }
-                            }
-                        }
-                    }
-                    Ok(n)
-                }
-                Ok(Value::numeric(length(&target, 0)? as f64))
-            }
+            "TextLength" =>
+                Ok(Value::numeric(text_length(&target, 0)? as f64)),
             "Add" | "Remove" => {
                 let m = map(&target)?;
                 let len = number(&m, "length", 0.0)? as usize;

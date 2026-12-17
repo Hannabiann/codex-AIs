@@ -3,6 +3,9 @@ use super::host::{Column, Projection};
 use std::sync::Arc;
 #[path = "sql_field_contains.rs"]
 mod field_contains;
+#[path = "sql_expression.rs"]
+mod expression;
+pub use expression::Expression;
 pub(crate) use field_contains::list_context_error;
 
 /// Check the KS context expression even when the area has no full-text fields.
@@ -147,6 +150,10 @@ pub enum Predicate {
     // K5 accepts standalone logical literals at prepare time but does
     // not evaluate them as ordinary row predicates.
     Boolean,
+    // K5 parses a comparison with no field but cannot use it as a search
+    // condition. A simple equality/range fails during optimization; other
+    // forms (including <> and prefix NOT) fail when opening the cursor.
+    ConstantCondition { comparison: Option<Comparison> },
     Contains(String),
     FieldContains {field: String, text: String, name_alias: bool},
     FreeText(String),
@@ -410,6 +417,10 @@ fn comparison_matches(
     value: &str,
 ) -> bool {
     use crate::db::fields::Value as F;
+    if kind == 2 {
+        // An OID restriction can move this check from the index to the record.
+        return matches!(&f.value, F::String(v) if op.accepts(crate::db::compare_text_to(value)(v)));
+    }
     if let F::Decimal(bytes) = &f.value {
         return super::runtime::decimal::Decimal::from_native(bytes)
             .and_then(|a| a.cmp(super::runtime::decimal::Decimal::parse(value)?))
@@ -437,10 +448,6 @@ fn comparison_matches(
     };
     let order = if kind == 3 {
         numeric_cmp(&text, value)
-    } else if kind == 2 {
-        // Same collation as DB4 index comparisons, including after an OID
-        // restriction makes the engine use a residual record check instead.
-        Some(text.to_lowercase().cmp(&value.to_lowercase()))
     } else {
         Some(text.as_str().cmp(value))
     };
@@ -565,6 +572,9 @@ impl Predicate {
     pub(crate) fn bind_in(&self, area: &crate::db::schema::Area, root: Option<&std::path::Path>) -> Result<BoundPredicate, String> {
         Ok(match self {
             Self::Boolean => return Err(super::host::api_error(600, "")),
+            Self::ConstantCondition { .. } => return Err("SQL comparison type mismatch for constant".into()),
+            Self::Not(p) if matches!(p.as_ref(), Self::IsNull { .. }) =>
+                return Err("SQL comparison type mismatch for NOT IS NULL".into()),
             Self::Or(a,b) if matches!(**a, Self::Boolean) != matches!(**b, Self::Boolean) =>
                 return Err("SQL comparison type mismatch for OR".into()),
             Self::UnknownFunction {name, ..} => return Err(super::host::api_error(668,
@@ -654,6 +664,10 @@ impl Predicate {
                 BoundPredicate::Not(Box::new(inner))
             }
             Self::All => BoundPredicate::All,
+            // OID is a pseudo-column, not a nullable attribute. K5's
+            // IS NULL tests for a stored attribute slot, absent for OID.
+            Self::IsNull { field, negated, .. } if field == "OID" =>
+                if *negated { BoundPredicate::None } else { BoundPredicate::All },
             Self::IsNull { field, name_alias, negated } => {
                 let f = if *name_alias { area.fields.get(&1) }
                     else { area.fields.values().find(|f| f.name == *field) }
@@ -1044,6 +1058,10 @@ impl Parser {
             let field = self.field_name(area)?;
             Predicate::Compare { field, op, value, kind: Some(kind) }
         } else if self.tokens.get(self.at).is_some_and(|t| matches!(t.0, 'n' | '\'')) {
+            if let Some(condition) = self.constant_condition()? {
+                self.depth -= 1;
+                return Ok(condition);
+            }
             let literal = self.tokens[self.at].clone();
             self.at += 1;
             let negated = self.kw("NOT");
@@ -1263,21 +1281,26 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
     let mut parentheses = 0usize;
     while let Some(c) = chars.next() {
         if c.is_whitespace() {
+            // Multi-character comparison operators must be contiguous.
+            // Keep this in the lexer so SELECT and WHERE agree about it.
+            if tokens.last().is_some_and(|t| matches!(t.0, '<' | '>')) {
+                while chars.peek().is_some_and(|next| next.is_whitespace()) {
+                    chars.next();
+                }
+                if chars.peek().is_some_and(|next| matches!(next, '=' | '>')) {
+                    return Err("SQL comparison expected".into());
+                }
+            }
             continue;
         }
         if c == '\'' || c == '"' {
             let mut s = String::new();
             loop {
                 match chars.next() {
-                    // Stock distribution classifiers omit the closing quote
-                    // on the final ORDER BY identifier. kodweb accepts it;
-                    // string literals and other incomplete tokens stay errors.
-                    None if c == '"' && !s.is_empty()
-                        && tokens.len() >= 2
-                        && tokens[tokens.len() - 2].0 == 'w'
-                        && tokens[tokens.len() - 2].1.eq_ignore_ascii_case("ORDER")
-                        && tokens[tokens.len() - 1].0 == 'w'
-                        && tokens[tokens.len() - 1].1.eq_ignore_ascii_case("BY") => break,
+                    // An identifier at end of input consumes the rest of
+                    // the token, including in FROM. Its validity is checked
+                    // by the parser/binder. An unfinished string is error 609.
+                    None if c == '"' => break,
                     None => return Err("unterminated SQL quote".into()),
                     Some(v) if v == c => {
                         if chars.peek() == Some(&c) {
@@ -1306,7 +1329,7 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
                 s.push(chars.next().unwrap());
             }
             tokens.push(Token('n', s));
-        } else if "*.=;(),<>{}+-/".contains(c) {
+        } else if "*.=;(),<>{}+-/?".contains(c) {
             // Alternative comparison spellings require adjacent characters.
             // Keep spaced '= >' invalid, as in the native lexer.
             if c == '=' && chars.peek().is_some_and(|c| matches!(c, '<' | '>')) {
@@ -1339,8 +1362,12 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 pub fn parse(sql: &str) -> Result<Select, String> {
+    parse_tokens(tokenize(sql)?)
+}
+
+pub(super) fn parse_tokens(tokens: Vec<Token>) -> Result<Select, String> {
     let mut p = Parser {
-        tokens: tokenize(sql)?,
+        tokens,
         at: 0,
         depth: 0,
         table_alias: None,
@@ -1377,7 +1404,9 @@ impl Parser {
             if projection.0.len() >= MAX_COLUMNS {
                 return Err("SQL column limit".into());
             }
-            projection.0.push(if p.kw("ANNOTATION") {
+            projection.0.push(if p.is_expression() {
+                Column::Expression(p.expression(&mut qualifiers)?)
+            } else if p.kw("ANNOTATION") {
                 if !p.sym('(') {
                     return Err("SQL ANNOTATION requires parentheses".into());
                 }

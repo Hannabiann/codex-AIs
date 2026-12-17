@@ -36,16 +36,8 @@ impl Runtime<'_> {
             Value::ReadStream(s) => s.clone(),
             Value::File(f) => {
                 // File streams are loaded lazily. Reuse their current cursor.
-                if f.stream()?.is_none() {
-                    let read = self.member(Value::File(f.clone()), "read".into())?;
-                    self.call_host(
-                        read,
-                        vec![Value::integer(0)],
-                        Some(Value::File(f.clone())),
-                        "File.read".into(),
-                    )?;
-                }
-                f.stream()?.ok_or("gzip stdin is unavailable")?
+                let meta = std::fs::metadata(&f.path).map_err(|e| e.to_string())?;
+                f.input(&meta)?
             }
             _ => return Err("gzip stdin must be a stream".into()),
         };

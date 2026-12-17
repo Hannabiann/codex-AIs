@@ -32,15 +32,31 @@ fn quoted(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 fn text(tokens: &[Token]) -> String {
-    tokens
-        .iter()
-        .map(|t| match t.0 {
-            '"' => quoted(&t.1),
-            '\'' => format!("'{}'", t.1.replace('\'', "''")),
-            _ => t.1.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    // A local predicate is parsed again after stripping the table qualifier.
+    // Preserve compound operators accepted by the lexer. Inserting a space
+    // inside >=, <= or <> would change the grammar of a valid join.
+    let mut out = String::new();
+    let mut previous = None;
+    for token in tokens {
+        let combined = matches!(
+            (previous, token.0),
+            (Some('<'), '=' | '>') | (Some('>'), '=')
+        );
+        if previous.is_some() && !combined {
+            out.push(' ');
+        }
+        match token.0 {
+            '"' => out.push_str(&quoted(&token.1)),
+            '\'' => {
+                out.push('\'');
+                out.push_str(&token.1.replace('\'', "''"));
+                out.push('\'');
+            }
+            _ => out.push_str(&token.1),
+        }
+        previous = Some(token.0);
+    }
+    out
 }
 fn strip(mut t: &[Token]) -> &[Token] {
     while t.first().is_some_and(|t| t.0 == '(') && t.last().is_some_and(|t| t.0 == ')') {
@@ -279,7 +295,10 @@ pub fn parse(sql_text: &str) -> Result<Option<Join>, String> {
     // Joined results retain each matching tuple of OIDs, even for DISTINCT
     // with identical projected cells. Do not apply single-area grouping here.
     let mut fields = &t[1..from];
-    if fields.first().is_some_and(|v| kw(v, "ALL") || kw(v, "DISTINCT")) {
+    if fields
+        .first()
+        .is_some_and(|v| kw(v, "ALL") || kw(v, "DISTINCT"))
+    {
         fields = &fields[1..];
     }
     for part in split(fields, true)? {
@@ -351,18 +370,33 @@ pub fn parse(sql_text: &str) -> Result<Option<Join>, String> {
     }))
 }
 impl Join {
-    pub(super) fn validate(&self, schema: &crate::db::schema::Schema, sql_text: &str) -> Result<(), String> {
+    pub(super) fn validate(
+        &self,
+        schema: &crate::db::schema::Schema,
+        sql_text: &str,
+    ) -> Result<(), String> {
         for i in 0..self.areas.len() {
             let mut query = sql::parse(&self.query(i, None, "OID"))?;
-            query.projection = Projection::new(self.columns.iter().filter(|(a,_)| *a == i)
-                .map(|(_,column)| column.clone()).collect());
-            query.order = self.order.iter().filter(|(r,_)| r.area == i)
-                .map(|(r,descending)| (r.field.clone(), *descending)).collect();
+            query.projection = Projection::new(
+                self.columns
+                    .iter()
+                    .filter(|(a, _)| *a == i)
+                    .map(|(_, column)| column.clone())
+                    .collect(),
+            );
+            query.order = self
+                .order
+                .iter()
+                .filter(|(r, _)| r.area == i)
+                .map(|(r, descending)| (r.field.clone(), *descending))
+                .collect();
             super::sql_errors::validate(&query, schema, sql_text)?;
             let area = schema.area(&self.areas[i]).expect("validated join area");
-            for (a,b) in &self.edges {
-                for reference in [a,b] {
-                    if reference.area == i { super::sql_errors::field(area, &reference.field, sql_text)?; }
+            for (a, b) in &self.edges {
+                for reference in [a, b] {
+                    if reference.area == i {
+                        super::sql_errors::field(area, &reference.field, sql_text)?;
+                    }
                 }
             }
         }
@@ -706,7 +740,10 @@ fn validate_edge(a: &Ref, b: &Ref, areas: &[&Area]) -> Result<(), String> {
     let bid = b.field.eq_ignore_ascii_case("OID");
     if aid && bid {
         // Native prepares the statement, then reports HY004 at execution.
-        return Err(super::host::api_error(668, "Ошибка выполнения SQL HY004 \nОшибочный тип операндов: ="));
+        return Err(super::host::api_error(
+            668,
+            "Ошибка выполнения SQL HY004 \nОшибочный тип операндов: =",
+        ));
     }
     if !aid
         && !bid
@@ -796,13 +833,12 @@ fn sort_key(id: u32, record: &Record, r: &Ref, area: &Area) -> Key {
     {
         Some(Value::Integer(n)) => Key::Number(*n),
         Some(Value::String(b)) => {
-            let text = crate::db::decode(b).to_lowercase();
             if f.kind == 3 {
-                if let Some(key) = sql::numeric_sort_key(&text) {
+                if let Some(key) = sql::numeric_sort_key(&crate::db::decode(b)) {
                     return Key::Numeric(key);
                 }
             }
-            Key::Text(encoding_rs::WINDOWS_1251.encode(&text).0.into_owned())
+            Key::Text(crate::db::text_sort_key(b))
         }
         Some(Value::Date(d)) => Key::Date(i16::from_le_bytes([d[0], d[1]]), d[2], d[3]),
         Some(Value::Timestamp(t)) => Key::Stamp(*t),

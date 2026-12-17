@@ -16,7 +16,7 @@ pub(super) fn automatic<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
     let mut result = source.replacen("changer.init();", if sending {
         "try { __codex_ExchangeInit(changer,oidCourt);"
     } else { "try { changer.init();" }, 1);
-    result = result.replacen("changer.cleanUp();", "} finally { changer.cleanUp(); }", 1);
+    result = result.replacen("changer.cleanUp();", "} finally { if (changer.fullPath) changer.cleanUp(); }", 1);
     // The native script waits for asynchronous directory creation. Our init
     // creates the workspace synchronously before returning.
     if !sending { result = result.replacen("Sleep( 1 );", "", 1); }
@@ -43,78 +43,29 @@ fn replace_function(text: &mut String, name: &str, next: &str, body: &str) {
             .expect("verified next function");
     text.replace_range(start..end, body);
 }
-pub(super) fn request(source: &str) -> Cow<'_, str> {
-    if !matches_source(
-        source,
-        (
-            84135,
-            [
-                35, 235, 39, 203, 36, 31, 166, 79, 49, 68, 142, 253, 238, 155, 13, 234, 121, 116,
-                118, 233, 30, 207, 109, 67, 184, 141, 49, 231, 69, 161, 157, 20,
-            ],
-        ),
-    ) {
+/// The 16-bit packer was retired, leaving the format selector disabled.
+/// Only restore this control in its original, commented-out block. All data
+/// operations, including creation and joining of a job, run the stored KS.
+pub(crate) fn settings(source: &str) -> Cow<'_, str> {
+    let mut starts = source.match_indices("/*stComp");
+    let Some((start, _)) = starts.next() else { return Cow::Borrowed(source); };
+    if starts.next().is_some() { return Cow::Borrowed(source); }
+    let Some((body, _)) = source[start..].split_once("*/") else {
+        return Cow::Borrowed(source);
+    };
+    let disabled = &source[start..start + body.len() + 2];
+    let canonical = disabled.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+    if !matches_source(&canonical, (417, [125, 154, 106, 78, 228, 201, 128, 123, 63, 240, 105, 219, 58, 98, 154, 240, 236, 208, 69, 223, 23, 241, 200, 194, 213, 131, 129, 99, 2, 160, 138, 222])) {
         return Cow::Borrowed(source);
     }
-    let mut result = source.to_owned();
-    // Restore the stock per-court archive choice. The old form commented it
-    // out when Windows stopped launching its 16-bit Packer executable.
-    if let Some(start) = result.find("\t\t/*stComp") {
-        if let Some(end) = result[start..].find("stComp );*/") {
-            let end = start + end + "stComp );*/".len();
-            result.replace_range(start..end,r#"var selectedArx=g_this[NM_ARX+this.position];
+    Cow::Owned(source.replacen(disabled, r#"var selectedArx=g_this[NM_ARX+this.position];
             if(selectedArx==null) selectedArx=this.arx;
             {/<tr><td>Формат пакета:</td><td><select name=" %(NM_ARX+this.position) ">
             <option value="7za" %(selectedArx!='packer'?'selected':'') >7z</option>
             <option value="packer" %(selectedArx=='packer'?'selected':'') >pkg (старый формат)</option>
-            </select></td></tr>/}"#);
-        }
-    }
-    for marker in [
-        "function pagemodeSaveSettings () {#",
-        "function pagemodeAutosendSave () {#",
-        "function pagemodeSaveActs () {#",
-        "function pagemodeDeleteDocs() {#",
-        "function pagemodeDeleteEqual () {#",
-    ] {
-        if result.contains(marker) {
-            result = result.replacen(
-                marker,
-                &format!("{marker}\n__codex_ExchangeBeginWrite();"),
-                1,
-            );
-        }
-    }
-    // A manual transfer belongs to its HTTP request and heavy executor. Keep
-    // the native exchanger and response, without waiting on the owner At loop.
-    replace_function(
-        &mut result,
-        "pagemodePostJob(",
-        "pagemodeDeleteDocs()",
-        r#"function pagemodePostJob(nPagemode, oArgs, oJobnames) {#
-        __codex_ExchangeBeginWrite();
-        sd_logHeader(oJobnames.eng);
-        CHaSE_Page.outputBeginHtml(); CHaSE_Page.outputWaitPage();
-        var sending=nPagemode==PAGEMODE_JOB_SEND_MAIL;
-        if (!sending && nPagemode!=PAGEMODE_JOB_GET_MAIL) throw 'Unknown exchange operation';
-        var settings=mail_getSettings();
-        var exchanger=sd_createExchanger(settings,sending?SEND_DOCS_SWAP_PATH_SEND:SEND_DOCS_SWAP_PATH_GET,mp_printToLog,SEND_LOG_NAME);
-        __codex_ExchangeInit(exchanger,sending ? oArgs[NM_SELECT] : null);
-        var result;
-        try {
-            if (sending) {
-                var upward;
-                try { upward=sd_getSendUpFlag(Request.PathObject.WorkJud,parseInt(oArgs[NM_SELECT],10)); } catch (...) { upward=null; }
-                result=exchanger.send((''+oArgs[NM_OIDS]).split(';'),oArgs[NM_SELECT],upward);
-            } else result=exchanger.get();
-        } finally { exchanger.cleanUp(); }
-        CHaSE_Page.outputJumpToMode(PAGEMODE_DEFAULT,result);
-        CHaSE_Page.outputEndHtml(); sd_logFooter(oJobnames.eng);
-    }#
-"#,
-    );
-    Cow::Owned(result)
+            </select></td></tr>/}"#, 1))
 }
+
 pub(super) fn library(source: &str) -> Option<String> {
     if !matches_source(
         source,
@@ -196,24 +147,8 @@ pub(super) fn library(source: &str) -> Option<String> {
         "sd_CExchanger_cleanUp (",
         "function sd_CExchanger_init() { __codex_ExchangeInit(this); }\n",
     );
-    replace_function(
-        &mut result,
-        "sd_CExchanger_cleanUp (",
-        "sd_CExchanger_send (",
-        "function sd_CExchanger_cleanUp() { __codex_ExchangeCleanup(); }\n",
-    );
-    replace_function(
-        &mut result,
-        "sd_CExchanger_pack (",
-        "sd_CExchanger_callback (",
-        "function sd_CExchanger_pack(oid) { __codex_ExchangePack(oid,this.arxExtension); }\n",
-    );
-    replace_function(
-        &mut result,
-        "sd_CExchanger_checkPackerPresence (",
-        "sd_CExchanger_cleanUpSwapDir (",
-        "function sd_CExchanger_checkPackerPresence() { return true; }\n",
-    );
+    // The stored cleanUp method releases both local codecs with
+    // Unlink and closes its private workspace with RmDir.
     result = result.replace(
         "/*this.getCourtArx ( _sCourt ) == 'packer' ? this.packer :*/ this.zip",
         "this.getCourtArx(_sCourt)=='packer'?this.packer:this.zip",
@@ -222,31 +157,17 @@ pub(super) fn library(source: &str) -> Option<String> {
         "/*this.getCourtArx ( _sCourt ) == 'packer' ? this.packerExt :*/ this.zipExt",
         "this.getCourtArx(_sCourt)=='packer'?this.packerExt:this.zipExt",
     );
-    result = result.replace(
+    // The delivery loop must include split archives. The later list call
+    // in the stock packer counts complete files, not their individual parts.
+    result = result.replacen(
         "dir.list( '*' + this.arxExtension, 1, true )",
         "dir.list('*'+this.arxExtension+'*',1,true)",
+        1,
     );
-    let start = result
-        .find("function sd_CExchanger_processArchive ")
-        .unwrap();
-    let end = start
-        + result[start..]
-            .find("var dir = new File(this.path);")
-            .unwrap();
-    result.replace_range(start..end,"function sd_CExchanger_processArchive(sArchiveFileName, ascRtn, ascOids) {\nvar sFullPath=this.fullPath;\n__codex_ExchangeUnpack(sArchiveFileName);\n");
-    let start = result.find("function sd_CFileExchanger_deliver(").unwrap();
-    let end = start
-        + result[start..]
-            .find("function sd_CFileExchanger_get()")
-            .unwrap();
-    let body = result[start..end].to_owned();
-    let fixed=body.replace("mp_copyFile( this.fullPath + '\\' + sFilename, sCourtFolder + '\\' +sArchName, true /*overwrite*/)","__codex_ExchangeDeliver(this.fullPath + '/' + sFilename, sCourtFolder + '/' + sArchName)");
-    assert_ne!(body, fixed, "verified file delivery");
-    result.replace_range(start..end, &fixed);
     // An import error must reach the caller before it removes the inbox
     // package. A deliberately skipped existing case still returns false.
     let start = result
-        .find("function sd_CExchanger_processArchive(")
+        .find("function sd_CExchanger_processArchive (")
         .unwrap();
     let end = start
         + result[start..]
@@ -254,6 +175,7 @@ pub(super) fn library(source: &str) -> Option<String> {
             .unwrap();
     let body = result[start..end].to_owned();
     let fixed = body
+        .replace("ascRtn.processed = false;   \n\t\treturn ascRtn;", "ascRtn.processed = false;\n\t\tthrow;")
         .replace("catch ( ... ) {}", "catch (...) { throw; }")
         .replace("ascRtn.nPassed++;   \n\t\t}", "throw;\n\t\t}")
         .replace(

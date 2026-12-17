@@ -10,6 +10,10 @@ mod system_settings;
 pub(crate) mod kod_restore;
 #[path = "basis_picker.rs"]
 mod basis_picker;
+#[path = "registry_html.rs"]
+mod registry_html;
+#[path = "registry_group.rs"]
+mod registry_group;
 #[derive(Debug)]
 pub struct VmError(pub String);
 
@@ -72,7 +76,7 @@ fn create_runtime_mode<'a>(
     let schema = engine.schema_for_dir(&dir).map_err(VmError)?;
     let host = crate::db::context::Contexts::new(engine.clone(), &dir).map_err(VmError)?;
     let mut runtime = ks::runtime::Runtime::new(&dir.path)
-        .with_schema(&schema)
+        .with_schema(schema)
         .with_directory_properties(&dir.properties)
         .with_data_root(&root.to_string_lossy())
         .with_database_host(host)
@@ -240,6 +244,9 @@ impl Sessions {
         let cascade=if (dir.path.trim_end_matches('/')=="/20a" && object.eq_ignore_ascii_case("DeleteObject")
             && request.method=="POST" && request.user.is_some() && !crate::server::deletion_preview(request))
             || kod_restore::classic_save(request)
+            || (dir.path.trim_end_matches('/') == "/20a" && object == "mgmt"
+                && request.method == "POST" && request.user.is_some()
+                && request.form.iter().any(|(name, _)| name.eq_ignore_ascii_case("sdir")))
             || (dir.path.trim_end_matches('/') == "/20a" && object == "processingEletters"
                 && request.method == "POST" && request.user.is_some() && !request.uploads.is_empty()) {
             let root=engine.volumes.first().and_then(|v|v.path.parent()).ok_or_else(||VmError("Data root missing".into()))?;
@@ -270,6 +277,28 @@ impl Sessions {
                 return Ok((encoding_rs::WINDOWS_1251.encode(message).0.into_owned(), code,
                     vec![("Content-Type".into(), "text/plain; charset=windows-1251".into())]));
             }
+            if dir.path.trim_end_matches('/') == "/20a" && object.eq_ignore_ascii_case("regGroupRegistry") {
+                let runtime = self.runtimes.get_mut(&dir.path).unwrap();
+                if let Some(reply) =
+                    registry_group::guard(&engine, request, runtime).map_err(VmError)?
+                {
+                    return Ok(reply);
+                }
+            }
+            // Only the authenticated administrator's explicit settings submit
+            // may update the shared options. The KS script owns their format.
+            if dir.path.trim_end_matches('/') == "/20a"
+                && object == "reestr_bankrot"
+                && crate::server::registry_settings_save(request)
+            {
+                if let Some(reply) = distribution::guard_child(&engine, request).map_err(VmError)? {
+                    return Ok(reply);
+                }
+                self.runtimes
+                    .get_mut(&dir.path)
+                    .unwrap()
+                    .allow_document_writes(true);
+            }
             let settings_file = if dir.path.trim_end_matches('/') == "/20a"
                 && object == "RaspredSettingsBlockedInnForJudges" {
                 if let Some(reply) = distribution::guard_child(&engine, request).map_err(VmError)? { return Ok(reply); }
@@ -295,7 +324,7 @@ impl Sessions {
                         return Ok(reply);
                     }
                 }
-                runtime.allow_distribution_writes(request.method == "POST");
+                runtime.allow_document_writes(request.method == "POST");
                 if object == "raspred_settings" {
                     if let Some(reply) =
                         distribution::guard_compiled(&engine, runtime, request).map_err(VmError)?
@@ -313,7 +342,7 @@ impl Sessions {
                 self.runtimes
                     .get_mut(&dir.path)
                     .unwrap()
-                    .allow_distribution_writes(request.user.is_some());
+                    .allow_document_writes(request.user.is_some());
             }
             if (object.eq_ignore_ascii_case("reportForPostServices")
                 // The stock range page emits free, locked and expired ranges
@@ -357,6 +386,7 @@ impl Sessions {
                 .map_err(VmError)?;
             if code < 400 {
                 self.runtimes[&dir.path].verify_letter_attachment(request).map_err(VmError)?;
+                self.runtimes[&dir.path].verify_package().map_err(VmError)?;
             }
             if let Some(guard) = settings_file {
                 if code < 400 { guard.commit().map_err(VmError)?; }
@@ -390,6 +420,14 @@ impl Sessions {
                 monitor.ks_error(*id, &request.target, &e.0, &diagnostic);
             } else {
                 crate::runtime_logs::error_detail("KS", &format!("url={} error={}", crate::runtime_logs::diagnostic_url(&request.target), e.0), &diagnostic);
+            }
+            if dir.path.trim_end_matches('/') == "/20a" && matches!(request.method.as_str(), "GET" | "HEAD") {
+                if let Some(html) = registry_html::missing_definition(&request.target, object, &e.0) {
+                    result = Ok((html.into_bytes(), 404, vec![
+                        ("Content-Type".into(), "text/html; charset=utf-8".into()),
+                        ("Cache-Control".into(), "no-store".into()),
+                    ]));
+                }
             }
         }
         self.runtimes.get_mut(&dir.path).unwrap().end_request();
@@ -516,44 +554,20 @@ impl Sessions {
         let runtime = self.runtimes.get_mut(&dir.path).unwrap();
         // Work size is determined by the connected court database. Ordinary
         // requests, cascades and reports have no instruction-count quota.
+        runtime.prepare_archive_entry(record).map_err(VmError)?;
+        let exchange_settings = object.eq_ignore_ascii_case("senddocs") && runtime.request_mode_is("3");
         let receipt_ids = object.eq_ignore_ascii_case("processingEletters")
             && runtime.request_mode_is("getReceivedDocsIds");
         let ast = runtime.record_program(record, 3, &format!("{}/{}", dir.mapped_to, object), |source| {
+            if exchange_settings {
+                return ks::source_compat::exchange_settings(source).into_owned();
+            }
             if receipt_ids {
                 if let Some(adapted) = ks::source_compat::received_ids(source) {
                     return adapted;
                 }
             }
-            let mut source = ks::source_compat::request_source(object, source).into_owned();
-            if object == "classifforispr" {
-                // The SQL generated by linked search can contain literal line
-                // breaks. Its hash key is embedded in a JS string by legacy KS.
-                // Base64 is a stable, JS-safe representation of that same key.
-                source = regex::Regex::new(r"var sIdRequest\s*=.*?;").unwrap()
-                    .replace(&source, "var sIdRequest = ToBase64(requesttext ? requesttext : area + attr + nattr + context);")
-                    .into_owned();
-            }
-            if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") && object == "bar" {
-                source = source.replace("<A HREF=\" %pPath() title\"", "<A HREF=\" %pPath() status\" TARGET=\"target\">СОСТОЯНИЕ</A><BR>\n<A HREF=\" %pPath() title\"");
-            }
-            // The legacy version is retained for KS feature detection. System information
-            // must identify this executable, not the emulated 32-bit API version.
-            if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") && object == "title" {
-                source = source.replace("Application.Version", "Application.RuntimeVersion");
-                source = source
-                    .replacen(
-                        "</B></FONT><BR><BR>",
-                        r#"</B></FONT><BR><A HREF="https://github.com/Hannabiann/codex-AIs" TARGET="_blank" REL="noopener noreferrer">codex-AIs на GitHub</A><BR><BR>"#,
-                        1,
-                    )
-                    .replace(
-                        "var localHost = new INetAddr();",
-                        "var localHost = [Application.RuntimeListenAddress];",
-                    )
-                    .replace("IP-адрес:", "Адрес HTTP-сервера:")
-                    .replace("pPath() cookies", "pPath() status");
-            }
-            source
+            ks::source_compat::request_source(object, source).into_owned()
         }).map_err(VmError)?.ok_or_else(|| VmError(format!("{object}: executable attribute missing")))?;
         let rendered = runtime.render(&ast);
         // Failed reports must not leak their timings into the next request.
@@ -565,13 +579,23 @@ impl Sessions {
                 runtime.instruction_count()
             );
         }
-        if let Some(bytes) = runtime.take_binary_output() {
-            return Ok(bytes);
-        }
+        let html = if let Some(bytes) = runtime.take_binary_output() {
+            if !bytes.trim_ascii_start().starts_with(b"<") {
+                return Ok(bytes);
+            }
+            let (_, headers) = runtime.response_headers(false).map_err(VmError)?;
+            let Some(page) = registry_html::streamed_form(&bytes, &headers) else {
+                return Ok(bytes);
+            };
+            page
+        } else {
+            html
+        };
         if html.is_empty() {
             return Ok(Vec::new());
         }
         let html = crate::classifier_html::adapt(html, object);
+        let html = registry_html::adapt(html);
         let html = if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") { crate::runtime_logs::admin_html(html, object) } else { html };
         let (bytes, _, bad) = encoding_rs::WINDOWS_1251.encode(&html);
         if bad {

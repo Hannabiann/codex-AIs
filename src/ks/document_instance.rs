@@ -3,11 +3,12 @@ use super::*;
 
 pub(super) fn builtin(key: &str) -> bool {
     matches!(key, "NumDoc" | "Area" | "AreaName" | "Name" | "Base" | "Volume" | "Ver" | "Locked"
+        | "Fields" | "UpdateFlag" | "ThereIsFontAttrs" | "inOperUpd" | "Repair"
         | "Attr" | "Next" | "NewField" | "DeleteField" | "Compile" | "Execute" | "TestRead"
         | "Lock" | "Unlock" | "Write" | "Delete" | "SaveTo" | "TextLength")
 }
 pub(super) fn method(key: &str) -> bool {
-    matches!(key, "Attr" | "Next" | "NewField" | "DeleteField" | "Compile" | "Execute" | "TestRead"
+    matches!(key, "Fields" | "ThereIsFontAttrs" | "inOperUpd" | "Repair" | "Attr" | "Next" | "NewField" | "DeleteField" | "Compile" | "Execute" | "TestRead"
         | "Lock" | "Unlock" | "Write" | "Delete" | "SaveTo" | "TextLength")
 }
 pub(super) fn oid(value: &Value) -> Result<u32, Fault> {
@@ -53,6 +54,7 @@ impl Runtime<'_> {
         // Document must not inherit another handle's uncommitted fields.
         let mut draft = document_write::Draft::new(scope, Some(self.read_document(oid, scope)?));
         draft.properties = props.clone();
+        draft.set_updated(props.borrow().get("\0updated").is_some_and(Value::truth));
         let d = draft.handle();
         props.borrow_mut().insert("\0read_draft".into(), Value::EditDocument(d.clone()));
         Ok(d)

@@ -2,6 +2,62 @@
 use super::matches_source;
 use std::borrow::Cow;
 
+// Use the same multipart protocol as the stock file picker. Keep the
+// generated KS URL and the import callback in the stored form. Only the
+// identifier returned for this upload is submitted, never a client path.
+const PICK_ARCHIVE: &str = r#"
+var input = document.getElementById("filedir"),
+    button = document.getElementById("loadintodatabase"),
+    info = document.getElementById("loadinfo");
+if (button.disabled) return;
+function fail(message) {
+    input.disabled = button.disabled = false;
+    info.textContent = message;
+}
+function two(n) { return ("0" + n).slice(-2); }
+var file = input.files && input.files[0];
+if (!file || !file.size || file.name.toLowerCase().slice(-4) !== ".zip") {
+    fail("Выберите непустой ZIP-архив с файлами .kod.");
+    return;
+}
+input.disabled = button.disabled = true;
+info.textContent = "Загрузка архива…";
+var now = new Date(),
+    date = two(now.getDate()) + "." + two(now.getMonth() + 1) + "." + now.getFullYear(),
+    time = two(now.getHours()) + ":" + two(now.getMinutes()),
+    stamp = String(now.getTime()) + String(Math.floor(Math.random() * 1000000)),
+    token = (date + time).replace(/[.:]/g, "") + "_" + stamp;
+function uploadFailed() { fail("Не удалось загрузить архив. Запись в базу не начата."); }
+function completed(response) {
+    input.disabled = button.disabled = false;
+    if (!response.status) {
+        info.textContent = "Связь прервалась. Проверьте результат записи перед повтором.";
+        return;
+    }
+    new Ajax.Request("?savetempfile", {
+        parameters: {command: "deletetemp", unique: token}, method: "post"
+    });
+}
+try {
+    var data = new FormData(), xhr = new XMLHttpRequest();
+    data.append("datum", file);
+    data.append("length", stamp);
+    data.append("filenamechrome", Base64.encode(file.name, "windows-1251"));
+    data.append("time", date + " " + time);
+    xhr.open("POST", "?savetempfile");
+    xhr.onerror = xhr.onabort = uploadFailed;
+    xhr.onload = function() {
+        if (xhr.status !== 200 || xhr.responseText.trim() !== file.name + "?" + token) {
+            uploadFailed();
+            return;
+        }
+        info.textContent = "Запись объектов в базу…";
+        /*SUBMIT*/
+    };
+    xhr.send(data);
+} catch (e) { uploadFailed(); }
+"#;
+
 fn fragment<'a>(source: &'a str, marker: &str, size: usize, hash: [u8; 32]) -> Option<&'a str> {
     let start = source.find(marker)?;
     let text = source.get(start..start + size)?;
@@ -19,37 +75,56 @@ pub(super) fn adapt(source: &str) -> Cow<'_, str> {
             250, 228, 43, 174, 243, 36, 195, 113, 254, 215, 10, 194, 24,
         ],
     ) {
-        result = Cow::Owned(result.replacen(body, r#"
-            var groups = [sqlrDoc, sqlrFile, sqlrLetter, sqlrSide, sqlrStatCard, sqlrParticipant, sqlrAdress];
-            var objects = [];
-            for (var gi = 0; gi < groups.length; gi++) {
-                var docs = [];
-                var rows = groups[gi];
-                if (rows != null) while (rows.next()) docs[docs.length] = rows.getObject(1);
-                objects[objects.length] = docs;
+        // Run the original SQL cursors, createFile, writeAndSaveFile and
+        // Document.SaveTo. Only redirect the directory into a request-local
+        // ZIP and stop before the stored automatic mail operation.
+        // The receiving KS locates the extracted directory by stripping
+        // ".zip" from the archive name. Use one stem for all members and
+        // the published name, including the same millisecond timestamp.
+        if let (Some((_, create)), Some((_, pack))) = (
+            body.split_once("// создаем файл для записи"),
+            body.split_once("var sCommandLine"),
+        ) {
+            if let (Some((records, _)), Some((command, _))) = (
+                create.split_once("{/Выгрузка дела выполнена успешно."),
+                pack.split_once("}catch"),
+            ) {
+                let local = format!(
+                    "var sCurrDir = 'Upload/case-' + dCase.NumDoc + '-' + Math.floor((new Date()).getTime());\n\
+                     // создаем файл для записи{records}\n\
+                     var sArhDir = sCurrDir + '.zip';\n\
+                     var sCommandLine{command}\n\
+                     {{/Выгрузка дела выполнена успешно. Архив на сервере: <b> %sArhDir </b><br/>Архив сохранён локально./}}"
+                );
+                result = Cow::Owned(result.replacen(body, &local, 1));
             }
-            var archive = __codex_MgmtExport(dCase, objects[0], objects[1], objects[2], objects[3], objects[4], objects[5], objects[6]);
-            {/Выгрузка дела выполнена успешно. Архив на сервере: <b> %archive </b><br/>Архив сохранён локально./}
-"#, 1));
+        }
     }
+    // Revision 65069 calls $F("filekod"), but the input's id is "filedir".
+    // Reading the control by id alone would still send a browser fake path.
+    // Match both the handler and input, leaving other form versions alone.
     if let Some(body) = fragment(
         source,
-        "// разархивируем папку с файлами",
-        2427,
+        r#"$("loadintodatabase").observe"#,
+        606,
         [
-            171, 180, 128, 204, 133, 163, 145, 157, 168, 206, 203, 149, 243, 149, 178, 28, 1, 37,
-            153, 106, 20, 216, 164, 60, 204, 150, 143, 41, 242, 209, 157, 208,
+            85, 190, 68, 146, 23, 8, 195, 139, 198, 208, 197, 0, 10, 10, 117, 153, 192, 98, 199, 1,
+            200, 74, 36, 142, 125, 42, 215, 76, 107, 208, 73, 100,
         ],
     ) {
-        result = Cow::Owned(result.replacen(
-            body,
-            r#"
-            var result = __codex_MgmtImport(sdir, regdelo_getCurrentTempPath());
-            {/ %result /}
-            log.print(1, null, "Загрузка KOD-пакета завершена успешно");
-"#,
-            1,
-        ));
+        if let Some((_, request)) = body.split_once("new Ajax.Updater") {
+            if let Some((args, _)) = request.split_once("});") {
+                let original = format!("new Ajax.Updater{args}}});");
+                let submit = original
+                    .replace(r#"$F("filekod")"#, "token")
+                    .replace("onComplete: function(){}", "onComplete: completed");
+                let picker = PICK_ARCHIVE.replace("/*SUBMIT*/", &submit);
+                let fixed = body
+                    .replacen(&original, &picker, 1)
+                    .replace(r#"id="filedir""#, r#"id="filedir" accept=".zip""#);
+                result = Cow::Owned(result.replacen(body, &fixed, 1));
+            }
+        }
     }
     // TestRead validates complete records. The native partial-record recovery
     // and Repair/reindex algorithms are not implemented: do not report a repair.

@@ -76,10 +76,7 @@ pub(crate) fn classic_save(request: &RequestContext) -> bool {
 pub(crate) fn prepare_classic(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let record = crate::db::writer::kod::decode_file(bytes)?;
     let record = crate::db::writer::kod::prepare(&record)?;
-    let mut bytes = 123456789u32.to_le_bytes().to_vec();
-    bytes.extend(record.integer(1024).ok_or("KOD identity missing")?.to_le_bytes());
-    bytes.extend(crate::db::writer::encode_record(&record)?);
-    Ok(bytes)
+    crate::db::writer::kod::encode_file(&record)
 }
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -335,7 +332,7 @@ pub(crate) fn page(
             ));
         }
         let mut opts = String::from("<option value=''>Выберите том для записи</option>");
-        for volume in runtime.kod_volumes()? {
+        for volume in runtime.writable_volumes()? {
             opts.push_str(&format!(
                 "<option value='{}'>{} — {}</option>",
                 esc(&volume.name),

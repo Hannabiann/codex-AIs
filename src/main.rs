@@ -4,6 +4,7 @@ mod distribution_html;
 mod db;
 mod document;
 mod execution;
+mod file_identity;
 mod deletion_preview;
 mod http_form;
 mod ks;
@@ -34,8 +35,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{} {}", product::NAME, product::version());
         return Ok(());
     }
-    if matches!(command, "--help" | "-h") {
-        println!("codex-AIs [serve]\n  Start the HTTP server; no command is required.\n\nKS tools (no database writes):\n  compile-ks SOURCE OUTPUT [utf8|cp1251]\n  check-ks FILE [utf8|cp1251]\n  check-ks-code BYTECODE_FILE\n  audit-kod-code VOLUME_PATH\n\nRecovery:\n  recover DATA_ROOT");
+    if matches!(command, "--help" | "-h" | "help") {
+        println!(
+            "codex-AIs [serve]\n\
+             Start the HTTP server without arguments or use serve.\n\
+             KODEKS_DATA_DIR selects the data directory. KODEKS_TRACE=1 traces library loads.\n\n\
+             Inspection\n  inspect\n  diagnose [URL] (default /20a/)\n  inspect-schema VOLUME [AREA]\n  lookup-oid VOLUME OID\n  inspect-oid VOLUME OID\n\n\
+             KS tools\n  compile-ks SOURCE OUTPUT [utf8|cp1251]\n  check-ks FILE [utf8|cp1251]\n  run-ks FILE [utf8|cp1251]\n  check-ks-code BYTECODE_FILE\n  run-ks-code BYTECODE_FILE\n  audit-ks VOLUME\n  audit-ks-code VOLUME [EXPORT_DIRECTORY]\n  audit-kod-code VOLUME\n\n\
+             Export\n  export-kod VOLUME OID OUTPUT.kod (offline volume, new file only)\n  extract VOLUME OBJECT source|code OUTPUT\n  extract-oid VOLUME OID OUTPUT\n  preview-oid VOLUME OID OUTPUT.html\n  export-attr VOLUME OID ATTR_ID WIRE_TYPE raw|metadata|rtf OUTPUT\n\n\
+             Recovery\n  recover DATA_ROOT"
+        );
+        return Ok(());
+    }
+    if command == "export-kod" {
+        let [volume, id, output] = &args[2..] else {
+            return Err("usage: codex-AIs export-kod VOLUME_PATH OID OUTPUT.kod".into());
+        };
+        let oid = id.parse::<u32>()?;
+        let size = db::writer::kod::export_file(volume.as_ref(), oid, output.as_ref())?;
+        println!("Exported OID {oid}: {size} bytes");
         return Ok(());
     }
     if command == "recover" {
@@ -279,10 +297,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    if matches!(command, "--help" | "-h" | "help") {
-        println!("codex-AIs [serve|inspect|extract VOLUME OBJECT source|code OUTPUT]\nDefault: serve. KODEKS_DATA_DIR selects the data directory.\nDiagnostic: diagnose [URL] (default /20a/); KODEKS_TRACE=1 traces library loads\nInspection: audit-ks VOLUME_PATH | audit-ks-code VOLUME_PATH [EXPORT_DIRECTORY] | inspect-schema VOLUME_PATH [AREA]\nSource commands: check-ks FILE [utf8|cp1251] | run-ks FILE [utf8|cp1251]\nBytecode commands: check-ks-code FILE | run-ks-code FILE\nIndexed commands: lookup-oid VOLUME_PATH OID | extract-oid VOLUME OID OUTPUT\nDocument commands: preview-oid VOLUME_PATH OID OUTPUT.html | inspect-oid VOLUME_PATH OID | export-attr VOLUME_PATH OID ATTR_ID WIRE_TYPE raw|metadata|rtf OUTPUT");
-        return Ok(());
-    }
     if command == "preview-oid" {
         if args.len() != 5 {
             return Err("usage: preview-oid VOLUME_PATH OID OUTPUT.html".into());
@@ -366,7 +380,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let (mut checked,mut failed)=(0,0);
         for entry in entries.into_iter().filter(|e|e.block!=u32::MAX) {
             let Some(record)=db::read_file_oid(path,entry.oid).map_err(std::io::Error::other)? else {continue;};
-            if !db::writer::kod::executable(record.area){continue;}
+            if !db::writer::kod::has_programs(record.area){continue;}
             match db::writer::kod::prepare(&record){Ok(_)=>checked+=1,Err(error)=>{failed+=1;println!("OID {} area {}: {error}",entry.oid,record.area);}}
         }
         println!("KS KOD preparation: {checked} successful, {failed} failures; no writes");

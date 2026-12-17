@@ -3,13 +3,16 @@
 //! The native formatter uses a 12-byte buffer, including the terminator. A
 //! one-digit exponent leaves four significant digits. Decimal normalization
 //! uses a 192-bit binary exponential; decimal rounding alone disagrees at ties.
-//! Keep these operations local to presentation, without changing stored values
-//! or LongDouble arithmetic. Normalization factors depend only on the binary
+//! SQL projections reuse this fraction type and its normalization constants.
+//! Field values and report totals keep their existing storage. Factors depend on the binary
 //! exponent and are initialized once, rather than recalculated for every field.
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[path = "sql_long_double.rs"]
+pub(crate) mod binary;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fixed {
     // Unsigned magnitude, little-endian limbs, with 192 fractional bits.
     limbs: [u64; 4],
@@ -165,7 +168,7 @@ fn normalization(binary_exponent: i32) -> Normalization {
     })
 }
 
-pub(super) fn text(bytes: &[u8; 34]) -> Result<String, String> {
+fn unpack(bytes: &[u8; 34]) -> Result<(Fixed, i32), String> {
     let m: [u8; 25] = std::array::from_fn(|i| bytes[if i == 24 { i } else { i ^ 1 }]);
     let e: [u8; 7] = std::array::from_fn(|i| bytes[26 + if i == 6 { i } else { i ^ 1 }]);
     if !matches!(m[0], 0 | 255) || !matches!(e[0], 0 | 255) { return Err("invalid native LongDouble sign".into()); }
@@ -180,18 +183,29 @@ pub(super) fn text(bytes: &[u8; 34]) -> Result<String, String> {
         for v in &mut limbs[..3] {
             (*v, carry) = (!*v).overflowing_add(u64::from(carry));
         }
+        limbs[3] = u64::from(carry);
     }
-    let mut value = Fixed::signed(limbs, negative);
-    if value == Fixed::ZERO { return Ok("0".into()); }
+    Ok((Fixed::signed(limbs, negative), exponent as i32))
+}
+
+fn display_parts(mut value: Fixed, exponent: i32) -> (Fixed, i32) {
     let mut decimal_exponent = 0;
     if exponent != 0 {
-        let n = normalization(exponent as i32);
+        let n = normalization(exponent);
         value = value.shr(n.shift).mul(n.multiplier);
         decimal_exponent = n.exponent;
         // Native normalization's 0.1 comparator ends at a byte boundary.
         let threshold = Fixed::positive([0x9999999999999900, 0x9999999999999999, 0x1999999999999999, 0]);
         if value.magnitude_cmp(threshold).is_lt() { value = value.times(10); decimal_exponent -= 1; }
     }
+    (value, decimal_exponent)
+}
+
+pub(super) fn text(bytes: &[u8; 34]) -> Result<String, String> {
+    let (value, exponent) = unpack(bytes)?;
+    if value == Fixed::ZERO { return Ok("0".into()); }
+    let negative = value.negative;
+    let (value, decimal_exponent) = display_parts(value, exponent);
     let precision = 5 - decimal_exponent.unsigned_abs().to_string().len() as u32;
     let digits = (value.times(10i32.pow(precision + 1)).limbs[3] + 5) / 10;
     let mantissa = if digits == 10u64.pow(precision) { "1.".to_owned() } else {

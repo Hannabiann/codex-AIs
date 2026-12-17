@@ -5,17 +5,14 @@ use std::borrow::Cow;
 pub(crate) mod fingerprint;
 #[path = "source_mgmt.rs"]
 mod maintenance;
-#[path = "source_archive.rs"]
-mod archive;
 #[path = "source_exchange.rs"]
 mod exchange;
 #[path = "source_eletters.rs"]
 mod eletters;
 pub(crate) use eletters::received_ids;
+pub(crate) use exchange::settings as exchange_settings;
 #[path = "source_information.rs"]
 mod information;
-#[path = "source_sticker.rs"]
-mod sticker;
 
 fn matches_source(source: &str, expected: (usize, [u8; 32])) -> bool {
     source.len() == expected.0 && fingerprint::sha256(source.as_bytes()) == expected.1
@@ -48,13 +45,15 @@ const DELETE_OBJECT_ID: (usize, [u8; 32]) = (
     ],
 );
 
-const USER_REGISTRATION_ID: (usize, [u8; 32]) = (
-    104945,
-    [
-        68, 121, 250, 23, 13, 91, 230, 89, 128, 32, 7, 19, 87, 94, 74, 74, 123, 73, 230, 35, 82,
-        24, 47, 38, 167, 174, 236, 21, 18, 71, 173, 110,
-    ],
-);
+const USER_REGISTRATION_ID: (usize, [u8; 32]) = (2315, [
+    195, 98, 56, 33, 139, 241, 105, 93, 127, 75, 241, 220, 69, 234, 4, 240,
+    3, 26, 98, 244, 54, 42, 76, 87, 145, 245, 86, 122, 102, 21, 234, 93,
+]);
+
+const ORIGINAL_DOCUMENT_ID: (usize, [u8; 32]) = (1945, [
+    126, 227, 120, 58, 180, 172, 14, 70, 187, 171, 71, 37, 146, 161, 123, 211,
+    105, 110, 211, 13, 138, 175, 133, 191, 47, 7, 106, 168, 192, 96, 228, 102,
+]);
 
 // The stored registration script checks the application user area, but /users can
 // create a login in UserBase alone. Check both before any of the three writes.
@@ -82,14 +81,11 @@ const USERBASE_LOGIN_CHECK: &str = r#"
 "#;
 
 pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
-    if name.eq_ignore_ascii_case("sticker") { return sticker::adapt(source); }
     if name.eq_ignore_ascii_case("infSystem") { return information::adapt(source); }
-    if name.eq_ignore_ascii_case("senddocs") { return exchange::request(source); }
     if name.eq_ignore_ascii_case("~sendDocsAuto") || name.eq_ignore_ascii_case("~sendDocsAutoGet") {
         return exchange::automatic(name, source);
     }
     if name == "mgmt" { return maintenance::adapt(source); }
-    if name == "arx" { return archive::adapt(source); }
     if name == "ispravlenieForm" {
         // Keep the existing access check on the actual uploaded object's area,
         // not merely the area named by its POST. The import itself is stock KS.
@@ -103,36 +99,30 @@ pub fn request_source<'a>(name: &str, source: &'a str) -> Cow<'a, str> {
         }
         return Cow::Borrowed(source);
     }
-    if name == "createnewuser" && matches_source(source, USER_REGISTRATION_ID) {
-        return Cow::Owned(source.replacen(
-            "\tif (i_errLog == 1) {",
-            &format!("{USERBASE_LOGIN_CHECK}\tif (i_errLog == 1) {{"),
-            1,
-        ));
+    if name.eq_ignore_ascii_case("createnewuser") {
+        // The validation block is shared by forms with different layouts.
+        // A corrected form already has a different body and runs as stored.
+        if let Some(block) = verified_fragment(source,
+            "function processingUserData(i_action, oid_numdoc) {", USER_REGISTRATION_ID)
+        {
+            let at = "\tif (i_errLog == 1) {";
+            let fixed = block.replacen(at, &format!("{USERBASE_LOGIN_CHECK}{at}"), 1);
+            return Cow::Owned(source.replacen(block, &fixed, 1));
+        }
     }
-    // This getdoc source retains ordinal 12 from an older fixed projection;
-    // its current SELECT has OBJECT at position 9, before client attributes.
-    // Resolve by the explicit column name so variable Word fields cannot shift it.
-    if name.eq_ignore_ascii_case("getdoc")
-        && source.contains("var operator = 'SELECT \"Код исполнителя\",\"Код системы\",\"Идентификатор\",\"Год\",\"Редакция\",\"Работник\",\"Блокировка\",\"Последняя редакция\",OBJECT';")
-        && source.contains("var doc = result.getObject(12);") {
-        return Cow::Owned(source.replace("var doc = result.getObject(12);", "var doc = result.getObject('OBJECT');"));
-    }
-    // The preview uses a stable, batched reverse index and iterative DFS.
-    // The write branch retains the stored SQL and deletion handlers.
-    if name == "DeleteObject" && delete_preview_source(source) {
-        return Cow::Owned(source.replace(
-            "deleteDoc(nDoc, deleteobj, mShindler, 1);",
-            "var __codex_preview = __codex_DeletePreview(nDoc, deleteobj != '0', flong == 1, false);\n        if (__codex_preview != null) mShindler = __codex_preview;\n        else deleteDoc(nDoc, deleteobj, mShindler, 1);",
-        ).replacen("__codex_DeletePreview(nDoc, deleteobj != '0', flong == 1, false)",
-            "__codex_DeletePreview(nDoc, deleteobj != '0', flong == 1, true)", 1));
+    if name.eq_ignore_ascii_case("getdoc") {
+        // Only the old projection with OBJECT in position 9 has this
+        // stale ordinal. A different SELECT can legitimately use column 12.
+        if let Some(block) = verified_fragment(source,
+            "var operator = 'SELECT \"Код исполнителя\"", ORIGINAL_DOCUMENT_ID)
+        {
+            let fixed = block.replacen("var doc = result.getObject(12);",
+                "var doc = result.getObject('OBJECT');", 1);
+            return Cow::Owned(source.replacen(block, &fixed, 1));
+        }
     }
     Cow::Borrowed(source)
 }
-
-
-
-
 
 pub fn document_source(_oid: u32, attribute: u16, source: &str) -> Cow<'_, str> {
     if attribute == 3 {

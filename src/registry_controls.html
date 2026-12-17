@@ -1,0 +1,83 @@
+<script>
+(function () {
+    var form = document.getElementById('reestr');
+    var buttons = document.getElementById('registrybuttons');
+    if (!form || !buttons) return;
+    // Some getRes handlers redirect the form and rename two placeholders
+    // BEFORE validating the selection. A failed submission must not redirect
+    // the next "Change filter" to the final table.
+    var change = window.jsChangeFilter;
+    var action = form.getAttribute('action');
+    var first = form.elements.namedItem('fake');
+    var second = form.elements.namedItem('fake2');
+    var placeholders = action && first && second &&
+        first.type === 'hidden' && second.type === 'hidden' &&
+        first.name === 'fake' && second.name === 'fake2';
+    var firstValue = first && first.value, secondValue = second && second.value;
+    // Other templates already supply the final flag on initial render.
+    var marker = form.elements.namedItem('freestr');
+    var omit = marker && marker.type === 'hidden' && marker.value === '1' && !marker.disabled;
+    if ((omit || placeholders) && typeof change === 'function') {
+        window.jsChangeFilter = function () {
+            var moved = placeholders && first.name === 'freestr' && second.name === 'bfchfltr';
+            if (action && (omit || moved)) form.setAttribute('action', action);
+            if (moved) {
+                first.name = 'fake';
+                first.value = firstValue;
+                second.name = 'fake2';
+                second.value = secondValue;
+            }
+            if (omit) marker.disabled = true;
+            try {
+                return change.apply(this, arguments);
+            } finally {
+                if (omit) marker.disabled = false;
+            }
+        };
+    }
+    // With no rows the legacy handlers dereference a missing checkbox list.
+    // Leave the filter, print and navigation controls alone.
+    var toggle = buttons.querySelector('input[name="cbtag"], input#cbtag');
+    var noChoices = toggle && !form.querySelector('input[type="checkbox"]');
+    if (noChoices) {
+        toggle.disabled = true;
+        toggle.title = 'Нет строк для выбора';
+        var commands = buttons.querySelectorAll('input[type="button"][onclick]');
+        for (var j = 0; j < commands.length; j++) {
+            if (/^\s*getRes\s*\(\s*\)\s*;?\s*$/.test(commands[j].getAttribute('onclick'))) {
+                commands[j].disabled = true;
+                commands[j].title = toggle.title;
+            }
+        }
+    }
+    // A result may contain only the hidden values for returning to the filter.
+    var page = form.querySelector('.registrypage');
+    if (page && !page.querySelector('tr, .EmptyResult') &&
+        (noChoices || page.querySelector('table') ||
+         (!page.textContent.trim() && !page.querySelector(':not(input[type="hidden"])')))) {
+        var hint = document.createElement('p');
+        hint.className = 'EmptyResult';
+        hint.setAttribute('role', 'status');
+        hint.textContent = 'По заданным условиям в реестре нет строк.';
+        page.appendChild(hint);
+    }
+    // Older forms looked up named inputs as IDs. Limit that behavior to
+    // literal references in the form scripts and unambiguous controls.
+    var lookup = /\bdocument\.getElementById\s*\(\s*(['"])([A-Za-z_][\w.-]*)\1\s*\)/g;
+    for (var i = 0; i < document.scripts.length; i++) {
+        var source = document.scripts[i].text, match;
+        while ((match = lookup.exec(source))) {
+            var name = match[2];
+            if (document.getElementById(name)) continue;
+            var matches = document.getElementsByName(name);
+            if (matches.length !== 1) continue;
+            var input = matches[0];
+            if (input.tagName !== 'INPUT' || input.id) continue;
+            if ((input.type === 'button' && buttons.contains(input)) ||
+                (input.type === 'hidden' && form.contains(input))) {
+                input.id = name;
+            }
+        }
+    }
+})();
+</script>

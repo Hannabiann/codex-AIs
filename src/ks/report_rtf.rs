@@ -77,6 +77,10 @@ fn escape(out: &mut String, s: &str) {
             }
             '\n' => out.push_str("\\line "),
             '\t' => out.push_str("\\tab "),
+            // KodeksFormatRTFWriter uses the two ASCII marks as directional
+            // quotes. The space delimits the RTF word and is not displayed.
+            '`' => out.push_str("\\lquote "),
+            '\'' => out.push_str("\\rquote "),
             '\r' | '\0' | '\u{1}' => {}
             ' '..='~' => out.push(c),
             _ => {

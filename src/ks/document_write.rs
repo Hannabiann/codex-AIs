@@ -22,6 +22,9 @@ fn lock_has_owner(doc: &Edit) -> bool {
 }
 
 impl Runtime<'_> {
+    pub(super) fn has_document_locks(&self, scope: u32) -> bool {
+        self.document_edits.borrow().iter().any(|(&(db, _), doc)| db == scope && lock_has_owner(doc))
+    }
     /// Reap abandoned locks only on contention. A KS function can return
     /// without Unlock, leaving no live reference to its local Document.
     /// Discard its draft without ever publishing uncommitted changes.
@@ -43,10 +46,17 @@ type Streams = HashMap<usize, std::sync::Arc<crate::ks::shared_cell::Cell<super:
 #[derive(Debug)]
 pub(super) struct DraftState {
     pub epoch: std::sync::Arc<()>,
+    updated: bool,
     streams: Streams,
+    // Timestamp fields in a live KS document retain milliseconds. The
+    // stream / DB4 representation stores only hundredths of a second.
+    timestamps: HashMap<usize, crate::ks::date::Date>,
     retired: HashMap<usize,(std::sync::Weak<()>,Box<DraftState>)>,
     pub imported: bool,
-    test_read_failed: bool,
+    pub(super) test_read_failed: bool,
+    // Only ReadFromRTF creates this initial text field. Native SaveTo
+    // inserts word boundaries without changing the in-memory stream.
+    rtf_padding: Option<crate::db::writer::rtf_import::Padding>,
     pub scope: u32,
     pub oid: u32,
     pub area: u16,
@@ -106,15 +116,30 @@ impl DraftCell {
 }
 pub(super) fn same(a:&Edit,b:&Edit)->bool { std::sync::Arc::ptr_eq(&a.state,&b.state) }
 impl Draft {
+    pub(super) fn rtf(input: &[u8]) -> Result<Self, Fault> {
+        let content = crate::db::writer::rtf_import::read_document(input)
+            .map_err(|e| Fault::api(650, e))?;
+        let mut doc = Draft::new(0, None);
+        doc.area = 0;
+        if let Some((value, padding)) = content {
+            doc.fields.push(Some(Field { id: 4, wire_type: 4, value }));
+            doc.updated = true;
+            doc.rtf_padding = padding;
+        }
+        Ok(doc)
+    }
     pub(super) fn new(scope: u32, record: Option<Record>) -> Self {
         Self {
             properties: Rc::new(RefCell::new(HashMap::new())),
             state: DraftState {
             epoch: std::sync::Arc::new(()),
             streams: HashMap::new(),
+            timestamps: HashMap::new(),
+            updated: false,
             retired: HashMap::new(),
             imported: false,
             test_read_failed: false,
+            rtf_padding: None,
             scope,
             oid: record.as_ref().and_then(|r| r.integer(1024)).unwrap_or(0),
             area: record.as_ref().map_or(u16::MAX, |r| r.area),
@@ -134,6 +159,44 @@ impl Draft {
     pub fn handle(self)->Edit { Rc::new(DraftCell { properties:self.properties, state:std::sync::Arc::new(crate::ks::shared_cell::Cell::new(self.state)) }) }
 }
 impl DraftState {
+    pub(super) fn slots(&self) -> impl Iterator<Item = (u16, u16, usize)> + '_ {
+        self.fields.iter().enumerate().filter_map(|(index, field)| {
+            field.as_ref().map(|f| (f.wire_type, f.id, index))
+        })
+    }
+    pub(super) fn set_identity_link(&mut self, oid: u32) {
+        let slot = self.fields.iter().position(|slot| slot.as_ref().is_some_and(|f| f.id == 1024 && f.wire_type == 5));
+        if let Some(index) = slot {
+            if self.fields[index].as_ref().is_some_and(|f| f.value == Data::Integer(oid)) {return;}
+            self.fields[index] = None;
+        } else if oid == 0 {
+            return;
+        }
+        if oid != 0 {
+            self.fields.push(Some(Field { id: 1024, wire_type: 5, value: Data::Integer(oid) }));
+        }
+        self.updated = true;
+    }
+    pub(super) fn is_updated(&self) -> bool {
+        self.updated || self.streams.values().any(|s| s.borrow().changed)
+    }
+    pub(super) fn set_updated(&mut self, value: bool) {
+        self.updated = value;
+        if !value {
+            for stream in self.streams.values() { stream.borrow_mut().changed = false; }
+        }
+    }
+    fn snapshot_record(&self) -> Result<Record,Fault> {
+        let mut result = self.record();
+        if let Some(padding) = &self.rtf_padding {
+            if !self.streams.contains_key(&0) && self.field(0).is_ok() {
+                let text = std::sync::Arc::make_mut(&mut result.fields).iter_mut()
+                    .find(|f| f.id == 4 && f.wire_type == 4).ok_or("RTF field missing")?;
+                padding.apply(&mut text.value)?;
+            }
+        }
+        Ok(result)
+    }
     fn record(&self) -> Record {
         let mut record = Record {
             area: self.area,
@@ -244,7 +307,7 @@ fn integer(v: &Value, max: u32) -> Result<u32, Fault> {
     }
     Ok(n as u32)
 }
-fn scalar(kind: u16, value: &Value) -> Result<Data, Fault> {
+fn scalar(kind: u16, value: &Value, timestamp: &mut Option<crate::ks::date::Date>) -> Result<Data, Fault> {
     Ok(match kind {
         2 | 3 => Data::String(
             encoding_rs::WINDOWS_1251
@@ -253,13 +316,18 @@ fn scalar(kind: u16, value: &Value) -> Result<Data, Fault> {
                 .into_owned(),
         ),
         5 => {
-            // KS uses signed sentinels such as -1 for an unset specialization.
-            // DB4 stores their two's-complement representation in a DWORD.
-            let n = value.number()?;
-            if !n.is_finite() || n.fract() != 0.0 || n < i32::MIN as f64 || n > u32::MAX as f64 {
-                return Err("invalid document integer".into());
+            // Links accept the integer variant (including the signed
+            // sentinel -1) or a document. Even a real 1.0 is not a link.
+            if let Some((_, oid)) = value.document_identity() {
+                Data::Integer(oid)
+            } else if let Value::Number(super::Number::Integer(n)) = value {
+                if !(i32::MIN as i64..=u32::MAX as i64).contains(n) {
+                    return Err(Fault::api(7002, ""));
+                }
+                Data::Integer(*n as u32)
+            } else {
+                return Err(Fault::api(7002, ""));
             }
-            Data::Integer(n as i64 as u32)
         }
         13 => Data::Decimal(match value {
             Value::Decimal(d) => d.to_native(),
@@ -267,8 +335,10 @@ fn scalar(kind: u16, value: &Value) -> Result<Data, Fault> {
         }),
         1 | 12 => {
             let date = match value {
-                Value::Date(d) => d.borrow().clone(),
+                Value::Date(d) => d.borrow(),
                 Value::Number(n) => crate::ks::date::Date::from_number(n.as_f64())?,
+                v if kind == 12 => crate::ks::date::Date::from_script_text(&v.text())
+                    .map_err(|code| Fault::api(code, ""))?,
                 v => {
                     // A conversion failure in NewField/Value is catchable
                     // by KS. Keep the date formats accepted by DB import.
@@ -291,6 +361,7 @@ fn scalar(kind: u16, value: &Value) -> Result<Data, Fault> {
                 let y = (p[0] as i16).to_le_bytes();
                 Data::Date([y[0], y[1], (p[1] + 1) as u8, p[2] as u8])
             } else {
+                *timestamp = Some(date);
                 let y = (p[0] as u16).to_be_bytes();
                 Data::Timestamp([
                     y[0],
@@ -358,8 +429,8 @@ impl Runtime<'_> {
             "NumDoc" => Value::numeric(d.oid as f64),
             "Area" => Value::numeric(d.area as f64),
             "Locked" => Value::Bool(d.locked),
-            "Ver" if d.oid == 0 => Value::integer(0),
-            "Volume" if d.write_volume.is_some() => Value::Volume(d.scope, d.write_volume.clone().unwrap()),
+            "Ver" if d.oid == 0 || d.imported => Value::integer(0),
+            "Volume" if d.write_volume.is_some() => Value::Volume(d.scope, d.write_volume.clone().unwrap().handle()),
             "Volume" if d.imported => Value::Null,
             "Volume" if d.oid == 0 && !d.test_read_failed => Value::Null,
             "Name" => d
@@ -367,10 +438,10 @@ impl Runtime<'_> {
                 .string(1)
                 .map(|b| Value::String(crate::db::decode(b).into()))
                 .unwrap_or(Value::Null),
-            "Base" => return self.database_for(d.scope),
+            "Base" => return self.document_base(d.scope),
             "Volume" if d.test_read_failed => {
                 self.dbhost.as_ref().ok_or("Document reader missing")?.borrow().volumes(d.scope)?
-                    .into_iter().next().map(|v|Value::Volume(d.scope,v)).unwrap_or(Value::Null)
+                    .into_iter().next().map(|v|Value::Volume(d.scope,v.handle())).unwrap_or(Value::Null)
             }
             "AreaName" => {
                 let s = self.member(self.database_for(d.scope)?, "Struct".into())?;
@@ -379,7 +450,8 @@ impl Runtime<'_> {
             }
             "Lock" | "Unlock" | "Write" | "NewField" | "DeleteField" | "Attr" | "Next"
             | "Compile" | "Execute" | "TestRead" => Value::EditMethod(doc.clone(), key),
-            "Delete" | "SaveTo" | "TextLength" if d.oid != 0 =>
+            "SaveTo" | "TextLength" => Value::EditMethod(doc.clone(), key),
+            "Delete" if d.oid != 0 =>
                 Value::DocumentMethod(d.oid, d.scope, key, d.properties.clone()),
             _ if d.oid != 0 && !d.imported => {
                 let (oid, scope) = (d.oid, d.scope);
@@ -402,8 +474,7 @@ impl Runtime<'_> {
             if d.locked { return Err(Fault::api(610, "Document is locked")); }
             d.oid = super::document_instance::oid(&value)?;
             let oid = d.oid;
-            for field in &mut d.fields { if field.as_ref().is_some_and(|f| f.id == 1024) { *field = None; } }
-            d.fields.push(Some(Field { id: 1024, wire_type: 5, value: Data::Integer(oid) }));
+            d.set_identity_link(oid);
             return Ok(());
         }
         if d.oid != 0 || d.locked { return Err("A stored document's area cannot be changed".into()); }
@@ -455,7 +526,12 @@ impl Runtime<'_> {
                 let p=date.borrow().parts();if !(1980..=2107).contains(&p[0]) {return Err("FileDate outside DOS timestamp range".into());}
                 metadata.timestamp=((p[0]-1980) as u32)<<25 | ((p[1]+1) as u32)<<21 | (p[2] as u32)<<16 | (p[3] as u32)<<11 | (p[4] as u32)<<5 | (p[5] as u32/2);
             }
-            *kind=Some(0);*file=Some(metadata);return Ok(());
+            if *kind != Some(0) || file.as_ref() != Some(&metadata) {
+                *kind = Some(0);
+                *file = Some(metadata);
+                doc.updated = true;
+            }
+            return Ok(());
         }
         if !matches!(key, "Value" | "Link") {
             return Err(format!("Unsupported writable field property {key}").into());
@@ -468,19 +544,32 @@ impl Runtime<'_> {
             return Err("Document identity is immutable".into());
         }
         let kind = old.wire_type;
+        if key == "Link" && kind != 5 {
+            return Err(Fault::api(7010, "Unknown method"));
+        }
         let scope = d.scope;
         drop(held);
-        let data = scalar(kind, &value)?;
+        let mut timestamp = None;
+        let data = scalar(kind, &value, &mut timestamp)?;
         let annotation = self.writable_annotation(&data, scope)?;
         let mut held = field.doc.borrow_mut();
         let d = field.state_mut(&mut held)?;
-        d.fields[field.index].as_mut().unwrap().value = data;
+        let changed = d.field(field.index)?.value != data;
+        if changed {
+            d.fields[field.index].as_mut().unwrap().value = data;
+        }
+        if let Some(date) = timestamp {
+            d.timestamps.insert(field.index, date);
+        } else if changed || kind == 5 {
+            d.updated = true;
+        }
         d.link_annotations.remove(&field.index);
         if let Some(annotation) = annotation { d.link_annotations.insert(field.index, annotation); }
         Ok(())
     }
     fn writable_annotation(&self, data: &Data, scope: u32) -> Result<Option<(u32, String)>, Fault> {
         let Data::Integer(oid) = data else { return Ok(None); };
+        if *oid == 0 { return Ok(None); }
         let text = match self.read_document(*oid, scope) {
             Ok(record) => record.string(1).map(crate::db::decode).unwrap_or_else(|| oid.to_string()),
             Err(Fault::Script(_)) => oid.to_string(),
@@ -497,12 +586,6 @@ impl Runtime<'_> {
         field: Rc<WritableField>,
         key: String,
     ) -> Result<Value, Fault> {
-        if key == "InsertText" {
-            return Ok(Value::Native("field.InsertText".into()));
-        }
-        if key == "FromStream" {
-            return Ok(Value::Native("field.FromStream".into()));
-        }
         if key == "Stream" {
             let mut held = field.doc.borrow_mut();
             let d=field.state_mut(&mut held)?;
@@ -528,6 +611,13 @@ impl Runtime<'_> {
                 .clone();
             drop(held);
             return self.writable_stream_handle(&field,stream);
+        }
+        if key == "Value" {
+            let held = field.doc.borrow();
+            let state = field.state(&held)?;
+            if let Some(date) = state.timestamps.get(&field.index) {
+                return Ok(Value::Date(date.handle()));
+            }
         }
         self.member(Value::StoredField(std::sync::Arc::new(field.snapshot()?)), key)
     }
@@ -589,7 +679,11 @@ impl Runtime<'_> {
         let text = if rtf { crate::db::writer::rtf_import::parse(bytes)? }
             else { crate::db::writer::plain_text(bytes.to_vec())? };
         doc.streams.remove(&field.index);
-        doc.fields[field.index].as_mut().unwrap().value = text;
+        if field.index == 0 { doc.rtf_padding = None; }
+        if doc.field(field.index)?.value != text {
+            doc.fields[field.index].as_mut().unwrap().value = text;
+            doc.updated = true;
+        }
         source.position = source.data.len();
         Ok(Value::Null)
     }
@@ -599,6 +693,13 @@ impl Runtime<'_> {
         method: &str,
         args: &[Value],
     ) -> Result<Value, Fault> {
+        if method == "TextLength" {
+            return Self::record_text_length(&doc.borrow().record());
+        }
+        if method == "SaveTo" {
+            let (oid, record) = { let d = doc.borrow(); (d.oid, d.snapshot_record()?) };
+            return self.save_kod_document(oid, &record, args);
+        }
         if method == "Attr" || method == "Next" {
             return self.edit_attr(doc, method, args);
         }
@@ -716,7 +817,25 @@ impl Runtime<'_> {
                 return Err(Fault::api(658, "Document must be locked before writing"));
             }
             d.check_lock()?;
-            let record = d.record();
+            let mut record = d.snapshot_record()?;
+            // A KS memory stream can carry repeated self-links. DB4 must
+            // receive one valid identity even after multiple stream hops.
+            if d.imported {
+                crate::db::writer::kod::normalize_identity(&mut record, d.oid)?;
+            }
+            // A read-only KS request can unconditionally close a locked edit
+            // with Write() even if its loop over submitted items was empty.
+            // No I/O or permission change for an identical existing record.
+            // New, imported, redirected and receipt writes still use all
+            // original checks. Never compare just the fields shown in HTML.
+            if !self.document_write_allowed
+                && self.receipt_target.is_none()
+                && !d.imported && !d.test_read_failed && d.write_volume.is_none()
+                && record.integer(1024) == Some(d.oid)
+                && d.expected.as_ref() == Some(&record)
+            {
+                return Ok(Value::Bool(true));
+            }
             if let Some((area, oid)) = self.receipt_target {
                 let correct_target = d.oid == oid && d.area == area && !d.imported
                     && (area != 7367 || d.scope == 0)
@@ -736,12 +855,19 @@ impl Runtime<'_> {
             if let Some(volume) = &d.write_volume {
                 // Name lookup/replacement belongs to KS. Write addresses only
                 // this OID in the explicitly selected, writable native volume.
+                if let Some(zip) = &self.package_import {
+                    zip.ensure_write(d.scope, d.oid, d.area, volume.id)?;
+                }
                 host.import_case_document(d.scope, volume.id, &record)?;
+                if let Some(zip) = &mut self.package_import {
+                    zip.saved(d.oid);
+                }
             } else {
                 host.write_document(d.scope, &record, d.expected.as_ref())?;
             }
             self.receipt_wrote(d.scope, d.oid);
             d.expected = Some(record);
+            d.set_updated(false);
             return Ok(Value::Bool(true));
         }
         if method == "Compile" || method == "Execute" {
@@ -797,6 +923,7 @@ impl Runtime<'_> {
                 for i in indices { d.fields[i] = None; d.streams.remove(&i); }
             }
             let code = crate::ks::compiler::compile(&source).map_err(|e| Fault::api(7005, e))?;
+            doc.borrow_mut().updated = true;
             doc.borrow_mut().fields.push(Some(Field { id, wire_type: 8,
                 value: Data::Binary { data: code, kind: Some(id), file: None } }));
             return Ok(Value::Bool(true));
@@ -822,38 +949,22 @@ impl Runtime<'_> {
             }
             let scope = d.scope;
             drop(d);
-            let value = if let Some(v) = args.get(1).filter(|v| !matches!(v,Value::Null)) {
-                if kind == 5 && !matches!(v, Value::Number(_)) {
-                    // Native NewField accepts a Document as a reference value,
-                    // e.g. the assigning user and judge in Raspred_Del_Auto.
-                    // Store its current identity, not its display text. Keep
-                    // rejecting arbitrary strings and unrelated host objects.
-                    if let Some((_, oid)) = v.document_identity() {
-                        Data::Integer(oid)
-                    } else {
-                        return Err(Fault::api(7002, ""));
-                    }
-                } else {
-                    match scalar(kind, v) {
-                        // NewField allocates a DATE before parsing its value.
-                        // If KS catches a bad date, Attr(id,false) and SQL
-                        // still see that slot. Attr(id) skips zero dates.
-                        Err(e @ Fault::Script(Value::ApiException(786 | 787, _))) if kind == 1 => {
-                            doc.borrow_mut().fields.push(Some(Field {
-                                id, wire_type: kind, value: Data::Date([0; 4]),
-                            }));
-                            return Err(e);
-                        }
-                        value => value?,
-                    }
-                }
-            } else {
-                match kind {
+            let mut timestamp = None;
+            let supplied = args.get(1).filter(|v| {
+                !matches!(v, Value::Null) || (kind == 5 && args.len() == 3)
+            });
+            // Native NewField creates the slot before converting its value.
+            // A caught conversion error leaves the initial field in Fields.
+            let initial = |timestamp: &mut Option<crate::ks::date::Date>| -> Result<Data, Fault> {
+                Ok(match kind {
                     2 | 3 => Data::String(vec![]),
                     5 => Data::Integer(0),
                     4 => Data::Text(vec![]),
                     1 => Data::Date([0; 4]),
-                    12 => Data::Timestamp([0; 8]),
+                    12 => {
+                        let now = crate::ks::date::Date::now()?;
+                        scalar(kind, &Value::Date(now.handle()), timestamp)?
+                    }
                     13 => Data::Decimal(super::decimal::Decimal::parse("0")?.to_native()),
                     8 | 14 => Data::Binary {
                         data: vec![],
@@ -865,16 +976,28 @@ impl Runtime<'_> {
                         }),
                     },
                     _ => return Err(format!("NewField type {kind} needs a value").into()),
-                }
+                })
+            };
+            let (value, error) = match supplied {
+                Some(v) => match scalar(kind, v, &mut timestamp) {
+                    Ok(data) => (data, None),
+                    Err(e @ Fault::Script(Value::ApiException(786 | 787 | 7002, _)))
+                        if matches!(kind, 1 | 5 | 12) => (initial(&mut timestamp)?, Some(e)),
+                    Err(e) => return Err(e),
+                },
+                None => (initial(&mut timestamp)?, None),
             };
             let annotation = self.writable_annotation(&value, scope)?;
             let mut d = doc.borrow_mut();
             let index = d.fields.len();
+            d.updated = true;
             d.fields.push(Some(Field {
                 id,
                 wire_type: kind,
                 value,
             }));
+            if let Some(date) = timestamp { d.timestamps.insert(index, date); }
+            if let Some(e) = error { return Err(e); }
             if let Some(annotation) = annotation { d.link_annotations.insert(index, annotation); }
             return Ok(Value::WritableField(Rc::new(WritableField { identity:std::sync::Arc::new(()),
                 epoch: d.epoch.clone(),
@@ -892,14 +1015,20 @@ impl Runtime<'_> {
             }
             let mut d = doc.borrow_mut();
             d.check_lock()?;
+            if !std::sync::Arc::ptr_eq(&field.epoch, &d.epoch) {
+                return Err(Fault::api(7002, "Field belongs to a previous document"));
+            }
             if d.field(field.index)?.id == 1024 {
                 return Err("Document identity is immutable".into());
             }
             let old = d.field(field.index)?;
             let identity = (old.id, old.wire_type);
+            d.updated = true;
             d.deleted_fields.insert(field.index, identity);
             d.fields[field.index] = None;
             d.streams.remove(&field.index);
+            d.timestamps.remove(&field.index);
+            d.link_annotations.remove(&field.index);
             return Ok(Value::Bool(true));
         }
         Err(format!("Unsupported persistent document method {method}").into())

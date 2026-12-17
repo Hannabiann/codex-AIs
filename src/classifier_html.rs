@@ -24,7 +24,58 @@ static CALENDAR: LazyLock<regex::Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+// A literal newline in the legacy popup's hash argument breaks the whole
+// script. Preserve the actual SQL text and escape just the line separators at
+// the HTML boundary. Never replace a KS variable or change the submitted SQL.
+fn repair_hash_key(mut html: String) -> String {
+    static KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?s)\bidRequest\s*=\s*js_sha1\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)"#).unwrap()
+    });
+    if let Some(s) = KEY.captures(&html).and_then(|c| c.get(1)) {
+        let text = s.as_str();
+        if text.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+            let escaped = text.replace('\r', "\\r").replace('\n', "\\n")
+                .replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+            html.replace_range(s.range(), &escaped);
+        }
+    }
+    html
+}
+
+fn sticker_form(mut html: String) -> String {
+    // The button already invokes checkField. A nested click inside that
+    // validator submits twice. Do not alter independent button handlers.
+    static BUTTON: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)<input\b[^>]*\bid\s*=\s*"ok"[^>]*\bonclick\s*=\s*"checkField\(\)\s*&&"#).unwrap()
+    });
+    static RECURSION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?s)function\s+checkField\s*\(\s*\)\s*\{[^{}]*\{[^{}]*\}\s*(document\.getElementById\(\s*"ok"\s*\)\.click\(\);)\s*return\s+true;\s*\}"#).unwrap()
+    });
+    static EMPTY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(<select\b[^>]*\bname\s*=\s*"blank"[^>]*>)\s*</select>"#).unwrap()
+    });
+    if BUTTON.is_match(&html) {
+        if let Some(nested) = RECURSION.captures(&html).and_then(|c| c.get(1)) {
+            html.replace_range(nested.range(), "");
+        }
+        html = html.replacen(r#"onKeyUp="if( window.event.keyCode==13 ) checkField();""#,
+            r#"onkeydown="if(event.key=='Enter'||event.keyCode==13){event.preventDefault();document.getElementById('ok').click();}""#, 1);
+    }
+    if html.contains("print_sticker") && EMPTY.is_match(&html) {
+        html = EMPTY.replace(&html,
+            r#"$1<option value="">Нет доступных бланков наклейки</option></select>"#).into_owned();
+    }
+    html
+}
+
 pub fn adapt(html: String, object: &str) -> String {
+    let html = if object.eq_ignore_ascii_case("sticker") {
+        sticker_form(html)
+    } else if html.contains("js_sha1") && html.contains("idRequest") {
+        repair_hash_key(html)
+    } else {
+        html
+    };
     let html = if matches!(object, "makeVacation" | "newJudAndHoliday") {
         // The native helper replaces an existing hidden input by default.
         // Each removed vacation row must append its OID instead.

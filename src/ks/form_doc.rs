@@ -28,6 +28,7 @@ pub(super) struct Tab {
 }
 #[derive(Debug, Default)]
 pub(super) struct RichText {
+    pub(super) attr: u16,
     pub(super) parts: Vec<Object>,
     pub report: bool,
     pub shared: Option<Object>,
@@ -36,6 +37,7 @@ impl RichText {
     pub fn share(&mut self)->Object {
         self.shared.get_or_insert_with(|| {
             let length=self.parts.len();let mut map:HashMap<String,Value>=std::mem::take(&mut self.parts).into_iter().enumerate().map(|(i,p)|(i.to_string(),Value::Object(p))).collect();
+            map.insert("\0attr".into(),Value::integer(self.attr as i64));
             map.insert("length".into(),Value::integer(length as i64));Rc::new(RefCell::new(map))
         }).clone()
     }

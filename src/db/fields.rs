@@ -388,6 +388,16 @@ impl Record {
 /// Input is the C-record payload AFTER its 7-byte framing header.
 /// Its first six bytes are area/count/flags, not part of a field.
 pub fn parse_record(payload: &[u8]) -> Result<Record> {
+    let (record, end) = parse_record_prefix(payload)?;
+    if end != payload.len() {
+        return Err(err(end, format!("{} trailing bytes after fields", payload.len() - end)));
+    }
+    Ok(record)
+}
+
+/// A KS stream can hold consecutive records. Use exactly the same field
+/// framing, checksums and decoded-size limits as a complete DB4 record.
+pub(super) fn parse_record_prefix(payload: &[u8]) -> Result<(Record, usize)> {
     let mut c = Cursor {
         data: payload,
         pos: 0,
@@ -479,17 +489,11 @@ pub fn parse_record(payload: &[u8]) -> Result<Record> {
             value,
         });
     }
-    if c.pos != payload.len() {
-        return Err(err(
-            c.pos,
-            format!("{} trailing bytes after fields", payload.len() - c.pos),
-        ));
-    }
-    Ok(Record {
+    Ok((Record {
         area,
         flags,
         fields: fields.into(),
-    })
+    }, c.pos))
 }
 /// Native records group scalar fields before streams; header.flags gives the
 /// scalar count. Return None if a longer prefix is needed. Noncanonical old

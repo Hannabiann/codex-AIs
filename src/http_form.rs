@@ -241,6 +241,15 @@ fn add(
     if let Some((_, previous)) = out.iter_mut().find(|(k, _)| *k == key) {
         // The native all-settings form repeats this hidden marker.
         if command=="adminsettings" && key=="clear_mark_1" && *previous==value {return Ok(());}
+        // The registry's Word download page repeats the two hidden options
+        // from the filter. A conflicting option or a repeated registry ID is
+        // still ambiguous, including on other forms that use these names.
+        if command.eq_ignore_ascii_case("convertToExcel")
+            && matches!(key.as_str(), "limitrezult" | "nocache")
+            && *previous == value
+        {
+            return Ok(());
+        }
         // The electronic letter search sends a hidden case number followed
         // by the editable control. The latter also clears a previous filter.
         if command.eq_ignore_ascii_case("processingEletters") && key == "nm_case_number" {

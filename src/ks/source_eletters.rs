@@ -18,6 +18,17 @@ const WRITER: (usize, [u8; 32]) = (
     ],
 );
 
+// Another shipped revision saves the extra copy with MY_ELETTER_* instead
+// of MY_ARBITR_*. Approve only the two observed bodies. An independently
+// corrected or customized writer must keep its own behavior.
+const WRITER_ELETTER: (usize, [u8; 32]) = (
+    1139,
+    [
+        83, 74, 112, 83, 51, 51, 8, 40, 1, 132, 21, 83, 139, 118, 210, 207, 224, 85,
+        27, 253, 42, 121, 97, 128, 149, 222, 200, 98, 222, 190, 57, 19,
+    ],
+);
+
 // A missing column is not evidence that the incoming list is empty. In that
 // schema only test for matching rows. Never expose a local OID, MyArbitr or
 // KAD identifier as an Eletters ID. mp_dosql returns undefined for zero rows
@@ -48,7 +59,9 @@ const SELECT_IDS: &str = r#"
 
 pub(crate) fn received_ids(source: &str) -> Option<String> {
     let handler = verified_fragment(source, "function Eletters_pmGetReceivedDocsIds", HANDLER)?;
-    let writer = verified_fragment(source, "function createAndSendReceivedLettersXml", WRITER)?;
+    let writer = [WRITER, WRITER_ELETTER].into_iter().find_map(|signature| {
+        verified_fragment(source, "function createAndSendReceivedLettersXml", signature)
+    })?;
     let start = handler.find("var sqlrQueryDocs")?;
     let end = handler.find("logger ( \"Количество")?;
     let mut corrected = handler.to_owned();

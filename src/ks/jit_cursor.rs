@@ -713,7 +713,8 @@ impl<'p> Context<'_, 'p, '_> {
                             };
                             let object = pop(self.stack)?.into_value(self.rt)?;
                             let delete = Runtime::invalid_array_delete(&object, &key);
-                            let key = Runtime::checked_property_key(&object, key)?;
+                            let key = if op == 0x31 { self.rt.indexed_key(&object,key)? }
+                                else { Runtime::checked_property_key(&object, key)? };
                             self.stack.push(Cell::Member(object, key, delete));
                             continue;
                         }

@@ -147,19 +147,9 @@ impl Emitter {
             }
             Expr::Member(base, key) => {
                 self.expression(base)?;
-                if let Expr::String(s) = &**key {
-                    if s.chars()
-                        .next()
-                        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
-                        && s.chars()
-                            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                    {
-                        self.string(2, s)?;
-                        self.op(0x2f);
-                    } else {
-                        self.expression(key)?;
-                        self.op(0x31);
-                    }
+                if let Some(name) = key.member_name() {
+                    self.string(2, name)?;
+                    self.op(0x2f);
                 } else {
                     self.expression(key)?;
                     self.op(0x31);

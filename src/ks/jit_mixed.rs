@@ -397,6 +397,14 @@ pub(super) fn sql_call(
     key: &str,
     args: &[Instruction],
 ) -> Result<Value, Fault> {
+    // Only simple result getters can bypass typed argument dispatch. In
+    // particular a Statement and a PreparedStatment consume different slots.
+    if !matches!(host, Handle::Rows(_)) || !crate::ks::host::row_getter(key) {
+        return rt.call_host(
+            Value::HostMethod(host.clone(), key.into()), arguments(rt, args)?,
+            Some(Value::Host(host.clone())), key.into(),
+        );
+    }
     // Literal column names live in immutable bytecode. The usual conversion
     // from a mutable KS string would allocate and copy them twice per getter.
     let arg;
@@ -492,6 +500,7 @@ impl Context<'_, '_> {
                 Value::Object(_)
                     | Value::Array(_)
                     | Value::ReadOnlyObject(_)
+                    | Value::Definition(_)
                     | Value::Document(..)
                     | Value::StoredField(_)
                     | Value::WritableField(_)

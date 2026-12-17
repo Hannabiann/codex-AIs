@@ -2,11 +2,38 @@
 use crate::db::{fields::Record, schema::Schema};
 #[derive(Clone, Debug)]
 pub struct Volume {
+    // id is the internal mount key. serial is the number that KS sees,
+    // allocated separately in each DataBase and never recycled on Remove.
     pub id: u32,
+    pub serial: u32,
+    // The mode requested by KS is observable even where the HTTP policy
+    // forbids changes. DatabaseHost::volume_writable remains authoritative.
+    pub open_for_update: bool,
+
+    pub instance: std::sync::Arc<()>,
+    pub stats: VolumeStats,
     pub name: String,
     pub title: String,
     pub update: u16,
     pub lease: Option<std::sync::Arc<VolumeLease>>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct VolumeStats {
+    pub epoch: u64,
+    pub version: u16,
+    pub format: u16,
+    pub maxdoc: u32,
+    pub size: u64,
+    pub demo: bool,
+    pub has_words: bool,
+    pub file_read_only: bool,
+    pub signed: bool,
+}
+impl Volume {
+    pub fn handle(mut self) -> Self {
+        self.instance = std::sync::Arc::new(());
+        self
+    }
 }
 #[derive(Debug)]
 pub struct VolumeLease {
@@ -17,7 +44,12 @@ impl Drop for VolumeLease {
     fn drop(&mut self) {
         if let Some(scope) = self.scope.upgrade() {
             if let Ok(mut scope) = scope.lock() {
+                let len = scope.mounts.len();
                 scope.mounts.retain(|m| m.volume.id != self.id);
+                if scope.mounts.len() == len {
+                    return;
+                }
+                scope.counters.removed = scope.counters.removed.wrapping_add(1);
                 scope.revision = scope.revision.saturating_add(1);
             }
         }
@@ -29,14 +61,23 @@ pub struct SharedMount {
     pub volume: Volume,
     pub key: String,
     pub writable: bool,
+    pub operational: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub schema: std::sync::Arc<Schema>,
     pub lease: Option<std::sync::Weak<VolumeLease>>,
+}
+/// A mount gets its serial from the successful opens only. Database.Version
+/// also counts Remove calls, even when the volume was already detached.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MountCounters {
+    pub opened: u32,
+    pub removed: u32,
 }
 #[derive(Debug)]
 pub struct SharedScope {
     pub id: u32,
     pub root: std::path::PathBuf,
     pub revision: u64,
+    pub counters: MountCounters,
     pub mounts: Vec<SharedMount>,
 }
 pub type ScopeHandle = std::sync::Arc<std::sync::Mutex<SharedScope>>;
@@ -117,6 +158,9 @@ pub trait DatabaseHost {
     fn volume_schema(&self, _scope: u32, _volume: u32) -> Result<Schema, String> {
         Err("Volume schema requires a mounted database".into())
     }
+    fn shared_volume_schema(&self, scope: u32, volume: u32) -> Result<std::sync::Arc<Schema>, String> {
+        self.volume_schema(scope, volume).map(std::sync::Arc::new)
+    }
     fn write_volume(&self, _scope: u32, _area: u16) -> Result<Volume, String> {
         Err("No writable volume for this document area".into())
     }
@@ -142,17 +186,20 @@ pub trait DatabaseHost {
     ) -> Result<(), String> {
         Err("Persistent document writes are not configured".into())
     }
+    /// Batch hint for consecutive KS updates. It does not lock a Document.
+    fn set_write_batch(&mut self, scope: u32, enabled: bool) -> Result<(), String>;
+    fn end_write_batches(&mut self);
     fn finish_profile(&self) {}
     /// Detach contexts no longer reachable from the interpreter. Scope zero
     /// belongs to the catalog and must always survive request cleanup.
     fn retain_scopes(&mut self, _live: &std::collections::BTreeSet<u32>) {}
-    fn schema_revision(&self) -> u64 {
-        0
-    }
     fn document_revision(&self, _scope: u32, _oid: u32) -> Result<Option<u16>, String> {
         Ok(None)
     }
     fn create(&mut self) -> Result<u32, String>;
+    fn open_catalog(&mut self, _path: &str) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
     fn open(
         &mut self,
         scope: u32,
@@ -164,13 +211,17 @@ pub trait DatabaseHost {
     fn open_script(&mut self, scope:u32, path:&str, flags:&[bool]) -> Result<Volume, super::runtime::OpenError> {
         self.open(scope, path, flags)
     }
-    fn remove(&mut self, scope: u32, volume: u32) -> Result<(), String>;
+    fn remove(&mut self, scope: u32, volume: Option<u32>) -> Result<(), String>;
     fn volumes(&self, scope: u32) -> Result<Vec<Volume>, String>;
     fn schema(&self, scope: u32) -> Result<Schema, String>;
     fn shared_schema(&self, scope: u32) -> Result<std::sync::Arc<Schema>, String> {
         Ok(std::sync::Arc::new(self.schema(scope)?))
     }
     fn read(&self, scope: u32, oid: u32) -> Result<Option<Record>, String>;
+    /// Optional native DB40 frame including original compressed fields.
+    /// Only available for an unchanged version in the caller's current view.
+    fn encoded_record(&self, _scope: u32, _oid: u32, _record: &Record)
+        -> Result<Option<Vec<u8>>, String> { Ok(None) }
     fn metadata(
         &self,
         scope: u32,
@@ -180,6 +231,13 @@ pub trait DatabaseHost {
     }
     fn named(&self, _scope: u32, _name: &str) -> Result<Option<Record>, String> {
         Err("named URL lookup requires a mounted database".into())
+    }
+    fn database_version(&self, _scope: u32) -> Result<u32, String> {
+        Err("Missing database".into())
+    }
+    fn volume_stats(&self, volume: &Volume) -> Result<VolumeStats, String> { Ok(volume.stats) }
+    fn in_oper_update(&self, _scope: u32, _oid: u32) -> Result<bool, String> {
+        Err("Document.inOperUpd requires mounted database context".into())
     }
     fn document_volume(&self, _scope: u32, _oid: u32) -> Result<Volume, String> {
         Err("document volume requires mounted database context".into())

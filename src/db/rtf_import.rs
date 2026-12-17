@@ -6,8 +6,11 @@ use super::super::fields::Value;
 struct State {
     skip: bool,
     uc: usize,
-    flags: u32,
+    // Low 32 bits are the DB40 style. Keep the RTF palette index above
+    // them so explicit auto-colour and default text remain distinct.
+    flags: u64,
     align: u16,
+    colour_table: bool,
     star: bool,
     table_depth: usize,
     caps: bool,
@@ -20,7 +23,7 @@ struct Paragraph {
     bytes: Vec<u8>,
     attributes: Vec<Attribute>,
     pictures: Vec<Picture>,
-    active: u32,
+    active: u64,
     align: u16,
 }
 enum Attribute {
@@ -63,7 +66,7 @@ impl Paragraph {
             }
             if state.flags != 0 {
                 self.bytes.push(0);
-                self.attributes.push(Attribute::Style(state.flags));
+                self.attributes.push(Attribute::Style(state.flags as u32));
             }
             self.active = state.flags;
         }
@@ -291,7 +294,7 @@ fn picture(input: &[u8], i: &mut usize) -> Result<Option<Picture>, String> {
         data,
     }))
 }
-pub(crate) fn parse(input: &[u8]) -> Result<Value, String> {
+fn parse_parts(input: &[u8], document: bool) -> Result<Vec<Part>, String> {
     if !crate::document::has_rtf_header(input) {
         return Err("Invalid RTF header".into());
     }
@@ -311,6 +314,8 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value, String> {
     let mut i = 0;
     let mut fallback = 0;
     let mut codepage = 1252;
+    let mut colours = Vec::<u32>::new();
+    let mut rgb = 0u32;
     let mut default_font = 0;
     let mut font_pages = std::collections::HashMap::new();
     let mut surrogate = None;
@@ -419,6 +424,20 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value, String> {
                     state.skip = true;
                 }
                 state.star = false;
+                if document && control == "colortbl" {
+                    state.colour_table = true;
+                    colours.clear();
+                    rgb = 0;
+                }
+                if state.colour_table {
+                    let component = n.unwrap_or(0).clamp(0,255) as u32;
+                    match control {
+                        "red" => rgb = (rgb & 0x00ff_ffff) | (component << 24),
+                        "green" => rgb = (rgb & 0xff00_ffff) | (component << 16),
+                        "blue" => rgb = (rgb & 0xffff_00ff) | (component << 8),
+                        _ => {}
+                    }
+                }
                 if control == "fonttbl" {
                     state.font_table = true;
                 }
@@ -501,9 +520,18 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value, String> {
                                 char::from_u32(unit as u32)
                             };
                             let c = c.ok_or("Invalid RTF Unicode")?;
-                            put_unicode(&mut p, c, &state)?;
+                            let c = if document && c.is_control() { '?' } else { c };
+                put_unicode(&mut p, c, &state)?;
                         }
                         fallback = state.uc;
+                    }
+                    "cf" if document => {
+                        state.flags &= 0xff;
+                        if v != 1 {
+                            let index = v as u16;
+                            let colour = colours.get(usize::from(index)).copied().unwrap_or(0);
+                            state.flags |= (u64::from(index) + 1) << 32 | u64::from(colour);
+                        }
                     }
                     "b" | "i" | "ul" | "strike" => {
                         let bit = match control {
@@ -560,7 +588,14 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value, String> {
                     "qr" => state.align = 1,
                     "qc" => state.align = 2,
                     "qj" => state.align = 3,
-                    "par" => flush(&mut p, &mut parts, &mut cell, row.is_some(), true),
+                    "par" => {
+                        // In the document reader the newline belongs to the
+                        // active run. A group ending before \par closes it.
+                        if document && row.is_none() && p.pictures.is_empty() {
+                            p.put(b"\n", &state);
+                        }
+                        flush(&mut p, &mut parts, &mut cell, row.is_some(), true);
+                    }
                     "line" => p.put(b"\n", &state),
                     "tab" => p.put(b"\t", &state),
                     "emdash" => p.put(&[0x97], &state),
@@ -643,6 +678,10 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value, String> {
                 }
             }
             b => {
+                if state.colour_table && b == b';' {
+                    if colours.len() < 65536 { colours.push(rgb); }
+                    rgb = 0;
+                }
                 if fallback > 0 {
                     fallback -= 1;
                 } else if !state.skip {
@@ -669,11 +708,15 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value, String> {
     if !stack.is_empty() || row.is_some() || !parent_rows.is_empty() || surrogate.is_some() {
         return Err("Incomplete RTF document".into());
     }
-    let empty = parts.is_empty();
+    let empty = !document && parts.is_empty();
     flush(&mut p, &mut parts, &mut cell, false, empty);
     if parts.len() > 10000 {
         return Err("RTF object limit".into());
     }
+    Ok(parts)
+}
+pub(crate) fn parse(input: &[u8]) -> Result<Value, String> {
+    let parts = parse_parts(input, false)?;
     let mut stream = Vec::new();
     word(&mut stream, parts.len() as u16);
     let mut data = Vec::new();
@@ -681,14 +724,7 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value, String> {
         stream.extend(part.meta);
         data.extend(part.text);
     }
-    let mut metadata = Vec::new();
-    for chunk in stream.chunks(65000) {
-        word(&mut metadata, chunk.len() as u16);
-        word(&mut metadata, chunk.len() as u16);
-        word(&mut metadata, super::crc16(chunk));
-        metadata.extend(chunk);
-    }
-    Ok(Value::TextWithMetadata { data, metadata })
+    Ok(super::framed_text(data, &stream))
 }
 fn put_unicode(p: &mut Paragraph, c: char, state: &State) -> Result<(), String> {
     if state.hidden { return Ok(()); }
@@ -744,4 +780,156 @@ fn put_encoded(p: &mut Paragraph, b: u8, codepage: i32, state: &State) -> Result
     }
     p.put(&bytes, state);
     Ok(())
+}
+
+// Live text and saved text differ only at word boundaries. Keep the
+// insertion offsets and serialized metadata, not a second copy of an RTF.
+#[derive(Debug)]
+pub(crate) struct Padding {
+    ends: Vec<usize>,
+    metadata: Vec<u8>,
+}
+impl Padding {
+    pub(crate) fn apply(&self, value: &mut Value) -> Result<(), String> {
+        let Value::TextWithMetadata { data, metadata } = value else {
+            return Err("Missing RTF text".into());
+        };
+        let mut out = Vec::with_capacity(data.len() + self.ends.len());
+        let mut start = 0;
+        for &end in &self.ends {
+            out.extend_from_slice(data.get(start..end).ok_or("RTF text position")?);
+            out.push(b' ');
+            start = end;
+        }
+        out.extend_from_slice(&data[start..]);
+        *data = out;
+        metadata.clone_from(&self.metadata);
+        Ok(())
+    }
+}
+
+impl Part {
+    // A paragraph containing only font descriptors has no picture indexes
+    // or nested offsets that need rebasing when lines are joined.
+    fn styles(&self) -> Option<usize> {
+        if self.meta.len() < 10 || !self.meta.starts_with(&1u16.to_le_bytes()) {
+            return None;
+        }
+        let n = usize::from(u16::from_le_bytes([self.meta[8], self.meta[9]]));
+        (self.meta.len() == 10 + n * 8 && self.meta[10..].chunks_exact(8)
+            .all(|m| m[0] == 9 && m[2..4] == [0x40, 0])).then_some(n)
+    }
+    // Document.ReadFromRTF removes one trailing paragraph delimiter or
+    // blank. Only the word-bearing portion of a run has a font descriptor.
+    // Interior whitespace, tabs and explicit paragraph breaks are retained.
+    fn finish_document_run(&mut self) -> Result<(), String> {
+        let Some(count) = self.styles() else { return Ok(()); };
+        let mut end = self.text.len();
+        if self.text.last() == Some(&1) { end -= 1; }
+        if end > 0 && matches!(self.text[end - 1], b' ' | b'\n') {
+            self.text.remove(end - 1);
+        }
+        if count == 0 { return self.set_text_len(self.text.len()); }
+        let raw = &self.text;
+        let mut text = Vec::with_capacity(raw.len());
+        let mut pos = 0;
+        let mut kept = 0;
+        for index in 0..count {
+            let start = raw[pos..].iter().position(|&b| b == 0)
+                .map(|i| pos+i).ok_or("RTF style start")?;
+            let body = start + 1;
+            let end = raw[body..].iter().position(|&b| b == 1)
+                .map(|i| body+i).ok_or("RTF style end")?;
+            text.extend_from_slice(&raw[pos..start]);
+            let mut a = body;
+            let mut b = end;
+            while a < b && matches!(raw[a], b' ' | b'\n') { a += 1; }
+            while b > a && matches!(raw[b-1], b' ' | b'\n') { b -= 1; }
+            text.extend_from_slice(&raw[body..a]);
+            if a < b {
+                text.push(0);
+                text.extend_from_slice(&raw[a..b]);
+                text.push(1);
+                if kept != index {
+                    let p = 10+index*8;
+                    self.meta.copy_within(p..p+8,10+kept*8);
+                }
+                kept += 1;
+            }
+            text.extend_from_slice(&raw[b..end]);
+            pos=end+1;
+        }
+        text.extend_from_slice(&raw[pos..]);
+        self.text=text;
+        self.meta.truncate(10+8*kept);
+        self.meta[8..10].copy_from_slice(&(kept as u16).to_le_bytes());
+        self.set_text_len(self.text.len())
+    }
+    fn set_text_len(&mut self, n: usize) -> Result<(), String> {
+        let len = u32::try_from(n).map_err(|_| "RTF text length overflow")?;
+        self.meta[4..8].copy_from_slice(&len.to_le_bytes());
+        Ok(())
+    }
+}
+
+// Document.ReadFromRTF groups consecutive lines with the same paragraph
+// alignment in one text object. The line break counts toward TextLength;
+// a space added by SaveTo after the final word does not.
+pub(crate) fn read_document(input: &[u8]) -> Result<Option<(Value, Option<Padding>)>, String> {
+    let mut parts = Vec::<Part>::new();
+    for mut part in parse_parts(input, true)? {
+        if let Some(count) = part.styles() {
+            for desc in part.meta[10..].chunks_exact_mut(8) {
+                desc[1] = 0x30;
+            }
+            if let Some(last) = parts.last_mut() {
+                if let Some(prev) = last.styles() {
+                    if last.meta[2..4] != part.meta[2..4] && prev == 0
+                        && last.text.iter().all(|&b| b == b'\n') {
+                        last.meta[2..4].copy_from_slice(&part.meta[2..4]);
+                    }
+                    if last.meta[2..4] == part.meta[2..4] && prev + count <= 4096 {
+                        let join = prev > 0 && count > 0 && last.text.ends_with(&[b'\n', 1])
+                            && part.text.first()==Some(&0)
+                            && last.meta[last.meta.len()-8..]==part.meta[10..18];
+                        if join { last.text.pop(); }
+                        let skip = usize::from(join);
+                        last.text.extend_from_slice(&part.text[skip..]);
+                        last.set_text_len(last.text.len())?;
+                        last.meta[8..10].copy_from_slice(&((prev + count - skip) as u16).to_le_bytes());
+                        last.meta.extend_from_slice(&part.meta[10+skip*8..]);
+                        continue;
+                    }
+                }
+            }
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() { return Ok(None); }
+    let mut live = (parts.len() as u16).to_le_bytes().to_vec();
+    let mut encoded = live.clone();
+    let mut data = Vec::new();
+    let mut ends = Vec::new();
+    for mut part in parts {
+        part.finish_document_run()?;
+        live.extend_from_slice(&part.meta);
+        let pad = part.styles().is_some() && super::needs_word_separator(&part.text);
+        if pad {
+            part.set_text_len(part.text.len() + 1)?;
+            ends.push(data.len() + part.text.len());
+        }
+        encoded.extend(part.meta);
+        data.extend(part.text);
+    }
+    if data.len() + ends.len() > super::MAX_FIELD {
+        return Err("RTF text size limit".into());
+    }
+    let padding = if ends.is_empty() {
+        None
+    } else {
+        let mut metadata = Vec::new();
+        super::mode4::frames(&mut metadata, &encoded, encoded.len() > 12);
+        Some(Padding { ends, metadata })
+    };
+    Ok(Some((super::framed_text(data, &live), padding)))
 }

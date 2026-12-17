@@ -10,7 +10,7 @@ pub(crate) enum Event {
 
 
 fn decode(s: &str) -> Result<String, String> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(p) = rest.find('&') {
         out.push_str(&rest[..p]);
@@ -54,6 +54,51 @@ pub(crate) fn events(source: &str) -> Result<Vec<Event>, String> {
     events_bounded(source, 4 * 1024 * 1024)
 }
 pub(crate) fn events_bounded(source: &str, bytes: usize) -> Result<Vec<Event>, String> {
+    parse_events(source, bytes, false)
+}
+
+const MAX_EVENTS: usize = 100_000;
+
+// KS observes the boundaries of Characters calls. In particular, handlers
+// can replace an isolated line break with a space when assembling a query.
+// Internal readers want one decoded chunk and never see these boundaries.
+fn characters(
+    out: &mut Vec<Event>,
+    mut raw: &str,
+    cdata: bool,
+    callbacks: bool,
+) -> Result<(), String> {
+    if !callbacks {
+        out.push(Event::Text(if cdata {
+            raw.to_owned()
+        } else {
+            decode(raw)?
+        }));
+        return Ok(());
+    }
+    while !raw.is_empty() {
+        if out.len() >= MAX_EVENTS {
+            return Err("XML event limit".into());
+        }
+        let end = raw
+            .find(|c| c == '\n' || (!cdata && c == '&'))
+            .unwrap_or(raw.len());
+        if end != 0 {
+            out.push(Event::Text(raw[..end].to_owned()));
+            raw = &raw[end..];
+        } else if let Some(tail) = raw.strip_prefix('\n') {
+            out.push(Event::Text("\n".into()));
+            raw = tail;
+        } else {
+            let end = raw.find(';').ok_or("XML unterminated entity")? + 1;
+            out.push(Event::Text(decode(&raw[..end])?));
+            raw = &raw[end..];
+        }
+    }
+    Ok(())
+}
+
+fn parse_events(source: &str, bytes: usize, callbacks: bool) -> Result<Vec<Event>, String> {
     if source.len() > bytes {
         return Err("XML size limit".into());
     }
@@ -78,7 +123,7 @@ pub(crate) fn events_bounded(source: &str, bytes: usize) -> Result<Vec<Event>, S
     let mut result = Vec::new();
     let mut roots = 0;
     while !rest.is_empty() {
-        if result.len() > 100000 {
+        if result.len() > MAX_EVENTS {
             return Err("XML event limit".into());
         }
         if let Some(r) = rest.strip_prefix("<!--") {
@@ -96,7 +141,7 @@ pub(crate) fn events_bounded(source: &str, bytes: usize) -> Result<Vec<Event>, S
             if stack.is_empty() {
                 return Err("XML CDATA outside root".into());
             }
-            result.push(Event::Text(r[..n].into()));
+            characters(&mut result, &r[..n], true, callbacks)?;
             rest = &r[n + 3..];
             continue;
         }
@@ -165,14 +210,14 @@ pub(crate) fn events_bounded(source: &str, bytes: usize) -> Result<Vec<Event>, S
             }
         } else {
             let end = rest.find('<').unwrap_or(rest.len());
-            let text = decode(&rest[..end])?;
+            let text = &rest[..end];
             rest = &rest[end..];
             if stack.is_empty() {
-                if !text.trim().is_empty() {
+                if !decode(text)?.trim().is_empty() {
                     return Err("XML text outside root".into());
                 }
             } else {
-                result.push(Event::Text(text));
+                characters(&mut result, text, false, callbacks)?;
             }
         }
     }
@@ -213,14 +258,8 @@ impl Runtime<'_> {
         match value {
             Value::ReadStream(_)=>Ok(value.clone()),
             Value::File(file)=>{
-                if file.stream()?.is_none(){
-                    let meta=std::fs::metadata(&file.path).map_err(|e|e.to_string())?;
-                    if !meta.is_file()||meta.len()>64*1024*1024{return Err("XML input file size/type limit".into());}
-                    let Value::ReadStream(stream)=InputStream::value(&std::fs::read(&file.path).map_err(|e|e.to_string())?) else{unreachable!()};
-                    stream.borrow_mut().charset=file.charset()?;
-                    file.set("\0stream",Value::ReadStream(stream))?;
-                }
-                Ok(Value::ReadStream(file.stream()?.unwrap()))
+                let meta = std::fs::metadata(&file.path).map_err(|e| e.to_string())?;
+                Ok(Value::ReadStream(file.input(&meta)?))
             },
             Value::LogFile(file)=>{
                 let mut handle=file.file.borrow_mut();let handle=handle.as_mut().ok_or("XML input file closed")?;
@@ -260,7 +299,8 @@ impl Runtime<'_> {
                 crate::db::decode(&s.data[s.position..])
             }
         };
-        let events = events_bounded(&source, self.exchange_xml_limit()).map_err(|e| Fault::Script(Value::String(e.into())))?;
+        let events = parse_events(&source, self.exchange_xml_limit(), true)
+            .map_err(|e| Fault::Script(Value::String(e.into())))?;
         for event in events {
             self.tick()?;
             let (method, args) = match event {

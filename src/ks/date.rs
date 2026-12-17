@@ -48,7 +48,7 @@ impl Date {
 const DAY: i64 = 86_400_000;
 const OLE_EPOCH: f64 = 25569.0;
 pub(super) fn method(name: &str) -> bool {
-    if matches!(name, "UTC" | "parse" | "toString" | "toGMTString" | "toUTCString"
+    if matches!(name, "UTC" | "parse" | "toString" | "toLocaleString" | "toGMTString" | "toUTCString"
         | "getTime" | "valueOf" | "getTimezoneOffset" | "setTime") { return true; }
     if let Some(component) = name.strip_prefix("getUTC").or_else(|| name.strip_prefix("get")) {
         return matches!(component, "FullYear" | "Month" | "Date" | "Day" | "Hours"
@@ -96,6 +96,12 @@ impl Date {
         let [year, month, day, ..] = self.parts();
         format!("{day:02}.{:02}.{year:4}", month + 1)
     }
+    pub(super) fn locale_text(&self) -> String {
+        // The KS host includes seconds even at midnight. Unlike JavaScript,
+        // its format is independent of the browser's requested locale.
+        let [year, month, day, hour, minute, second, _] = self.parts();
+        format!("{day:02}.{:02}.{year:04} {hour:02}:{minute:02}:{second:02}", month + 1)
+    }
     pub(super) fn ole(&self) -> f64 { self.ole_day }
 
     fn incomplete(text: &str) -> bool {
@@ -106,6 +112,44 @@ impl Date {
 
     pub(super) fn from_field_text(text: &str) -> Result<Self, u32> {
         Self::from_text(text).map_err(|_| if Self::incomplete(text) { 787 } else { 786 })
+    }
+
+    /// List.AddCondition consumes three numeric runs in local D/M/Y order.
+    /// Underscores are placeholders. The last run may be followed by a
+    /// separator, but a fourth run (e.g. a time) is not part of a Date.
+    pub(super) fn list_parts(text: &str) -> Option<[i64; 7]> {
+        let mut input = text.as_bytes();
+        let mut dmy = [0i64; 3];
+        for part in &mut dmy {
+            let mut digits = 0;
+            for _ in 0..10 {
+                match input.first().copied() {
+                    Some(c @ b'0'..=b'9') => {
+                        *part = *part * 10 + i64::from(c - b'0');
+                        digits += 1;
+                    }
+                    Some(b'_') => (),
+                    _ => break,
+                }
+                input = &input[1..];
+            }
+            if digits == 0 { return None; }
+            while input.first().is_some_and(|c| *c != b'_' && !c.is_ascii_digit()) {
+                input = &input[1..];
+            }
+        }
+        let [day, month, mut year] = dmy;
+        if !input.is_empty() || !(1..=12).contains(&month) || !(1..=31).contains(&day)
+            || year > 9999 {
+            return None;
+        }
+        // In K5 the end of the rolling century is the current year.
+        if year < 100 {
+            let now = Self::now().ok()?.parts()[0];
+            year += now / 100 * 100 - if year > now % 100 { 100 } else { 0 };
+        }
+        let parts = [year, month - 1, day, 0, 0, 0, 0];
+        (Self::from_parts(parts).ok()?.parts()[..3] == parts[..3]).then_some(parts)
     }
 
     pub(super) fn from_script_text(text: &str) -> Result<Self, u32> {

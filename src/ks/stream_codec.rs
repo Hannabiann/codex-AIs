@@ -558,7 +558,7 @@ impl<'a> Reader<'a> {
                 let value = self.value(rt, tag, depth)?;
                 let key = self.string()?;
                 if !matches!(value, Value::Null) && !key.starts_with('\0') {
-                    owner.borrow_mut().insert(key, value);
+                    object_slots::insert(&mut owner.borrow_mut(), key, value);
                 }
             }
             return Err("KS deserialization item limit".into());

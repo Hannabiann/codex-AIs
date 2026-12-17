@@ -6,6 +6,11 @@ use super::*;
 fn object(fields: HashMap<String, Value>) -> Value {
     Value::ReadOnlyObject(Rc::new(RefCell::new(fields)))
 }
+fn auth_param(values: &std::collections::BTreeMap<String, crate::db::ConfigValue>) -> Value {
+    let mut fields = config(values);
+    fields.insert("\0typename".into(), Value::String("AuthParam".into()));
+    object(fields)
+}
 fn config(
     values: &std::collections::BTreeMap<String, crate::db::ConfigValue>,
 ) -> HashMap<String, Value> {
@@ -216,7 +221,7 @@ impl Runtime<'_> {
         if let Some(dir) = dirs.iter().find(|d| d.path == self.path) {
             if let Value::Object(this) = &self.scopes[0].borrow()["this"] {
                 this.borrow_mut()
-                    .insert("AuthParam".into(), object(config(&dir.auth)));
+                    .insert("AuthParam".into(), auth_param(&dir.auth));
             }
         }
         // PathPool enumerates the routing table: longest paths first, then name.
@@ -230,7 +235,12 @@ impl Runtime<'_> {
         });
         let paths = array(ordered.into_iter().map(|dir| {
             let mut fields = config(&dir.properties);
-            fields.insert("AuthParam".into(), object(config(&dir.auth)));
+            fields.insert("\0typename".into(), Value::String("BaseVirtualDir".into()));
+            fields.insert(
+                "\0mapped".into(),
+                Value::String(dir.mapped_to.clone().into()),
+            );
+            fields.insert("AuthParam".into(), auth_param(&dir.auth));
             // The original routing entries expose the configured BaseN mounts
             // as a one-based vol array. Export opens a separate database from
             // these descriptors; preserve RedactN, without sharing foreign
@@ -256,6 +266,16 @@ impl Runtime<'_> {
                         object(HashMap::from([
                             ("FileName".into(), Value::String(path.into())),
                             (
+                                "OpenExclusive".into(),
+                                Value::Bool(
+                                    match dir.properties.get(&format!("Exclusive{index}")) {
+                                        Some(crate::db::ConfigValue::Integer(n)) => *n != 0,
+                                        Some(crate::db::ConfigValue::Text(s)) => s == "1",
+                                        _ => false,
+                                    },
+                                ),
+                            ),
+                            (
                                 "readOnly".into(),
                                 Value::Bool(!match dir.properties.get(&format!("Redact{index}")) {
                                     Some(crate::db::ConfigValue::Integer(n)) => *n != 0,
@@ -276,6 +296,40 @@ impl Runtime<'_> {
             app.borrow_mut().insert("Paths".into(), paths);
         }
         self
+    }
+    // Native List(area, Application.Paths[i]) searches the selected directory,
+    // not the caller's database. An admin lookup must not run the other KS
+    // startup or share the other executor's database handle.
+    pub(super) fn path_base(&self, dir: &Object) -> Result<Option<Value>, Fault> {
+        if !dir.borrow().contains_key("\0mapped")
+            || !self.settings_paths().iter().any(|p| Rc::ptr_eq(p, dir))
+        {
+            return Ok(None);
+        }
+        if let Some(db @ Value::Database(_)) = dir.borrow().get("\0path_base").cloned() {
+            return Ok(Some(db));
+        }
+        let path = dir
+            .borrow()
+            .get("Path")
+            .map(Value::text)
+            .unwrap_or_default();
+        let db = if path.eq_ignore_ascii_case(&self.path) {
+            self.database_for(0)?
+        } else if self.path.trim_matches('/').eq_ignore_ascii_case("admin") {
+            let scope = self
+                .dbhost
+                .as_ref()
+                .ok_or("DataBase host not configured")?
+                .borrow_mut()
+                .open_catalog(&path)?;
+            let Some(scope) = scope else { return Ok(None) };
+            self.database_for(scope)?
+        } else {
+            return Ok(None);
+        };
+        dir.borrow_mut().insert("\0path_base".into(), db.clone());
+        Ok(Some(db))
     }
     /// Only serializable backup descriptors cross catalog scopes. Functions and
     /// database handles belong to their original runtime and are never shared.
@@ -406,6 +460,8 @@ impl Runtime<'_> {
                 && matches!(path, "/99" | "/99/")
                 && matches!(request.method.as_str(), "PUT" | "POST")
                 && matches!(command, "savebinpdf" | "savesigforpdf");
+        self.maintenance_upload.get_mut().take();
+        self.package_import = None;
         self.maintenance_allowed = !scheduled && request.user.is_some()
             && request.method == "POST" && matches!(path, "/20a" | "/20a/")
             && command == "mgmt";
@@ -416,6 +472,15 @@ impl Runtime<'_> {
         self.exchange_access.request = !scheduled && request.user.is_some()
             && request.method == "POST" && matches!(path, "/20a" | "/20a/")
             && command.eq_ignore_ascii_case("senddocs");
+        // A manual transfer posts its own URL job then waits synchronously.
+        // Only its authenticated submitter may join it on this executor.
+        if self.exchange_access.request {
+            self.exchange_access.join_mode = match participant_mode.as_str() {
+                "1" => Some("11"),
+                "4" => Some("12"),
+                _ => None,
+            };
+        }
         self.exchange_access.scheduled = exchange::scheduled_target(scheduled, &self.path, &request.target);
         // After signing, Word calls the history script with an authenticated
         // GET. KS selects the owner (case, basis or act) from the event rules.
@@ -426,6 +491,7 @@ impl Runtime<'_> {
         self.document_write_allowed = !scheduled
             && request.user.is_some()
             && (self.registration_write_allowed || self.history_callback || matches!(path, "/99" | "/99/")
+                || self.exchange_access.request && matches!(participant_mode.as_str(), "2" | "5" | "10" | "15")
                 // /users is authenticated against its own configured ACL before
                 // KS starts. Its native account form saves groups, H (disabled)
                 // and expiration in UserBase via POST users?users.
@@ -503,11 +569,11 @@ impl Runtime<'_> {
                 Value::Native("path.SaveCalendarAccess".into()),
             );
         }
-        let directory = Rc::new(RefCell::new(directory.borrow().clone()));
-        // Base belongs to BaseVirtualDir, not to the HTTP Connection. Keep it
-        // on Request.PathObject; copying it here also exposes an unintended
-        // global Base to scripts which did not declare one.
-        directory.borrow_mut().remove("Base");
+        // A Connection owns only the current request. Copying the virtual
+        // directory here leaks its settings and startup variables into KS
+        // functions, where they can shadow the script's own declarations.
+        // The directory itself stays available on Request.PathObject.
+        let directory = Rc::new(RefCell::new(HashMap::<String, Value>::new()));
         directory
             .borrow_mut()
             .insert("\0typename".into(), Value::String("Connection".into()));
@@ -522,9 +588,6 @@ impl Runtime<'_> {
             ("DeflateLevel".into(), Value::numeric(0.0)),
             ("RealIP".into(), Value::numeric(0.0)),
         ]));
-        directory
-            .borrow_mut()
-            .insert("Globals".into(), listener_globals.clone());
         path_object
             .borrow_mut()
             .insert("Globals".into(), listener_globals);
@@ -544,13 +607,12 @@ impl Runtime<'_> {
             .borrow_mut()
             .insert("CharSet".into(), Value::String("windows-1251".into()));
         // This listener is mounted at the HTTP root; it has no reverse-proxy prefix.
-        self.scopes[0].borrow_mut().insert(
-            "Server".into(),
-            object(HashMap::from([(
-                "prefix".into(),
-                Value::String(String::new().into()),
-            )])),
-        );
+        let server = object(HashMap::from([
+            ("\0typename".into(), Value::String("Server".into())),
+            ("prefix".into(), Value::String("".into())),
+        ]));
+        directory.borrow_mut().insert("Server".into(), server.clone());
+        self.scopes[0].borrow_mut().insert("Server".into(), server);
         let Value::Object(dir) = self.get("this").map_err(|e| e.to_string())? else {
             return Err("catalog object missing".into());
         };
@@ -824,6 +886,14 @@ impl Runtime<'_> {
         Ok(None)
     }
     pub fn end_request(&mut self) {
+        // An exception between postJob and waitForJobEnd cannot leave an
+        // already claimed job running with no worker assigned to it.
+        if self.exchange_access.reserved {
+            self.exchange_access.reserved = false;
+            if let Err(e) = self.fail_scheduled_job("Запрос завершён до выполнения задания") {
+                crate::runtime_logs::error("Joined At job", &e);
+            }
+        }
         self.registry_write_allowed = false;
         if let Some((before, _)) = self.registry_overlay.take() {
             self.registry = Some(before);
@@ -844,6 +914,8 @@ impl Runtime<'_> {
         });
         self.numeric_arrays.clear();
         self.schema_fields.clear();
+        #[cfg(windows)]
+        self.last_log.get_mut().take();
         self.document_write_allowed = false;
         self.history_callback = false;
         self.defer_topic_filters = false;
@@ -856,6 +928,8 @@ impl Runtime<'_> {
         self.scheduled_request = false;
         self.registration_write_allowed = false;
         self.attachment_write_allowed = false;
+        self.maintenance_upload.get_mut().take();
+        self.package_import = None;
         self.maintenance_allowed = false;
         self.archive_access = archive::Access::default();
         self.exchange_access.abort();
@@ -866,6 +940,7 @@ impl Runtime<'_> {
         self.document_edits.borrow_mut().clear();
         self.http_input = InputStream::value(&[]);
         if let Some(host) = &self.dbhost {
+            host.borrow_mut().end_write_batches();
             host.borrow().finish_profile();
         }
         for object in self.document_vars.borrow().values() {
@@ -909,25 +984,73 @@ impl Runtime<'_> {
             && match script.to_ascii_lowercase().as_str() {
                 "newjudandholiday" => mode == "3",
                 "regletters" => matches!(mode.as_str(), "3" | "5" | "7"),
+                "senddocs" => self.exchange_access.request
+                    && self.exchange_access.join_mode == Some(mode.as_str()),
                 _ => false,
             }
             && matches!(principal.get("oidJobCreator"), Some(Value::Number(oid)) if oid.is_finite() && *oid > 0.0)
     }
-    /// The catalog owner cannot block waiting for its own At queue. Run the
-    /// authenticated calendar job at this explicit join point, retaining the
-    /// native job's status, completion signal and exception handling. Other
-    /// queued work is left to the scheduler; HTTP metadata is restored even
-    /// when the job fails.
-    pub(super) fn run_waited_calendar_job(
+    /// Called from inside the synchronous postJob critical section, after
+    /// the new job was appended. Do not post a second wakeup on the owner:
+    /// the current executor would end up waiting on a worker in its own pool.
+    pub(super) fn reserve_joined_job(&mut self) -> Result<bool, Fault> {
+        let Some(mode) = self.exchange_access.join_mode else { return Ok(false); };
+        if self.exchange_access.reserved || self.scheduled_job.is_some() || !self.exchange_access.request {
+            return Ok(false);
+        }
+        let Value::Object(queue) = self.get("mp_g_JobsQueue")? else { return Ok(false); };
+        let (next, jobs) = {
+            let q = queue.borrow();
+            let (Some(Value::Number(next)), Some(Value::Array(jobs))) =
+                (q.get("nNextId"), q.get("aJobs")) else { return Ok(false); };
+            (next.as_f64(), jobs.clone())
+        };
+        let pending = self.get("MP_AT_JOB_STATE_PENDING")?.number()?;
+        let job = {
+            let entries = jobs.borrow();
+            let Some(Value::Number(n)) = entries.get("length") else { return Ok(false); };
+            let Some(index) = (n.as_f64() as usize).checked_sub(1) else { return Ok(false); };
+            let Some(Value::Object(job)) = entries.get(&index.to_string()) else { return Ok(false); };
+            job.clone()
+        };
+        {
+            let data = job.borrow();
+            if !matches!(data.get("idJob"), Some(Value::Number(v)) if v.as_f64() == next - 1.0)
+                || !matches!(data.get("nJobState"), Some(Value::Number(n)) if *n == pending)
+                || !matches!(data.get("oidJobCreator"), Some(Value::Number(n)) if *n > 0.0)
+                || !matches!(data.get("sJobUrlName"), Some(Value::String(s)) if s.borrow().eq_ignore_ascii_case("senddocs"))
+                || !data.get("nJobPagemode").is_some_and(|v| v.text() == mode)
+            {
+                return Ok(false);
+            }
+        }
+        self.assign_member(Value::Object(job.clone()), "nJobState".into(), self.get("MP_AT_JOB_STATE_EXECUTES")?)?;
+        self.scheduled_job = Some(job.clone());
+        self.exchange_access.reserved = true;
+        self.assign_member(Value::Object(job), "sJobStatus".into(), Value::String("выполняется".into()))?;
+        Ok(true)
+    }
+
+    /// Join a synchronously submitted KS job while preserving its completion
+    /// signal, status, creator and exception handling. Restore HTTP metadata
+    /// even if the nested KS program fails.
+    pub(super) fn run_waited_job(
         &mut self,
         args: &[Value],
         receiver: Option<&Value>,
     ) -> Result<Option<Value>, Fault> {
-        if !self.document_write_allowed
-            || self.scheduled_request
-            || args.len() != 2
-            || args[1].number()? != -1.0
-        {
+        if self.scheduled_request || args.len() != 2 || args[1].number()? != -1.0 {
+            return Ok(None);
+        }
+        if self.exchange_access.reserved {
+            let job = self.scheduled_job.clone().ok_or("Missing reserved KS job")?;
+            let id = args[0].number()?;
+            if !matches!(job.borrow().get("idJob"), Some(Value::Number(v)) if *v == id) {
+                return Err("The wait does not match the posted KS job".into());
+            }
+            return self.execute_joined_job(job);
+        }
+        if !self.document_write_allowed {
             return Ok(None);
         }
         let Some(Value::Object(queue)) = receiver else {
@@ -956,20 +1079,6 @@ impl Runtime<'_> {
         if !matches!(job.borrow().get("nJobState"), Some(Value::Number(n)) if *n == pending) {
             return Ok(None);
         }
-        let execute = job
-            .borrow()
-            .get("_executeJob")
-            .cloned()
-            .ok_or("calendar job has no executor")?;
-        let request = self.get("Request")?;
-        let mut fields = match &request {
-            Value::ReadOnlyObject(fields) | Value::Object(fields) => fields.borrow().clone(),
-            _ => return Err("calendar job has no request context".into()),
-        };
-        let directory = match self.scopes[0].borrow().get("this").cloned() {
-            Some(Value::Object(directory)) => directory,
-            _ => return Err("calendar job has no directory context".into()),
-        };
         let (now, _, _) = super::super::scheduler::clock()?;
         if !self.scheduler.take_once(&format!("{}/~mp_at", self.path.trim_end_matches('/')), now) {
             // Its At invocation has already left the timer table. Let the
@@ -979,6 +1088,19 @@ impl Runtime<'_> {
         self.assign_member(Value::Object(job.clone()), "nJobState".into(), self.get("MP_AT_JOB_STATE_EXECUTES")?)?;
         self.assign_member(Value::Object(job.clone()), "sJobStatus".into(), Value::String("выполняется".into()))?;
         drop(claim);
+        self.execute_joined_job(job)
+    }
+
+    fn execute_joined_job(&mut self, job: Object) -> Result<Option<Value>, Fault> {
+        let execute = job.borrow().get("_executeJob").cloned().ok_or("KS job has no executor")?;
+        let mut fields = match self.get("Request")? {
+            Value::ReadOnlyObject(fields) | Value::Object(fields) => fields.borrow().clone(),
+            _ => return Err("KS job has no request context".into()),
+        };
+        let directory = match self.scopes[0].borrow().get("this").cloned() {
+            Some(Value::Object(directory)) => directory,
+            _ => return Err("KS job has no directory context".into()),
+        };
         let saved_globals = self.scopes[0].borrow().clone();
         let saved_directory = directory.borrow().clone();
         if let Some((globals, _, properties)) = &self.request_baseline {
@@ -1007,6 +1129,8 @@ impl Runtime<'_> {
             }
         }
         self.scheduled_request = false;
+        self.scheduled_job = None;
+        self.exchange_access.reserved = false;
         *self.scopes[0].borrow_mut() = saved_globals;
         *directory.borrow_mut() = saved_directory;
         result?;

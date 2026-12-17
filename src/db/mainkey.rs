@@ -151,6 +151,14 @@ impl MainKey {
             .any(|entry| u16at(entry, 6) == area && u16at(entry, 8) == attr)
     }
 
+    /// The first word of a ten-byte K descriptor is the change counter
+    /// for that index. The descriptor for (65535, 0) is always MainKey.
+    pub(super) fn version(&self) -> u16 {
+        self.directory.chunks_exact(10)
+            .find(|entry| u16at(entry, 6) == u16::MAX && u16at(entry, 8) == 0)
+            .map(|entry| u16at(entry, 0))
+            .expect("verified MainKey descriptor")
+    }
     pub(super) fn snapshot_size(&self) -> u64 {
         self.size
     }
@@ -449,6 +457,24 @@ impl MainKey {
         }
         Ok(())
     }
+    pub(super) fn record_payload(&mut self, entry: Entry) -> Result<Vec<u8>, String> {
+        crate::execution::check()?;
+        if entry.block == u32::MAX { return Err("Deleted MainKey entry".into()); }
+        let offset = self.offset(entry.block);
+        let header = self.header;
+        // Validate the MainKey checksum on the header already requested by
+        // the C-stream reader, instead of seeking and reading it twice.
+        super::payload_from_reader(&header, self.size, offset, |p, n| {
+            let bytes = self.read(p, n)?;
+            if p == offset && (bytes[4] != b'C' || u16at(&bytes, 5) != entry.checksum) {
+                return Err(format!(
+                    "MainKey/record header mismatch for OID {}",
+                    entry.oid
+                ));
+            }
+            Ok(bytes)
+        })
+    }
     pub(super) fn record(&mut self, entry: Entry) -> Result<super::fields::Record, String> {
         crate::execution::check()?;
         if entry.block == u32::MAX {
@@ -463,20 +489,7 @@ impl MainKey {
                 return Ok(record);
             }
         }
-        let offset = self.offset(entry.block);
-        let header = self.header;
-        // Validate the MainKey checksum on the header already requested by
-        // the C-stream reader, instead of seeking and reading it twice.
-        let payload = super::payload_from_reader(&header, self.size, offset, |p, n| {
-            let bytes = self.read(p, n)?;
-            if p == offset && (bytes[4] != b'C' || u16at(&bytes, 5) != entry.checksum) {
-                return Err(format!(
-                    "MainKey/record header mismatch for OID {}",
-                    entry.oid
-                ));
-            }
-            Ok(bytes)
-        })?;
+        let payload = self.record_payload(entry)?;
         let record = super::fields::parse_record(&payload)
             .map_err(|e| format!("OID {} block {}: {e}", entry.oid, entry.block))?;
         if record.integer(0x400) != Some(entry.oid) {
@@ -790,8 +803,7 @@ impl MainKey {
                 &|oid, key| {
                     if let Ok(i) = ids.binary_search(&oid) {
                         let mut keys = keys.borrow_mut();
-                        let lower = super::decode(key).to_lowercase();
-                        let key = encoding_rs::WINDOWS_1251.encode(&lower).0.into_owned();
+                        let key = super::text_sort_key(key);
                         if keys[i].as_ref().is_none_or(|previous| {
                             if descending {
                                 &key > previous

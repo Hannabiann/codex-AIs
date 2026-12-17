@@ -11,6 +11,8 @@ mod shared_query;
 mod text_column;
 pub mod text_query;
 mod word_tokens;
+pub(crate) mod sort_key;
+pub(crate) use word_tokens::{compare_text_to, text_key as text_sort_key};
 pub mod volume;
 use encoding_rs::WINDOWS_1251;
 use fields::{parse_record, Record};
@@ -321,7 +323,7 @@ impl Db4Engine {
         &mut self,
         root: &Path,
         name: &str,
-    ) -> Result<(schema::Schema, String), String> {
+    ) -> Result<(Arc<schema::Schema>, String), String> {
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         let path = script_volume_path(&root, name);
         let canonical = path
@@ -330,8 +332,7 @@ impl Db4Engine {
         if !canonical.starts_with(&root) {
             return Err("Base.Open outside data root".into());
         }
-        mainkey::MainKey::open(&canonical)?;
-        let schema = schema::Schema::read(&canonical)?;
+        let schema = writer::cascade::read_schema(&mut mainkey::MainKey::open(&canonical)?)?;
         self.register(&root, &path, &mut HashSet::new())?;
         let key = self
             .volumes
@@ -693,14 +694,13 @@ impl Db4Engine {
                 op,
                 value,
             } if matches!(kind, 2 | 3) => self.with_reader(v, |tree| {
+                if *kind == 2 {
+                    let compare = compare_text_to(value);
+                    return tree
+                        .text_candidates(area.id, *attribute, |key| op.accepts(compare(key)));
+                }
                 tree.text_candidates(area.id, *attribute, |key| {
-                    let text = decode(key);
-                    let comparison = if *kind == 3 {
-                        crate::ks::sql::numeric_cmp(&text, value)
-                    } else {
-                        Some(text.to_lowercase().cmp(&value.to_lowercase()))
-                    };
-                    comparison.is_some_and(|c| op.accepts(c))
+                    crate::ks::sql::numeric_cmp(&decode(key), value).is_some_and(|c| op.accepts(c))
                 })
             }),
             Predicate::Compare { .. } => {
@@ -1068,6 +1068,13 @@ impl Db4Engine {
                 return Ok(RecordLookup::Deleted);
             }
             index.record(entry).map(RecordLookup::Present)
+        })
+    }
+    fn record_payload(&self, oid: u32, preferred: &str) -> Result<Option<Vec<u8>>, String> {
+        let Some(v) = self.volume_id(preferred)? else { return Ok(None); };
+        self.with_reader(v, |index| {
+            let Some(entry) = index.lookup(oid)? else { return Ok(None); };
+            index.record_payload(entry).map(Some)
         })
     }
     fn visit_links(

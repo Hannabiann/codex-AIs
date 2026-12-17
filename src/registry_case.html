@@ -1,0 +1,109 @@
+<script>
+(function () {
+    // The synchronous IE picker is called from inside an Ajax callback.
+    // Keep the KS lookup and the form's own validation and submit handlers.
+    var search = window.js_searchCaseNumByAjaxCommon;
+    var form = document.getElementById('id__form');
+    if (!form || typeof search !== 'function' || typeof window.showModalDialog === 'function' ||
+        !window.HTMLDialogElement || !window.TextDecoder || !window.fetch ||
+        !/showModalDialog\s*\(/.test(search) || !/commonajaxpm&mode=0/.test(search)) return;
+
+    // encodeURIComponent would turn the Cyrillic court prefix into UTF-8.
+    var bytes = new Uint8Array(256);
+    for (var i = 0; i < bytes.length; i++) bytes[i] = i;
+    var chars = new TextDecoder('windows-1251').decode(bytes);
+    function encode(value) {
+        return value.replace(/[^a-zA-Z0-9_.~-]/g, function (c) {
+            var b = chars.indexOf(c);
+            if (b < 0) throw new Error('charset');
+            return '%' + ('0' + b.toString(16)).slice(-2);
+        });
+    }
+    function choose(rows, done) {
+        var dialog = document.createElement('dialog');
+        dialog.setAttribute('aria-label', 'Список найденных дел');
+        dialog.style.cssText = 'border:1px solid #999;max-height:70vh;min-width:17em;padding:1em';
+        var title = document.createElement('strong');
+        title.textContent = 'Список найденных дел';
+        dialog.appendChild(title);
+        var chosen;
+        function button(text, row) {
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.textContent = text;
+            b.style.cssText = 'display:block;width:100%;margin-top:.5em;padding:.35em;cursor:pointer';
+            b.onclick = function () { chosen = row; dialog.close(); };
+            dialog.appendChild(b);
+        }
+        rows.forEach(function (row) { button(row.name, row); });
+        button('Отмена');
+        dialog.onclose = function () { dialog.remove(); if (chosen) done(chosen); };
+        document.body.appendChild(dialog);
+        dialog.showModal();
+    }
+    form.addEventListener('input', function (event) {
+        var field = event.target;
+        if (field.type !== 'text' || !field.id || field.id !== field.name) return;
+        var key = document.getElementById(field.id + '_oid');
+        if (key && key.form === form && key.type === 'hidden') key.value = '';
+    });
+    var pending = false;
+    window.js_searchCaseNumByAjaxCommon = function (prefix, name, required, mode, target, callback, block) {
+        var input = document.getElementById(name);
+        var oid = document.getElementById(name + '_oid');
+        if (!input || !oid || input.form !== form || oid.form !== form || oid.type !== 'hidden' ||
+            (target && target != 1) || block === false) return search.apply(this, arguments);
+        if (pending) return;
+        var query = input.value;
+        oid.value = '';
+        if (!query || query === prefix) return search.apply(this, arguments);
+        function apply(row) {
+            if (input.value !== query) return;
+            input.value = row.name;
+            oid.value = row.oid;
+            if (callback) callback();
+            if (!required && mode) js_reloadToPagemode(mode);
+        }
+        var body;
+        try { body = 'num=' + encode(query); }
+        catch (_) { alert('Проверьте символы в номере дела'); return; }
+        var controller = new AbortController();
+        var timer = setTimeout(function () { controller.abort(); }, 90000);
+        function unlock() {
+            clearTimeout(timer);
+            pending = false;
+            form.inert = false;
+            form.removeAttribute('aria-busy');
+        }
+        pending = true;
+        form.inert = true;
+        form.setAttribute('aria-busy', 'true');
+        fetch('/20a?commonajaxpm&mode=0', {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=windows-1251'},
+            body: body
+        }).then(function (response) {
+            if (!response.ok) throw new Error('lookup');
+            return response.arrayBuffer();
+        }).then(function (raw) {
+            var data = JSON.parse(new TextDecoder('windows-1251').decode(raw));
+            var rows = data.ascCases;
+            unlock();
+            if (input.value !== query) return;
+            if (data.bfTooMany || rows.length >= 50) {
+                alert('Найдено более 50 дел, необходимо уточнить номер');
+            } else if (!rows.length) {
+                alert('Не найдено ни одного дела, необходимо уточнить номер');
+            } else if (rows.length === 1) {
+                apply(rows[0]);
+            } else {
+                choose(rows, apply);
+            }
+        }).catch(function () {
+            unlock();
+            alert('Не удалось получить список дел. Повторите поиск.');
+        });
+    };
+})();
+</script>

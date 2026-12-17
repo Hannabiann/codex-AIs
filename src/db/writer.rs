@@ -14,6 +14,8 @@ pub(crate) mod registry;
 #[path = "writer_user_index.rs"]
 mod user_index;
 use super::word_tokens::text_key;
+#[path = "writer_mode4.rs"]
+mod mode4;
 
 /// VirtualText containing one unformatted run. Native ToStream requires
 /// the object descriptor even when there are no styles or embedded images.
@@ -22,13 +24,55 @@ pub(crate) fn plain_text(data: Vec<u8>) -> Result<Value, String> {
     let mut run = vec![1, 0, 1, 0, 0, 0];
     run.extend(length.to_le_bytes());
     run.extend([0, 0]);
-    let mut metadata = vec![12, 0, 12, 0];
-    metadata.extend(crc16(&run).to_le_bytes());
-    metadata.extend(run);
-    Ok(Value::TextWithMetadata { data, metadata })
+    Ok(framed_text(data, &run))
+}
+
+fn needs_word_separator(bytes: &[u8]) -> bool {
+    bytes.last().is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b,
+            0 | 1 | 4 | 5 | b'/' | b'\\' | 128 | 129 | 131 | 138 | 140..=144 |
+            154 | 156..=159 | 161..=163 | 165 | 168 | 170 | 175 | 178..=180 |
+            184 | 186 | 188..=255))
+}
+
+/// Text parts inserted into an in-memory document are distinct paragraphs.
+/// The stored form terminates a word at a part boundary, without changing
+/// the stream or its cursor as seen by the script.
+pub(crate) fn text_paragraphs(parts: Vec<(u16, Vec<u8>)>) -> Result<Value, String> {
+    let count = u16::try_from(parts.len()).map_err(|_| "Too many text objects")?;
+    let mut runs = count.to_le_bytes().to_vec();
+    let mut data = Vec::new();
+    for (format, bytes) in parts {
+        let start = data.len();
+        if bytes.len() > MAX_FIELD.saturating_sub(start) {
+            return Err("Text is too large".into());
+        }
+        // SaveTo stores CR as a space inside a text object. LF and tab
+        // survive as distinct bytes. Do not edit the caller's stream.
+        data.extend(bytes.iter().map(|&b| if b == b'\r' { b' ' } else { b }));
+        // CP1251 letters, numbers, path separators and special text markers.
+        // In particular, punctuation, existing whitespace and № stay intact.
+        if needs_word_separator(&bytes) {
+            data.push(b' ');
+        }
+        if data.len() > MAX_FIELD { return Err("Text is too large".into()); }
+        runs.extend(1u16.to_le_bytes());
+        runs.extend(format.to_le_bytes());
+        runs.extend(((data.len() - start) as u32).to_le_bytes());
+        runs.extend(0u16.to_le_bytes());
+    }
+    Ok(framed_text(data, &runs))
+}
+
+fn framed_text(data: Vec<u8>, runs: &[u8]) -> Value {
+    let mut metadata = Vec::new();
+    mode4::frames(&mut metadata, runs, runs.len() > 12);
+    Value::TextWithMetadata { data, metadata }
 }
 
 pub(super) fn crc16(bytes: &[u8]) -> u16 {
+    update_crc16(0, bytes)
+}
+pub(crate) fn update_crc16(mut crc: u16, bytes: &[u8]) -> u16 {
     const fn table() -> [u16; 256] {
         let mut result = [0u16; 256];
         let mut i = 0;
@@ -49,7 +93,6 @@ pub(super) fn crc16(bytes: &[u8]) -> u16 {
         result
     }
     const TABLE: [u16; 256] = table();
-    let mut crc = 0u16;
     for &byte in bytes {
         crc = crc.wrapping_shl(8) ^ TABLE[(crc >> 8) as usize] ^ byte as u16;
     }
@@ -64,17 +107,10 @@ fn short(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
     out.extend_from_slice(bytes);
     Ok(())
 }
-fn text(out: &mut Vec<u8>, data: &[u8]) -> Result<(), String> {
+fn text(out: &mut Vec<u8>, data: &[u8], compress: bool) -> Result<(), String> {
     let mut stream = (data.len() as u32).to_le_bytes().to_vec();
     stream.extend_from_slice(data);
-    for chunk in stream.chunks(65000) {
-        // Native framing allows uncompressed blocks (packed == plain).
-        let n = chunk.len() as u16;
-        out.extend(n.to_le_bytes());
-        out.extend(n.to_le_bytes());
-        out.extend(crc16(chunk).to_le_bytes());
-        out.extend_from_slice(chunk);
-    }
+    mode4::frames(out, &stream, compress);
     Ok(())
 }
 fn zlib(out: &mut Vec<u8>, data: &[u8]) -> Result<(), String> {
@@ -103,6 +139,16 @@ fn zlib(out: &mut Vec<u8>, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 pub(crate) fn encode_record(record: &Record) -> Result<Vec<u8>, String> {
+    encode(record, false)
+}
+
+/// KS SaveTo can compress new text; retain the established DB4 commit
+/// encoding and prefer the exact stored payload for unmodified documents.
+pub(crate) fn encode_stream_record(record: &Record) -> Result<Vec<u8>, String> {
+    encode(record, true)
+}
+
+fn encode(record: &Record, compress: bool) -> Result<Vec<u8>, String> {
     if record.fields.is_empty() || record.fields.len() > u16::MAX as usize {
         return Err("DB40 field count limit".into());
     }
@@ -133,11 +179,11 @@ pub(crate) fn encode_record(record: &Record) -> Result<Vec<u8>, String> {
             (12, Value::Timestamp(v)) => out.extend(v),
             (13, Value::Decimal(v)) => out.extend(v),
             (4, Value::Text(v)) => {
-                text(&mut out, v)?;
+                text(&mut out, v, compress)?;
                 out.extend(0u32.to_le_bytes());
             }
             (4, Value::TextWithMetadata { data, metadata }) => {
-                text(&mut out, data)?;
+                text(&mut out, data, compress)?;
                 out.extend((metadata.len() as u32).to_le_bytes());
                 out.extend(metadata);
             }
@@ -1077,43 +1123,63 @@ pub(crate) fn annotation_crc(bytes: &[u8]) -> u16 {
     key.push(0);
     crc16(&key)
 }
+/// IDs arrive in MainKey order. Hold at most one 2048-ID group, even
+/// when rebuilding a volume with millions of records.
 fn oid_map(ids: impl Iterator<Item = u32>) -> Vec<u8> {
-    let mut groups = BTreeMap::<u32, Vec<u16>>::new();
-    for oid in ids {
-        groups
-            .entry(oid >> 11)
-            .or_default()
-            .push((oid & 2047) as u16);
-    }
     let mut out = Vec::new();
-    for (key, ids) in groups {
-        let mut compressed = Vec::new();
-        let mut previous = 0u16;
-        for &id in &ids {
-            let mut n = id - previous;
-            previous = id;
-            let mut digits = vec![(n & 127) as u8];
-            n >>= 7;
-            while n > 0 {
-                digits.push((n & 127) as u8 | 128);
-                n >>= 7;
-            }
-            compressed.extend(digits.into_iter().rev());
+    let mut offsets = Vec::new();
+    let mut group = 0;
+    for oid in ids {
+        let next = oid >> 11;
+        if next != group {
+            debug_assert!(next > group);
+            push_oid_bucket(&mut out, group, &offsets);
+            offsets.clear();
+            group = next;
         }
-        compressed.push(0);
-        if ids[0] != 0 && compressed.len() + 2 < 256 {
-            out.extend((key | 0x80000000).to_le_bytes());
-            out.extend((compressed.len() as u16).to_le_bytes());
-            out.extend(compressed);
-        } else {
-            out.extend(key.to_le_bytes());
-            let mut bits = [0u8; 256];
-            for id in ids {
-                bits[id as usize / 8] |= 1 << (id % 8);
-            }
-            out.extend(bits);
-        }
+        offsets.push((oid & 2047) as u16);
     }
+    push_oid_bucket(&mut out, group, &offsets);
+    finish_oid_map(out)
+}
+
+fn push_oid_bucket(out: &mut Vec<u8>, group: u32, offsets: &[u16]) {
+    if offsets.is_empty() {
+        return;
+    }
+    // A nonzero offset and at most 252 one-byte deltas can fit with
+    // length and terminator in fewer bytes than the 256-byte bitmap.
+    if offsets[0] != 0 && offsets.len() <= 252 {
+        let start = out.len();
+        out.extend((group | 0x8000_0000).to_le_bytes());
+        out.extend([0, 0]);
+        let mut previous = 0;
+        for &id in offsets {
+            let delta = id - previous;
+            previous = id;
+            // Offsets are 11 bits. Every delta fits in two base-128 bytes.
+            if delta >= 128 {
+                out.push(128 | (delta >> 7) as u8);
+            }
+            out.push((delta & 127) as u8);
+        }
+        out.push(0);
+        let size = out.len() - start - 6;
+        if size + 2 < 256 {
+            out[start + 4..start + 6].copy_from_slice(&(size as u16).to_le_bytes());
+            return;
+        }
+        out.truncate(start);
+    }
+    out.extend(group.to_le_bytes());
+    let mut bits = [0u8; 256];
+    for &id in offsets {
+        bits[id as usize / 8] |= 1 << (id % 8);
+    }
+    out.extend(bits);
+}
+
+fn finish_oid_map(mut out: Vec<u8>) -> Vec<u8> {
     out.extend(u32::MAX.to_le_bytes());
     out.resize((out.len() + 7).div_ceil(1024) * 1024 - 7, 0);
     out
@@ -1183,11 +1249,9 @@ fn field_items(
             match &f.value {
                 Value::String(v) if matches!(field.kind, 2 | 3) => {
                     item.extend(oid.to_le_bytes());
-                    item.extend(if field.kind == 2 {
-                        text_key(v)
-                    } else {
-                        v.clone()
-                    });
+                    // Both string key types use the DB40 one-byte case table.
+                    // The original spelling remains in the record.
+                    item.extend(text_key(v));
                 }
                 Value::Integer(v) if field.kind == 5 => {
                     links.entry(*v).or_default().push(oid);
@@ -1221,29 +1285,54 @@ fn field_items(
     }
     sort_field_items(field.kind, entries)
 }
+// DB40 type 3 uses the signed 32-bit decimal prefix as an unsigned
+// primary key. Overflow saturates, so long identifiers often tie. The
+// complete upper-case bytes and then the OID break ties. SQL predicates
+// and document-list sort orders are separate operations.
+fn number_prefix(mut bytes: &[u8]) -> u32 {
+    while bytes.first().is_some_and(|b| matches!(b, b' ' | b'\t'..=b'\r')) {
+        bytes = &bytes[1..];
+    }
+    let negative = bytes.first() == Some(&b'-');
+    if negative || bytes.first() == Some(&b'+') {
+        bytes = &bytes[1..];
+    }
+    let limit = i32::MAX as u32 + u32::from(negative);
+    let mut magnitude = 0u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        magnitude = magnitude.saturating_mul(10).saturating_add(u32::from(byte - b'0'));
+        if magnitude >= limit {
+            magnitude = limit;
+            break;
+        }
+    }
+    if negative { magnitude.wrapping_neg() } else { magnitude }
+}
+
+fn number_string_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    number_prefix(&a[4..]).cmp(&number_prefix(&b[4..]))
+        .then_with(|| a[4..].cmp(&b[4..]))
+        .then_with(|| u32at(a, 0).cmp(&u32at(b, 0)))
+}
+
 fn sort_field_items(kind: u16, mut entries: Vec<Vec<u8>>) -> Result<(Vec<Vec<u8>>, bool), String> {
     if kind == 3 {
-        let numeric = entries
-            .iter()
-            .map(|e| crate::ks::sql::numeric_sort_key(&super::decode(&e[4..])))
-            .collect::<Option<Vec<_>>>();
-        if let Some(keys) = numeric {
-            let mut keyed = keys.into_iter().zip(entries).collect::<Vec<_>>();
-            keyed.sort_unstable_by(|(ak, a), (bk, b)| {
-                ak.cmp(bk).then_with(|| u32at(a, 0).cmp(&u32at(b, 0)))
-            });
-            let mut entries = keyed.into_iter().map(|(_, e)| e).collect::<Vec<_>>();
-            entries.dedup();
-            return Ok((entries, true));
+        for item in &mut entries {
+            let raw = item.get(4..).ok_or("short number-string index key")?;
+            if !super::word_tokens::is_text_key(raw) {
+                let folded = text_key(raw);
+                item[4..].copy_from_slice(&folded);
+            }
         }
     }
     entries.sort_by(|a, b| match kind {
         2 => a[4..]
             .cmp(&b[4..])
             .then_with(|| u32at(a, 0).cmp(&u32at(b, 0))),
-        3 => crate::ks::sql::numeric_cmp(&super::decode(&a[4..]), &super::decode(&b[4..]))
-            .unwrap()
-            .then_with(|| u32at(a, 0).cmp(&u32at(b, 0))),
+        3 => number_string_cmp(a, b),
         1 => (u16at(a, 0), a[2], a[3])
             .cmp(&(u16at(b, 0), b[2], b[3]))
             .then_with(|| u32at(a, 4).cmp(&u32at(b, 4))),

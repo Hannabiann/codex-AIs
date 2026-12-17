@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn find_archiver(root: &Path) -> Result<PathBuf, Fault> {
+pub(super) fn find_archiver(root: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     let candidates = vec![
         root.join("swapsend/7za.exe"),
@@ -19,7 +19,7 @@ pub(super) fn find_archiver(root: &Path) -> Result<PathBuf, Fault> {
     let candidates = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .flat_map(|p| [p.join("7zz"), p.join("7z"), p.join("7za")])
         .collect::<Vec<_>>();
-    candidates.into_iter().find(|p|p.is_file()).ok_or_else(||"Для обмена требуется 7-Zip: 7za.exe в swapsend/swapget (Windows), 7zz/7z/7za в PATH (Unix)".into())
+    candidates.into_iter().find(|p| p.is_file())
 }
 fn run(access: &Access, args: &[String]) -> Result<String, Fault> {
     let work = access.work.as_ref().ok_or("Exchange workspace missing")?;
@@ -29,7 +29,7 @@ fn run(access: &Access, args: &[String]) -> Result<String, Fault> {
         access
             .archiver
             .as_ref()
-            .ok_or("Exchange archiver missing")?,
+            .ok_or("Для 7z требуется 7za.exe в swapsend/swapget или 7zz/7z/7za в PATH на Unix")?,
     );
     command
         .args(args)
@@ -97,19 +97,15 @@ pub(super) fn xml_name(name: &str) -> bool {
         .and_then(|s| s.strip_suffix(".xml"))
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
-pub(super) fn pack(access: &Access, oid: u32, extension: &str) -> Result<(), Fault> {
-    if !matches!(extension, ".7z" | ".pkg") {
-        return Err("Неизвестный формат пакета".into());
+pub(super) fn pack(access: &Access, target: &str) -> Result<(), Fault> {
+    if !super::packet_name(target) {
+        return Err("Недопустимое имя архива".into());
     }
     let work = access.work.as_ref().ok_or("Exchange workspace missing")?;
     let entries = std::fs::read_dir(work)
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    let number = entries
-        .iter()
-        .filter(|e| e.path().extension().is_some_and(|s| s == &extension[1..]))
-        .count();
     let mut xml = entries
         .iter()
         .filter_map(|e| {
@@ -121,11 +117,17 @@ pub(super) fn pack(access: &Access, oid: u32, extension: &str) -> Result<(), Fau
     if xml.is_empty() {
         return Err("Не подготовлены XML для передачи".into());
     }
-    let target = format!("attach_{number}_{oid}{extension}");
-    if work.join(&target).exists() {
+    // Only regular XML inputs selected inside the dedicated workspace.
+    for name in &xml {
+        let entry = std::fs::symlink_metadata(work.join(name)).map_err(|e| e.to_string())?;
+        if !entry.is_file() || entry.file_type().is_symlink() {
+            return Err("Недопустимый источник XML".into());
+        }
+    }
+    if std::fs::symlink_metadata(work.join(target)).is_ok() {
         return Err("Пакет обмена уже существует".into());
     }
-    if extension == ".pkg" {
+    if target.to_ascii_lowercase().ends_with(".pkg") {
         if access.packet_size.is_some() {
             return Err(
                 "Для разбиения на почтовые части выберите формат 7z; .pkg передаётся одним файлом"
@@ -140,7 +142,7 @@ pub(super) fn pack(access: &Access, oid: u32, extension: &str) -> Result<(), Fau
     if let Some(size) = access.packet_size {
         args.push(format!("-v{size}b"));
     }
-    args.push(target);
+    args.push(target.to_owned());
     args.extend(xml);
     run(access, &args)?;
     Ok(())

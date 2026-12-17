@@ -188,8 +188,8 @@ impl Runtime<'_> {
         Ok(None)
     }
 
-    pub(super) fn attachment_shell(&self, values: &[Value]) -> Result<Value, Fault> {
-        if !self.attachment_write_allowed {
+    pub(super) fn attachment_shell(&mut self, values: &[Value]) -> Result<Value, Fault> {
+        if !self.in_exchange_workspace() && !self.attachment_write_allowed && !self.maintenance_allowed {
             return Err("attachment operations require authenticated registration".into());
         }
         let command = values
@@ -217,6 +217,18 @@ impl Runtime<'_> {
                 words.push(remaining[..end].to_string());
                 remaining = remaining[end..].trim_start();
             }
+        }
+        if self.in_exchange_workspace() {
+            return self.exchange_archive_command(&words, values);
+        }
+        if self.maintenance_allowed {
+            if words.get(1).is_some_and(|op|op=="x") {
+                return self.open_package(&words, values).map_err(|error| match error {
+                    Fault::Host(message) => Fault::Script(Value::ScriptException(message)),
+                    other => other,
+                });
+            }
+            return self.finish_package(&words);
         }
         let get = |name: &str| {
             self.attachment_destination(name)?

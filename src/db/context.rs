@@ -50,9 +50,10 @@ impl Drop for Measure<'_> {
 }
 struct Mount {
     writable: bool,
+    operational: std::sync::Arc<std::sync::atomic::AtomicBool>,
     volume: Volume,
     key: String,
-    schema: Schema,
+    schema: std::sync::Arc<Schema>,
     lease: Option<std::sync::Weak<crate::ks::database::VolumeLease>>,
 }
 fn conflict_text<'a>(
@@ -87,6 +88,10 @@ pub struct Contexts<E> {
     root: PathBuf,
     scopes: BTreeMap<u32, Vec<Mount>>,
     shared_scopes: BTreeMap<u32, (crate::ks::database::ScopeHandle, u64)>,
+    counters: BTreeMap<u32, crate::ks::database::MountCounters>,
+    // Per-scope target positions in a DataBase.Lock batch. Each lookup still
+    // checks the current mount generation and revalidates the canonical path.
+    write_batches: RefCell<BTreeMap<u32, BTreeMap<u16, (u32, usize)>>>,
     next_mount: u32,
     trace: bool,
     record_mounts: RefCell<ClockCache<(u32, u32), Option<u32>>>,
@@ -191,6 +196,8 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             root,
             scopes: BTreeMap::from([(0, vec![])]),
             shared_scopes: BTreeMap::new(),
+            write_batches: Default::default(),
+            counters: BTreeMap::from([(0, crate::ks::database::MountCounters { opened: 1, removed: 0 })]),
             next_mount: 1,
             trace: std::env::var_os("KODEKS_TRACE").is_some_and(|s| s == "1"),
             record_mounts: RefCell::new(ClockCache::default()),
@@ -213,20 +220,88 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             .volume_id(key)?
             .ok_or("initial database volume missing")?;
         let schema = Schema::read(&c.engine.volumes[v].path)?;
-        let volume = super::volume::metadata(&c.engine.volumes[v].path, c.next_mount)?;
+        let mut volume = super::volume::metadata(&c.engine.volumes[v].path, c.next_mount, 1, schema.signed)?;
+        volume.open_for_update = !volume.stats.file_read_only;
         c.scopes.get_mut(&0).unwrap().push(Mount {
             lease: None,
+            operational: Default::default(),
             writable: c.writable.contains(&super::volume_key(key)),
             volume,
             key: key.into(),
-            schema,
+            schema: schema.into(),
         });
         c.next_mount += 1;
         Ok(c)
     }
+    fn mount_file(
+        &mut self,
+        scope: u32,
+        path: &str,
+        flags: &[bool],
+        catalog_only: bool,
+    ) -> Result<Volume, OpenError> {
+        self.mounts(scope).map_err(OpenError::Unsupported)?;
+        if self.trace {
+            eprintln!("KS DataBase({scope}).Open: {path}, flags={flags:?}");
+        }
+        if self.mounts(scope).unwrap().len() >= 256 {
+            return Err(OpenError::Unsupported("DataBase mount limit".into()));
+        }
+        let resolved = super::script_volume_path(&self.root, path);
+        std::fs::metadata(&resolved).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => OpenError::Api(672, format!("File not found: {path}")),
+            _ => OpenError::Io(format!("DataBase({scope}).Open {path}: {e}")),
+        })?;
+        let (schema, key) = self
+            .extra
+            .mount_readonly(&self.root, path)
+            .map_err(OpenError::Unsupported)?;
+        let serial = self.counters.get(&scope).map_or(0, |c| c.opened)
+            .checked_add(1).ok_or_else(|| OpenError::Unsupported("Volume serial overflow".into()))?;
+        let mut volume = super::volume::metadata(&resolved, self.next_mount, serial, schema.signed)
+            .map_err(OpenError::Unsupported)?;
+        volume.open_for_update = !catalog_only && flags.first() == Some(&true)
+            && !volume.stats.file_read_only;
+        if self.mounts(scope).map_err(OpenError::Unsupported)?.iter().any(|m| m.key == key) {
+            return Err(OpenError::Api(953, "Том уже подключен".into()));
+        }
+        // A second database can hold the same file. Its operational-update
+        // flag follows the physical volume while any mount still holds it.
+        let operational = self.scopes.values().flatten().find(|m| m.volume.name == volume.name)
+            .map(|m|m.operational.clone()).unwrap_or_default();
+        self.attach(
+            scope,
+            Mount {
+                // The operup argument identifies a mount, not a DB40 header
+                // property. It must never confer write permission.
+                operational: operational.clone(),
+                writable: !catalog_only
+                    && (self.writable.contains(&super::volume_key(&key))
+                        || scope != 0
+                            && (self.user_administration || !self.writable.is_empty())
+                            && flags.first() == Some(&true)),
+                volume: volume.clone(),
+                lease: None,
+                key,
+                schema,
+            },
+        )?;
+        if flags.get(1) == Some(&true) {
+            operational.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.counters.entry(scope).or_default().opened = serial;
+        self.next_mount += 1;
+        self.publish_scope(scope).map_err(OpenError::Unsupported)?;
+        Ok(volume)
+    }
     fn attach(&mut self, scope: u32, mount: Mount) -> Result<(), OpenError> {
         // The implementation checks the aggregate during Open; its exception path
         // removes a rejected mount and rebuilds the old schema.
+        let first = self.mounts(scope).map_err(OpenError::Unsupported)?.is_empty();
+        if first { self.check_mount_budget(scope).map_err(OpenError::Unsupported)?; }
+        let schema = if first && !mount.schema.signed {
+            mount.schema.clone()
+        } else {
         let mut schema = self.schema(scope).map_err(OpenError::Unsupported)?;
         if let Err(conflict) = schema.merge_native(&mount.schema) {
             let message = conflict_text(
@@ -242,10 +317,10 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             }
             return Err(OpenError::Schema(message));
         }
+        std::sync::Arc::new(schema)
+        };
         self.scopes.get_mut(&scope).unwrap().push(mount);
-        self.schemas
-            .borrow_mut()
-            .insert(scope, std::sync::Arc::new(schema));
+        self.schemas.borrow_mut().insert(scope, schema);
         self.queries.borrow_mut().retain(|(s, _), _| *s != scope);
         self.sql_links.borrow_mut().remove_scope(scope);
         self.object_pages
@@ -270,15 +345,53 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
     fn publish_scope(&mut self, scope: u32) -> Result<(), String> {
         if scope == 0 { return Ok(()); }
         let mounts = self.mounts(scope)?.iter().map(|m| crate::ks::database::SharedMount {
-            volume: m.volume.clone(), key: m.key.clone(), writable: m.writable,
-            schema: std::sync::Arc::new(m.schema.clone()),
+            volume: m.volume.clone(), key: m.key.clone(), writable: m.writable, operational: m.operational.clone(),
+            schema: m.schema.clone(),
             lease: m.lease.clone(),
         }).collect();
         let (shared, seen) = self.shared_scopes.get_mut(&scope).ok_or("DataBase shared identity missing")?;
         let mut shared = shared.lock().map_err(|_| "DataBase mount table poisoned")?;
+        shared.counters = self.counters.get(&scope).copied().unwrap_or_default();
         shared.mounts = mounts;
         shared.revision = shared.revision.checked_add(1).ok_or("DataBase revision overflow")?;
         *seen = shared.revision;
+        Ok(())
+    }
+    // A script may reopen the same file in a fresh DataBase for each row.
+    // The last VolumeLease detaches it in the transferable mount table.
+    // Retire the stale local mirror even when KS never touches that DB again.
+    // Keep the scope ID and counters: a retained handle can be used later.
+    fn retire_detached(&mut self, skip: u32) -> Result<(), String> {
+        let mut closed = vec![];
+        for (&id, table) in &self.scopes {
+            if id == skip || table.is_empty() { continue; }
+            let Some((shared, seen)) = self.shared_scopes.get(&id) else { continue };
+            // import_scope may already hold a different descriptor lock.
+            let Ok(state) = shared.try_lock() else { continue };
+            if state.revision != *seen && state.mounts.is_empty() {
+                closed.push((id, state.counters, state.revision));
+            }
+        }
+        for (id, counters, revision) in closed {
+            self.scopes.insert(id, Vec::new());
+            self.counters.insert(id, counters);
+            self.shared_scopes.get_mut(&id).unwrap().1 = revision;
+            self.write_batches.get_mut().remove(&id);
+            self.next_mount = self.next_mount.checked_add(1).ok_or("Volume revision overflow")?;
+            self.clear_scope_cache(id);
+        }
+        Ok(())
+    }
+    fn check_mount_budget(&mut self, scope: u32) -> Result<(), String> {
+        // Only mounted databases own local readers. Empty handles are
+        // inexpensive and are collected at the request boundary.
+        if self.scopes.len() < 128 { return Ok(()); }
+        let occupied = |this: &Self| this.scopes.iter()
+            .filter(|(id, mounts)| **id != scope && !mounts.is_empty()).count();
+        if occupied(self) >= 128 {
+            self.retire_detached(scope)?;
+            if occupied(self) >= 128 { return Err("DataBase mounted context limit".into()); }
+        }
         Ok(())
     }
     fn clear_scope_cache(&mut self, scope: u32) {
@@ -293,7 +406,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         *self.records.borrow_mut() = RecordCache::default();
     }
     fn record(&self, scope: u32, oid: u32) -> Result<Option<(Record, &Schema)>, String> {
-        Ok(self.record_mount(scope, oid)?.map(|(r, m)| (r, &m.schema)))
+        Ok(self.record_mount(scope, oid)?.map(|(r, m)| (r, m.schema.as_ref())))
     }
     fn record_mount(&self, scope: u32, oid: u32) -> Result<Option<(Record, &Mount)>, String> {
         self.refresh_writes();
@@ -486,12 +599,22 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         }
     }
     fn write_path(&self, scope: u32, area: u16) -> Result<PathBuf, String> {
-        let mount = self
-            .mounts(scope)?
-            .iter()
-            .rev()
-            .find(|m| m.writable && m.schema.areas.contains_key(&area))
-            .ok_or("Нет доступного для записи тома DB4 для этой области")?;
+        let mounts = self.mounts(scope)?;
+        let mut batches = self.write_batches.borrow_mut();
+        let mut batch = batches.get_mut(&scope);
+        let cached = batch.as_ref().and_then(|areas| areas.get(&area))
+            .filter(|(generation, _)| *generation == self.next_mount);
+        let mount = if let Some(mount) = cached.and_then(|(_, i)| mounts.get(*i)) {
+            mount
+        } else {
+            let i = mounts.iter().rposition(|m| m.writable && m.schema.areas.contains_key(&area))
+                .ok_or("Нет доступного для записи тома DB4 для этой области")?;
+            if let Some(areas) = batch.take() {
+                areas.insert(area, (self.next_mount, i));
+            }
+            &mounts[i]
+        };
+        drop(batches);
         let path = super::script_volume_path(&self.root, &mount.key);
         let canonical = path.canonicalize().map_err(|e| e.to_string())?;
         if !canonical.starts_with(self.root.canonicalize().map_err(|e| e.to_string())?) {
@@ -509,30 +632,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         if !mount.writable {
             return Err("Выбранный том доступен только для чтения".into());
         }
-        let area = mount
-            .schema
-            .areas
-            .get(&record.area)
-            .ok_or("Область объекта отсутствует в выбранном томе")?;
-        for field in record.fields.iter() {
-            // 1024 and 1100 are native metadata, not user-defined attributes.
-            if matches!(field.id, 1024 | 1100) && field.wire_type == 5 {
-                continue;
-            }
-            if super::writer::kod::executable(record.area) && field.wire_type==8
-                && matches!(field.value,super::fields::Value::Binary{kind:Some(k),..} if k==field.id)
-                && area.fields.get(&field.id).is_some_and(|f|f.kind==4) {continue;}
-            if !area.fields.get(&field.id)
-                .or_else(|| catalog.areas.get(&record.area)
-                    .and_then(|a| a.fields.get(&field.id)))
-                .is_some_and(|f| f.kind == field.wire_type)
-            {
-                return Err(format!(
-                    "KOD: атрибут {} типа {} не соответствует структуре тома",
-                    field.id, field.wire_type
-                ));
-            }
-        }
+        super::writer::kod::check_schema(record, &mount.schema, Some(&catalog))?;
         let path = super::script_volume_path(&self.root, &mount.key);
         if !path
             .canonicalize()
@@ -558,16 +658,20 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         let scope = descriptor.id;
         if self.shared_scopes.get(&scope).is_some_and(|(old, seen)|
             std::sync::Arc::ptr_eq(old, shared) && *seen == descriptor.revision) { return Ok(()); }
-        if !self.scopes.contains_key(&scope) && self.scopes.len() >= 128 {
-            return Err("DataBase context limit".into());
+        if !self.scopes.contains_key(&scope) && self.scopes.len() >= 65_536 {
+            return Err("DataBase handle limit".into());
+        }
+        if !descriptor.mounts.is_empty() && self.scopes.get(&scope).is_none_or(Vec::is_empty) {
+            self.check_mount_budget(scope)?;
         }
         let mut mounts = Vec::with_capacity(descriptor.mounts.len());
         for m in &descriptor.mounts {
             self.extra.mount_readonly(&self.root, &m.key)?;
             mounts.push(Mount { volume: m.volume.clone(), key: m.key.clone(),
-                schema: (*m.schema).clone(), writable: m.writable, lease: m.lease.clone() });
+                schema: m.schema.clone(), writable: m.writable, operational: m.operational.clone(), lease: m.lease.clone() });
             self.next_mount = self.next_mount.max(m.volume.id.checked_add(1).ok_or("Volume identity overflow")?);
         }
+        self.counters.insert(scope, descriptor.counters);
         self.scopes.insert(scope, mounts);
         self.shared_scopes.insert(scope, (shared.clone(), descriptor.revision));
         self.next_mount = self.next_mount.checked_add(1).ok_or("Volume revision overflow")?;
@@ -586,6 +690,9 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         Ok(path)
     }
     fn volume_schema(&self, scope: u32, volume: u32) -> Result<Schema, String> {
+        self.shared_volume_schema(scope, volume).map(|schema| (*schema).clone())
+    }
+    fn shared_volume_schema(&self, scope: u32, volume: u32) -> Result<std::sync::Arc<Schema>, String> {
         self.mounts(scope)?
             .iter()
             .find(|m| m.volume.id == volume)
@@ -817,9 +924,6 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         self.refresh_writes();
         Ok(())
     }
-    fn schema_revision(&self) -> u64 {
-        self.next_mount as u64
-    }
     fn delete_document(
         &mut self,
         scope: u32,
@@ -898,6 +1002,20 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         self.refresh_writes();
         Ok(())
     }
+    fn set_write_batch(&mut self, scope: u32, enabled: bool) -> Result<(), String> {
+        self.mounts(scope)?;
+        // Unlike buffered DB4 writers, our commit publishes the record and
+        // its indexes together. Never defer those durability guarantees.
+        if enabled {
+            self.write_batches.get_mut().entry(scope).or_default();
+        } else {
+            self.write_batches.get_mut().remove(&scope);
+        }
+        Ok(())
+    }
+    fn end_write_batches(&mut self) {
+        self.write_batches.get_mut().clear();
+    }
     fn finish_profile(&self) {
         let schema = self.timings.schema.replace((0, 0));
         let record = self.timings.record.replace((0, 0));
@@ -915,6 +1033,8 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         let keep = |scope: &u32| *scope == 0 || live.contains(scope);
         let before = self.scopes.len();
         self.scopes.retain(|scope, _| keep(scope));
+        self.counters.retain(|scope, _| keep(scope));
+        self.write_batches.get_mut().retain(|scope, _| keep(scope));
         self.shared_scopes.retain(|scope, _| keep(scope));
         if before == self.scopes.len() {
             return;
@@ -944,8 +1064,11 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         }
     }
     fn create(&mut self) -> Result<u32, String> {
-        if self.scopes.len() >= 128 {
-            return Err("DataBase context limit".into());
+        if self.scopes.len() >= 65_536 {
+            return Err("DataBase handle limit".into());
+        }
+        if self.scopes.len() % 32 == 0 {
+            self.retire_detached(0)?;
         }
         // IDs are process-wide: a retained JDBC handle must never resolve to
         // an unrelated mount table created by another executor.
@@ -963,48 +1086,32 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         }
         self.scopes.insert(id, vec![]);
         self.shared_scopes.insert(id, (std::sync::Arc::new(std::sync::Mutex::new(
-            crate::ks::database::SharedScope { id, root: self.root.clone(), revision: 0, mounts: vec![] }
+            crate::ks::database::SharedScope { id, root: self.root.clone(), revision: 0, counters: Default::default(), mounts: vec![] }
         )), 0));
         Ok(id)
     }
+    fn open_catalog(&mut self, path: &str) -> Result<Option<u32>, String> {
+        // Only a configured primary script volume is needed to resolve a
+        // directory's own URL forms. Its data volumes belong to its runtime.
+        let Some(dir) = self.engine.virtual_dirs.iter().find(|d| d.path == path) else {
+            return Ok(None);
+        };
+        let key = dir.mapped_to.clone();
+        if !key.to_ascii_lowercase().ends_with(".dbs") || self.engine.volume_id(&key)?.is_none() {
+            return Ok(None);
+        }
+        let scope = self.create()?;
+        if let Err(e) = self.mount_file(scope, &key, &[false], true) {
+            self.scopes.remove(&scope);
+            self.shared_scopes.remove(&scope);
+            return Err(match e {
+                OpenError::Schema(s) | OpenError::Io(s) | OpenError::Unsupported(s) | OpenError::Api(_, s) => s,
+            });
+        }
+        Ok(Some(scope))
+    }
     fn open(&mut self, scope: u32, path: &str, flags: &[bool]) -> Result<Volume, OpenError> {
-        self.mounts(scope).map_err(OpenError::Unsupported)?;
-        if self.trace {
-            eprintln!("KS DataBase({scope}).Open: {path}, flags={flags:?}");
-        }
-        if flags.get(1) == Some(&true) {
-            return Err(OpenError::Unsupported(
-                "Open third flag true is not implemented".into(),
-            ));
-        }
-        if self.mounts(scope).unwrap().len() >= 256 {
-            return Err(OpenError::Unsupported("DataBase mount limit".into()));
-        }
-        let resolved = super::script_volume_path(&self.root, path);
-        std::fs::metadata(&resolved)
-            .map_err(|e| OpenError::Io(format!("DataBase({scope}).Open {path}: {e}")))?;
-        let (schema, key) = self
-            .extra
-            .mount_readonly(&self.root, path)
-            .map_err(OpenError::Unsupported)?;
-        let volume =
-            super::volume::metadata(&resolved, self.next_mount).map_err(OpenError::Unsupported)?;
-        self.attach(
-            scope,
-            Mount {
-                writable: self.writable.contains(&super::volume_key(&key))
-                    || scope != 0
-                        && (self.user_administration || !self.writable.is_empty())
-                        && flags.first() == Some(&true),
-                volume: volume.clone(),
-                lease: None,
-                key,
-                schema,
-            },
-        )?;
-        self.next_mount += 1;
-        self.publish_scope(scope).map_err(OpenError::Unsupported)?;
-        Ok(volume)
+        self.mount_file(scope, path, flags, false)
     }
     fn open_script(&mut self, scope:u32, path:&str, flags:&[bool]) -> Result<Volume, OpenError> {
         let mut volume = self.open(scope, path, flags)?;
@@ -1019,11 +1126,17 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         }
         Ok(volume)
     }
-    fn remove(&mut self, scope: u32, volume: u32) -> Result<(), String> {
+    fn remove(&mut self, scope: u32, volume: Option<u32>) -> Result<(), String> {
         let mounts = self
             .scopes
             .get_mut(&scope)
             .ok_or("unknown DataBase identity")?;
+        let counters = self.counters.entry(scope).or_default();
+        counters.removed = counters.removed.wrapping_add(1);
+        let Some(volume) = volume else {
+            // A repeated Remove changes the visible generation, not the schema.
+            return self.publish_scope(scope);
+        };
         let i = mounts
             .iter()
             .position(|m| m.volume.id == volume)
@@ -1078,6 +1191,22 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
     }
     fn read(&self, scope: u32, oid: u32) -> Result<Option<Record>, String> {
         Ok(self.record(scope, oid)?.map(|(r, _)| r))
+    }
+    fn encoded_record(&self, scope: u32, oid: u32, expected: &Record)
+        -> Result<Option<Vec<u8>>, String> {
+        // Resolve overlay precedence and tombstones exactly as on a read.
+        // Never copy frames from another mount, revision or pending edit.
+        let Some((current, mount)) = self.record_mount(scope, oid)? else { return Ok(None); };
+        if &current != expected || current.integer(1024) != Some(oid) { return Ok(None); }
+        let bytes = match self.engine.record_payload(oid, &mount.key)? {
+            Some(payload) => payload,
+            None => match self.extra.record_payload(oid, &mount.key)? {
+                Some(payload) => payload,
+                None => return Ok(None),
+            }
+        };
+        let checked = super::fields::parse_record(&bytes).map_err(|e| e.to_string())?;
+        Ok((checked == current).then_some(bytes))
     }
     fn read_projection(&self, scope: u32, oid: u32, fields: &[Option<(u16, u16)>]) -> Result<Option<Record>, String> {
         if fields.iter().flatten().any(|(_, kind)| matches!(kind, 4 | 8 | 14)) {
@@ -1174,6 +1303,34 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         }
         Ok(None)
     }
+    fn volume_stats(&self, volume: &Volume) -> Result<crate::ks::database::VolumeStats, String> {
+        super::volume::current(volume)
+    }
+    fn database_version(&self, scope: u32) -> Result<u32, String> {
+        let mounts = self.mounts(scope)?;
+        let counters = self.counters.get(&scope).copied().unwrap_or_default();
+        // Each active MainKey contributes its own counter plus this generation.
+        let generation = counters.opened.wrapping_add(counters.removed);
+        mounts.iter().try_fold(0u32, |sum, m| {
+            let revision = self.volume_stats(&m.volume)?.version;
+            Ok(sum.wrapping_add(generation).wrapping_add(u32::from(revision)))
+        })
+    }
+    fn in_oper_update(&self, scope: u32, oid: u32) -> Result<bool, String> {
+        // A document also present in a regular volume is not exclusive to
+        // operational updates. A tombstone still has an entry in MainKey.
+        self.refresh_writes();
+        for mount in self.mounts(scope)?.iter().filter(|m| !m.operational.load(std::sync::atomic::Ordering::Relaxed)) {
+            let entry = match self.engine.lookup_metadata(oid, &mount.key)? {
+                RecordLookup::Missing => self.extra.lookup_metadata(oid, &mount.key)?,
+                other => other,
+            };
+            if !matches!(entry, RecordLookup::Missing) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     fn document_volume(&self, scope: u32, oid: u32) -> Result<Volume, String> {
         self.metadata_mount(scope, oid)?
             .map(|(_, mount)| mount.volume.clone())
@@ -1222,11 +1379,34 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         self.refresh_writes();
         let mut q=crate::ks::sql::parse(sql)?;
         if !q.area.eq_ignore_ascii_case("KODEKS_DOCLIST"){return Err("A bound List requires KODEKS_DOCLIST".into());}
+        if list.area == u16::MAX {
+            // A heterogeneous List has no common attribute dictionary. Read
+            // its actual members only; never treat an empty List as area 0.
+            let mut data = crate::ks::host::QueryData { area: Some(list.area), ..Default::default() };
+            let area = crate::ks::host::BoundList::mixed_area();
+            let condition = q.predicate.bind(&area)?;
+            if let Some(ids) = &list.ids {
+                for &oid in ids.iter() {
+                    crate::execution::check()?;
+                    if let Some(record) = self.attributes(list.scope, oid)? {
+                        if condition.matches_record(&area, oid, &record.0) { data.oids.push(oid); }
+                    }
+                }
+            }
+            return Ok(data);
+        }
         let schema=self.shared_schema(list.scope)?;
         let area=schema.areas.get(&list.area).ok_or("Bound list area missing")?;
         q.area=area.name.clone();
-        let mut ids=(*list.ids).clone();ids.sort_unstable();ids.dedup();
-        q.predicate=Predicate::And(Box::new(Predicate::Set{field:"OID".into(),ids:std::sync::Arc::new(ids)}),Box::new(q.predicate));
+        if let Some(ids) = &list.ids {
+            if ids.is_empty() {
+                return Ok(crate::ks::host::QueryData { area: Some(area.id), ..Default::default() });
+            }
+            q.predicate = Predicate::And(
+                Box::new(Predicate::Set { field: "OID".into(), ids: ids.clone() }),
+                Box::new(q.predicate),
+            );
+        }
         let fields=q.fields(area)?;
         let oids=self.query_select_mode(list.scope,&q,true)?;
         let mut cells=Vec::with_capacity(oids.len());
@@ -1754,17 +1934,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                 }
             }
         }
-        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-        enum Key {
-            Number(u32),
-            Numeric(u64),
-            ListNumeric(Vec<u8>),
-            Text(Vec<u8>),
-            Date(i16, u8, u8),
-            Stamp([u8; 8]),
-            Decimal(Vec<u8>),
-            Missing,
-        }
+        use super::sort_key::Key;
         let key = |id: u32, value: Option<&super::fields::Value>, attr: Option<u16>| {
             let Some(attr) = attr else {
                 return Key::Number(id);
@@ -1789,21 +1959,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                     }
                     Key::Number(*n)
                 }
-                Some(F::String(v)) => {
-                    // Native text sort uses case-folded CP1251 byte order (including Ё).
-                    let lower = super::decode(v).to_lowercase();
-                    if area.fields.get(&attr).is_some_and(|f| f.kind == 3) {
-                        if bound_list {return Key::ListNumeric(crate::ks::sql::list_number_key(&lower));}
-                        if let Some(key) = crate::ks::sql::numeric_sort_key(&lower) {
-                            return Key::Numeric(key);
-                        }
-                    }
-                    Key::Text(encoding_rs::WINDOWS_1251.encode(&lower).0.into_owned())
-                }
-                Some(F::Date(v)) => Key::Date(i16::from_le_bytes([v[0], v[1]]), v[2], v[3]),
-                Some(F::Timestamp(v)) => Key::Stamp(*v),
-                Some(F::Decimal(v)) => Key::Decimal(super::writer::decimal_key(v)),
-                _ => Key::Missing,
+                _ => Key::field(value, area.fields.get(&attr).is_some_and(|f| f.kind == 3), bound_list),
             }
         };
         // KODEKS_DOCLIST retains a row for each distinct leading sort value.
@@ -1828,22 +1984,8 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         }
         sorted.sort_by(|(_, a), (_, b)| {
             for ((_, desc), (ak, bk)) in order.iter().zip(a.iter().zip(b)) {
-                // Native ORDER BY leaves absent fields at the end in both
-                // directions (the unsigned-document register uses DESC).
-                if matches!(ak, Key::Missing) != matches!(bk, Key::Missing) {
-                    return if matches!(ak, Key::Missing) {
-                        std::cmp::Ordering::Greater
-                    } else {
-                        std::cmp::Ordering::Less
-                    };
-                }
-                let c = match (ak, bk) {
-                    (Key::Decimal(a), Key::Decimal(b)) => super::writer::decimal_cmp(a, b),
-                    _ => ak.cmp(&bk),
-                };
-                if !c.is_eq() {
-                    return if *desc { c.reverse() } else { c };
-                }
+                let c = ak.compare(bk, *desc);
+                if !c.is_eq() { return c; }
             }
             std::cmp::Ordering::Equal
         });

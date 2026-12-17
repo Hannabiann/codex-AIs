@@ -1,4 +1,4 @@
-//! Login and executable-source postings. Other full-text writes remain guarded.
+//! Title-only and executable-source postings. Other full-text writes remain guarded.
 
 use super::*;
 use crate::db::{
@@ -51,7 +51,7 @@ pub(super) fn words(bytes: &[u8]) -> BTreeSet<Vec<u8>> {
     }
     out
 }
-fn title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> {
+pub(super) fn title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> {
     let area = schema
         .areas
         .get(&record.area)
@@ -62,7 +62,13 @@ fn title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> 
         && area.fields.values().any(|f| f.kind == 2 && f.name == "Пароль")
         && record.fields.iter().all(|f| matches!(f.wire_type, 1 | 2 | 3 | 5 | 12 | 13));
     let executable = super::kod::executable(record.area);
-    if !(scalar_user || executable)
+    // Binary attachments contribute title words even when the title has
+    // only the ordinary index flag. Never tokenize the binary payload or
+    // accept this profile for records with their own text/keyword fields.
+    let attachment = area.fields.values().any(|f| f.kind == 14)
+        && !area.fields.values().any(|f| f.kind == 4)
+        && record.fields.iter().all(|f| matches!(f.wire_type, 1 | 2 | 3 | 5 | 12 | 13 | 14));
+    if !(scalar_user || executable || attachment)
         || !area
             .fields
             .get(&1)
@@ -94,8 +100,10 @@ fn profile(record: &Record, schema: &Schema) -> Result<BTreeMap<Vec<u8>, u32>, S
 }
 fn legacy_title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>>, String> {
     // The 6.12 image writer has only been verified against scalar UserBase.
-    if super::kod::executable(record.area) {
-        return Err("KS title index writes are not verified for DB40 6.12".into());
+    if super::kod::executable(record.area)
+        || schema.areas.get(&record.area).is_some_and(|a| a.fields.values().any(|f| f.kind == 14))
+    {
+        return Err("Only scalar user title writes are verified for DB40 6.12".into());
     }
     title(record, schema)
 }
@@ -229,6 +237,15 @@ pub(super) fn update(
             }
         }
     }
+    // An imported binary object may have no indexable title words.
+    // Keep checking the old profile, but do not rewrite an unchanged
+    // dictionary or count this as a word-index edit.
+    let changes = affected.iter().filter(|id| {
+        old.get(id).is_some_and(|w| !w.is_empty()) || new.get(id).is_some_and(|w| !w.is_empty())
+    }).count();
+    if changes == 0 {
+        return Ok(());
+    }
     for postings in entries.values_mut() {
         postings.retain(|oid, _| !affected.contains(oid));
     }
@@ -248,7 +265,7 @@ pub(super) fn update(
     let generation = roots
         .get(&(65535, 2))
         .map_or(0, |r| r.0)
-        .wrapping_add(affected.len() as u16);
+        .wrapping_add(changes as u16);
     roots.insert(
         (65535, 2),
         (generation, image.tree(65535, 2, &items, true)?),

@@ -15,7 +15,7 @@ pub(super) fn delete(
     // A variable-length separator can grow during deletion and overflow its
     // parent. Rebuild that unusual index using the existing checked path.
     match remove::delete(path, oid, hole, base) {
-        Err(e) if e == "DB40 index node overflow" => Ok(None),
+        Err(e) if e == "DB40 index node overflow" || e == REBUILD_NUMERIC => Ok(None),
         other => other,
     }
 }
@@ -45,9 +45,7 @@ fn compare(kind: u16, a: &[u8], b: &[u8]) -> Result<Ordering, String> {
         2 => a[4..]
             .cmp(&b[4..])
             .then_with(|| u32at(a, 0).cmp(&u32at(b, 0))),
-        3 => crate::ks::sql::numeric_cmp(&crate::db::decode(&a[4..]), &crate::db::decode(&b[4..]))
-            .ok_or("invalid numeric insert index key")?
-            .then_with(|| u32at(a, 0).cmp(&u32at(b, 0))),
+        3 => number_string_cmp(a, b),
         12 => a[4..]
             .cmp(&b[4..])
             .then_with(|| u32at(a, 0).cmp(&u32at(b, 0))),
@@ -137,11 +135,27 @@ impl Tree<'_> {
     }
     fn load(&mut self, id: u32) -> Result<WriterNode, String> {
         let node = self.load_native(id)?;
+        if self.kind == 3 {
+            // Historical number-string leaves can contain several runs with
+            // different collation. The native writer places a new key between
+            // its immediate neighbours without reordering the other OIDs.
+            // Never relax pivot routing or tolerate short or duplicate keys.
+            let mut distinct = BTreeSet::new();
+            for key in &node.keys {
+                if key.len() < 4 || u32at(key, 0) == 0 {
+                    return Err("invalid number-string index key".into());
+                }
+                if !distinct.insert(key.as_slice()) || !crate::db::word_tokens::is_text_key(&key[4..]) {
+                    return Err(REBUILD_NUMERIC.into());
+                }
+            }
+            if node.children.is_empty() {
+                return Ok(node);
+            }
+        }
         for pair in node.keys.windows(2) {
             if compare(self.kind, &pair[0], &pair[1])? != Ordering::Less {
                 if self.kind == 3 {
-                    // Native inserts can append a 13-digit barcode after a
-                    // larger 14-digit value. Binary search cannot insert here.
                     return Err(REBUILD_NUMERIC.into());
                 }
                 return Err(format!(
@@ -173,6 +187,12 @@ impl Tree<'_> {
         Ok(id)
     }
     fn position(&self, keys: &[Vec<u8>], key: &[u8]) -> Result<Result<usize, usize>, String> {
+        if self.kind == 3 {
+            // A key in another run may be outside the binary search path.
+            if let Some(i) = keys.iter().position(|candidate| candidate == key) {
+                return Ok(Ok(i));
+            }
+        }
         let (mut low, mut high) = (0, keys.len());
         while low < high {
             let mid = low + (high - low) / 2;
@@ -181,6 +201,12 @@ impl Tree<'_> {
                 Ordering::Greater => high = mid,
                 Ordering::Equal => return Ok(Ok(mid)),
             }
+        }
+        if self.kind == 3
+            && ((low > 0 && compare(self.kind, &keys[low - 1], key)? != Ordering::Less)
+                || (low < keys.len() && compare(self.kind, key, &keys[low])? != Ordering::Less))
+        {
+            return Err(REBUILD_NUMERIC.into());
         }
         Ok(Err(low))
     }
@@ -230,6 +256,9 @@ impl Tree<'_> {
                 }
                 n.children[i] = child;
                 if let Some((pivot, right)) = split {
+                    if self.kind == 3 && self.position(&n.keys, &pivot)? != Err(i) {
+                        return Err(REBUILD_NUMERIC.into());
+                    }
                     n.keys.insert(i, pivot);
                     n.children.insert(i + 1, right);
                 }
@@ -251,6 +280,16 @@ impl Tree<'_> {
         let middle = n.keys.len() / 2;
         if middle == 0 || middle + 1 >= n.keys.len() {
             return Err("DB40 inserted key exceeds node capacity".into());
+        }
+        if self.kind == 3 {
+            // Never promote a separator which would route an existing key
+            // to the wrong child of a split historical leaf.
+            let pivot = &n.keys[middle];
+            if n.keys[..middle].iter().any(|k| number_string_cmp(k, pivot) != Ordering::Less)
+                || n.keys[middle + 1..].iter().any(|k| number_string_cmp(k, pivot) != Ordering::Greater)
+            {
+                return Err(REBUILD_NUMERIC.into());
+            }
         }
         let right_keys = n.keys.split_off(middle + 1);
         let pivot = n.keys.pop().unwrap();
@@ -315,23 +354,31 @@ fn presence(bytes: Option<&[u8]>, oid: u32) -> Result<Vec<u8>, String> {
     let Some(bytes) = bytes else {
         return Ok(oid_map(std::iter::once(oid)));
     };
+    edit_presence(bytes, oid, true)
+}
+
+fn edit_presence(bytes: &[u8], oid: u32, insert: bool) -> Result<Vec<u8>, String> {
     let mut at = 0;
     let mut previous = None;
-    let mut prefix = 0;
+    let target = oid >> 11;
+    let mut bucket = None;
     let mut ids = Vec::new();
     loop {
         let head = bytes.get(at..at + 4).ok_or("truncated OID presence map")?;
         let raw = u32at(head, 0);
         if raw == u32::MAX {
-            prefix = prefix.max(at);
             break;
         }
         let group = raw & 0x7fff_ffff;
-        if previous.is_some_and(|p| p >= group) || group > oid >> 11 {
-            return Err("unordered insert OID presence map".into());
+        if previous.is_some_and(|p| p >= group) || group > (u32::MAX >> 11) {
+            return Err("unordered DB40 OID presence map".into());
         }
         previous = Some(group);
         let start = at;
+        if group > target && bucket.is_none() {
+            // A missing bucket belongs immediately before the next one.
+            bucket = Some((start, start));
+        }
         at += 4;
         if raw & 0x8000_0000 != 0 {
             let count = u16at(
@@ -345,11 +392,17 @@ fn presence(bytes: Option<&[u8]>, oid: u32) -> Result<Vec<u8>, String> {
                 .get(at..at + count)
                 .ok_or("truncated compressed OID map")?;
             at += count;
-            if group == oid >> 11 {
+            if group == target {
                 let (mut pos, mut offset) = (0, 0u32);
                 loop {
                     if *data.get(pos).ok_or("OID map terminator absent")? == 0 {
+                        // Native sparse buckets may start with offset zero.
+                        // The terminator is a separate final byte.
                         pos += 1;
+                        if pos == 1 && pos < data.len() {
+                            ids.push(0u16);
+                            continue;
+                        }
                         break;
                     }
                     let mut delta = 0u32;
@@ -373,7 +426,7 @@ fn presence(bytes: Option<&[u8]>, oid: u32) -> Result<Vec<u8>, String> {
                     if offset >= 2048 {
                         return Err("OID offset outside bucket".into());
                     }
-                    ids.push((group << 11) | offset);
+                    ids.push(offset as u16);
                 }
                 if pos != data.len() {
                     return Err("trailing OID presence delta".into());
@@ -382,34 +435,51 @@ fn presence(bytes: Option<&[u8]>, oid: u32) -> Result<Vec<u8>, String> {
         } else {
             let bits = bytes.get(at..at + 256).ok_or("truncated OID bitmap")?;
             at += 256;
-            if group == oid >> 11 {
+            if group == target {
                 for n in 0..2048 {
                     if bits[n / 8] & (1 << (n % 8)) != 0 {
-                        ids.push((group << 11) | n as u32);
+                        ids.push(n as u16);
                     }
                 }
             }
         }
-        if group == oid >> 11 {
-            prefix = start;
-            break;
+        if group == target {
+            bucket = Some((start, at));
         }
     }
-    if ids.last().is_some_and(|p| *p >= oid) {
-        return Err("duplicate/out-of-order OID presence insert".into());
+    let slot = (oid & 2047) as u16;
+    match (insert, ids.binary_search(&slot)) {
+        (true, Err(pos)) => ids.insert(pos, slot),
+        (false, Ok(pos)) => { ids.remove(pos); }
+        (true, Ok(_)) => return Err("duplicate OID presence insert".into()),
+        (false, Err(_)) => return Err("DB40 deleted OID absent from bucket".into()),
     }
-    ids.push(oid);
-    let tail = oid_map(ids.into_iter());
-    let length = if u32at(&tail, 0) & 0x8000_0000 != 0 {
-        6 + u16at(&tail, 4) as usize
-    } else {
-        260
-    };
-    let mut out = bytes[..prefix].to_vec();
-    out.extend(&tail[..length]);
-    out.extend(u32::MAX.to_le_bytes());
-    out.resize((out.len() + 7).div_ceil(1024) * 1024 - 7, 0);
-    Ok(out)
+    // B-tree inserts are not limited to the right edge. Replace only the
+    // affected 2048-ID bucket (its representation or size can change).
+    // Preserve the following buckets, never their old padding.
+    let (start, end) = bucket.unwrap_or((at, at));
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..start]);
+    push_oid_bucket(&mut out, target, &ids);
+    out.extend_from_slice(&bytes[end..at]);
+    Ok(finish_oid_map(out))
+}
+
+fn replace_directory(
+    image: &mut Image,
+    roots: BTreeMap<(u16, u16), (u16, u32)>,
+) -> Result<(), String> {
+    image.release_frame(u32at(&image.bytes, 15), b'K')?;
+    let mut directory = Vec::with_capacity(roots.len() * 10);
+    for ((area, attr), (generation, root)) in roots {
+        directory.extend(generation.to_le_bytes());
+        directory.extend(root.to_le_bytes());
+        directory.extend(area.to_le_bytes());
+        directory.extend(attr.to_le_bytes());
+    }
+    let root = image.frame(b'K', &directory)?.0;
+    image.bytes[15..19].copy_from_slice(&root.to_le_bytes());
+    Ok(())
 }
 
 pub(super) fn append(
@@ -424,9 +494,6 @@ pub(super) fn append(
         .ok_or("DB40 insert OID missing")?;
     let mut index = MainKey::from_image(base.clone())?;
     let entry = index.lookup_including_deleted(oid)?;
-    if entry.is_none() && index.max_oid()?.is_some_and(|max| oid <= max) {
-        return Ok(None);
-    }
     let previous = entry
         .filter(|e| e.block != u32::MAX)
         .map(|e| index.record(e))
@@ -444,11 +511,23 @@ pub(super) fn append(
             return Err("duplicate DB40 index directory".into());
         }
     }
-    if roots.get(&(65535, 2)).is_some_and(|r| r.1 != 0) {
-        // The checked rebuild path also updates the user login word index.
+    // An explicit write of the same object advances only the MainKey
+    // generation. Keep the checked transaction and publication, but leave
+    // the record, its B-tree path, OID map and secondary postings in place.
+    // Program records still need the usual compatibility/index checks.
+    if previous.as_ref() == Some(record) && !super::kod::has_programs(record.area) {
+        let main = roots.get_mut(&(65535, 0)).ok_or("MainKey root missing")?;
+        main.0 = main.0.wrapping_add(1);
+        let mut image = Image::new(base.as_ref().clone())?;
+        replace_directory(&mut image, roots)?;
+        return Ok(Some(image.bytes));
+    }
+    let dictionary = roots.get(&(65535, 2)).is_some_and(|r| r.1 != 0);
+    if dictionary && (previous.is_some() || super::kod::executable(record.area)) {
+        // Replacements and executable profiles retain the full merge path.
         return Ok(None);
     }
-    let schema = crate::db::schema::Schema::read(path)?;
+    let schema = crate::db::writer::cascade::read_schema(&mut index)?;
     let area = schema
         .areas
         .get(&record.area)
@@ -460,16 +539,7 @@ pub(super) fn append(
         .unwrap_or_default();
     let mut additions = Vec::new();
     for field in area.fields.values().filter(|f| f.flags & 1 != 0) {
-        let values = |r: &Record| {
-            r.fields
-                .iter()
-                .filter(|f| f.id == field.id && f.wire_type == field.kind)
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let old_values = previous.as_ref().map(values).unwrap_or_default();
-        let new_values = values(record);
-        if old_values == new_values {
+        if field_changes(previous.as_ref(), Some(record), field) == 0 {
             continue;
         }
         let old_root = roots
@@ -487,26 +557,37 @@ pub(super) fn append(
         if old_items.iter().any(|key| !new_items.contains(key)) {
             return Ok(None);
         }
-        let delta = if field.kind == 5 {
-            (old_values.len(), new_values.len())
-        } else {
-            (old_items.len(), new_items.len())
-        };
         let keys = new_items
             .into_iter()
             .filter(|key| !old_items.contains(key))
             .collect::<Vec<_>>();
-        additions.push((field, old_root, delta, keys));
+        if !keys.is_empty() {
+            additions.push((field, old_root, keys));
+        }
     }
     let mut image = Image::new(base.as_ref().clone())?;
     if image.bytes[..289] != header {
         return Err("DB40 header changed during insert".into());
     }
     let new_presence = if entry.is_none() {
-        Some(presence(index.writer_presence()?.as_deref(), oid)?)
+        let old = index.writer_presence()?;
+        // A missing map on a populated file must be built from all keys.
+        if old.is_none() && index.max_oid()?.is_some() {
+            return Ok(None);
+        }
+        Some(presence(old.as_deref(), oid)?)
     } else {
         None
     };
+    if dictionary {
+        // An ordinary insert may be a binary attachment without title words.
+        // Use the same checked word-profile update as a full merge, while
+        // editing only the affected paths of the other indexes.
+        user_index::update(
+            &mut index, &mut image, &mut roots, &schema,
+            &old_records, &one, &BTreeSet::from([oid]),
+        )?;
+    }
     if let Some(old) = entry.filter(|e| e.block != u32::MAX) {
         image.release_frame(old.block, b'C')?;
     }
@@ -542,7 +623,7 @@ pub(super) fn append(
         let root = tree.link(old.1, record.area as u32, oid)?;
         roots.insert((65535, 1), (old.0.wrapping_add(1), root));
     }
-    for (field, old, (removed, added), items) in additions {
+    for (field, old, items) in additions {
         let mut tree = Tree {
             index: &mut index,
             image: &mut image,
@@ -559,29 +640,14 @@ pub(super) fn append(
                 tree.upsert(root, item)?
             };
         }
-        roots.insert(
-            (record.area, field.id),
-            (
-                old.0
-                    .wrapping_sub(removed as u16)
-                    .wrapping_add(added as u16),
-                root,
-            ),
-        );
+        // A directory entry holds a generation, not the cardinality.
+        // Multiple values of the same field in one insert advance it once.
+        roots.insert((record.area, field.id), (old.0.wrapping_add(1), root));
     }
-    image.release_frame(u32at(&header, 15), b'K')?;
     if new_presence.is_some() && u32at(&header, 43) != 0 {
         image.release_frame(u32at(&header, 43), b'D')?;
     }
-    let mut directory = Vec::new();
-    for ((area, attr), (count, root)) in roots {
-        directory.extend(count.to_le_bytes());
-        directory.extend(root.to_le_bytes());
-        directory.extend(area.to_le_bytes());
-        directory.extend(attr.to_le_bytes());
-    }
-    let root = image.frame(b'K', &directory)?.0;
-    image.bytes[15..19].copy_from_slice(&root.to_le_bytes());
+    replace_directory(&mut image, roots)?;
     if let Some(payload) = new_presence {
         let root = image.frame(b'D', &payload)?.0;
         image.bytes[43..47].copy_from_slice(&root.to_le_bytes());

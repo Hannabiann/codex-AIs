@@ -529,7 +529,8 @@ struct Dispatcher {
 enum Lane {
     Owner,
     Interface,
-    DocumentFrame,
+    // A UI read which must stay off the Word owner even with two workers.
+    IndependentUi,
     Heavy,
     Search,
 }
@@ -537,7 +538,7 @@ impl Lane {
     fn label(self) -> &'static str {
         match self {
             Self::Owner => "Владелец",
-            Self::Interface | Self::DocumentFrame => "Интерфейс",
+            Self::Interface | Self::IndependentUi => "Интерфейс",
             Self::Heavy => "Тяжёлые",
             Self::Search => "Поиск",
         }
@@ -612,7 +613,13 @@ pub(crate) fn report_snapshot(dir: &VirtualDir, object: &str, request: &RequestC
         | "statotchetbankr" | "statotchetbankr11" | "statotchetbankr16" | "statotchetbankr22"
         | "statotchet191" | "statnoreglament" | "statnoreglament2" | "statnoreglament24"
         | "checkstatcard2" | "checkstatcard3" | "statreportcard" | "stat3"
-        | "dateandjudgeanshlag" | "busy_judges" | "reportforpostservices") { return true; }
+        | "dateandjudgeanshlag" | "busy_judges" | "reportforpostservices"
+        // These reports assemble an area-zero document and read it back
+        // through the RTF writer. All their document edits are temporary.
+        | "defer" | "postpone" | "jointdefer" | "workloadofjudges"
+    ) {
+        return true;
+    }
     let query = request.target.split_once('?').map_or("", |(_, q)| q);
     if object == "anshlag" { return notice_calculation(query, request); }
     if object == "regletters" {
@@ -644,6 +651,118 @@ pub(crate) fn deletion_preview(request: &RequestContext) -> bool {
         }
     }
     view.as_deref() == Some("1") && matches!(execute.as_deref(), None | Some("") | Some("0"))
+}
+/// The bankruptcy filter uses one POST for the report and a separate
+/// submit button for saving two shared defaults. Never promote the report
+/// or a mixed query/form request to a write transaction.
+pub(crate) fn registry_settings_save(request: &RequestContext) -> bool {
+    if request.method != "POST"
+        || request.user.is_none()
+        || !request.uploads.is_empty()
+        || !matches!(
+            request.target.trim_end_matches('&'),
+            "/20a?reestr_bankrot" | "/20a/?reestr_bankrot"
+        )
+    {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (key, value) in &request.form {
+        if !seen.insert(key.as_str()) {
+            return false;
+        }
+        match (key.as_str(), value.as_str()) {
+            ("mode", "0") | ("my_tag", "8") | ("save" | "nm_watch" | "nm_denial", "1") => {}
+            (
+                "jud_name" | "nm_staff" | "a5ch" | "a5d_1" | "a5m_1" | "a5y_1" | "a5d_2" | "a5m_2"
+                | "a5y_2",
+                _,
+            ) => {}
+            _ => return false,
+        }
+    }
+    ["mode", "my_tag", "save"].iter().all(|k| seen.contains(k))
+}
+/// The registry menu opens a filter with just its name or object number.
+/// The browser then loads a per-registry stylesheet from the same script.
+/// The same entry point also runs SQL, exports Word and handles custom
+/// scripts. Keep those and ambiguous requests on the report queue.
+fn registry_ui_read(query: &str, name: &str) -> bool {
+    fn valid_number(s: &str) -> bool {
+        s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok_and(|id| id != 0)
+    }
+    let mut args = query.split('&').filter(|part| !part.is_empty());
+    if args.next() != Some(name) {
+        return false;
+    }
+    let Some((key, value)) = args.next().and_then(|pair| pair.split_once('=')) else {
+        return false;
+    };
+    if (key, value) == ("fser", "1") {
+        return args
+            .next()
+            .and_then(|p| p.strip_prefix("numdoc="))
+            .is_some_and(valid_number)
+            && args.next().is_none();
+    }
+    // A menu link may preselect the date-range radio button, without
+    // supplying dates or requesting rows. Reject arbitrary extra parameters.
+    let is_date_range = |s: &str| {
+        s.strip_prefix('a')
+            .and_then(|s| s.strip_suffix("ch=3"))
+            .and_then(|s| s.split_once("attr"))
+            .is_some_and(|(area, field)| valid_number(area) && valid_number(field))
+    };
+    if let Some(arg) = args.next() {
+        if args.next().is_some() || !(arg == "viewtoolbar=1" || is_date_range(arg)) {
+            return false;
+        }
+    }
+    match key {
+        "reestroid" => valid_number(value),
+        "reestrname" => percent_decode(value)
+            .is_ok_and(|s| !s.trim_matches([' ', '+']).is_empty() && !s.contains(['&', '=', ';'])),
+        _ => false,
+    }
+}
+fn registry_detail(query: &str) -> bool {
+    let mut parts = query.split('&');
+    let Some((name, mode)) = parts.next().zip(parts.next()) else {
+        return false;
+    };
+    let fields: &[&str] = match (name, mode) {
+        ("jointdefer", "mode=1" | "switch_pm=2") => &[
+            "mkfdate", "datetag", "a31ch", "a31d_1", "a31m_1", "a31y_1", "a31d_2", "a31m_2",
+            "a31y_2",
+        ],
+        ("receivord", "mode=2") => &[
+            "nm_kind",
+            "a7824_7",
+            "a7824_8ch",
+            "a7824_8d_1",
+            "a7824_8m_1",
+            "a7824_8y_1",
+            "a7824_8d_2",
+            "a7824_8m_2",
+            "a7824_8y_2",
+        ],
+        ("WorkloadOfJudges", "mode=2") => &["oidjud", "s_date", "s_oid_docs"],
+        _ => return false,
+    };
+    let mut seen = 0u32;
+    for p in parts.filter(|s| !s.is_empty()) {
+        let Some((key, _)) = p.split_once('=') else {
+            return false;
+        };
+        let Some(bit) = fields.iter().position(|s| *s == key) else {
+            return false;
+        };
+        if seen & (1 << bit) != 0 {
+            return false;
+        }
+        seen |= 1 << bit;
+    }
+    seen != 0
 }
 fn lane(target: &str, request: &RequestContext) -> Lane {
     let method = request.method.as_str();
@@ -739,12 +858,110 @@ fn lane(target: &str, request: &RequestContext) -> Lane {
     if matches!(name.as_str(), "pfind" | "find" | "freetext") {
         return Lane::Search;
     }
-    // Document frames are independent UI reads. In particular bar can
-    // initialize the search catalogue while Word is waiting to save an act.
+    // These older registry forms do their own SQL instead of calling
+    // convertToExcel. Mode 1 reads the table. Some forms run the same SQL
+    // again for their Word download (mode 2). Keep custom modes, ambiguous
+    // input and uploads with the original owner.
+    let bare = query.trim_end_matches('&') == name;
+    let legacy_registry = bare
+        && matches!(
+            name.as_str(),
+            "incomingdocs"
+                | "incomingdocs1"
+                | "particular_reg"
+                | "casebyxreg"
+                | "passmailinfo"
+                | "defer"
+                | "postpone"
+                | "jointdefer"
+                | "WorkloadOfJudges"
+                | "skoregistry"
+                | "multiplesides"
+                | "listactproc"
+                | "inventory_bankresh"
+                | "ordersOfBailiff"
+                | "raspred_spb"
+                | "complaintsWithoutAttachments"
+                | "notExportedObjectsToBras"
+                | "reportLongExtract"
+                | "receivord"
+        );
+    // These forms use mode 0 for both the filter and its result. In the
+    // bankruptcy register a non-empty save field changes shared defaults.
+    let combined_registry = bare
+        && matches!(
+            name.as_str(),
+            "newtrial" | "cassationreg" | "reestr_bankrot"
+        );
+    if (legacy_registry || combined_registry) && method == "POST" && request.uploads.is_empty() {
+        let mut modes = request
+            .form
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("mode"));
+        let read = modes.next().is_some_and(|(k, v)| {
+            if k != "mode" {
+                return false;
+            }
+            if combined_registry {
+                return v == "0"
+                    && request.form.iter().any(|(key, val)| {
+                        if name == "reestr_bankrot" {
+                            key == "my_tag" && val == "8"
+                        } else {
+                            key == "a6ch" && !val.is_empty()
+                        }
+                    });
+            }
+            v == "1"
+                || v == "2"
+                    && matches!(
+                        name.as_str(),
+                        "incomingdocs1" | "defer" | "postpone" | "receivord"
+                    )
+                || name == "jointdefer"
+                    && v.is_empty()
+                    && request
+                        .form
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("switch_pm"))
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .eq([("switch_pm", "1")])
+                || name == "WorkloadOfJudges" && matches!(v.as_str(), "3" | "4")
+        });
+        if read
+            && modes.next().is_none()
+            && !request
+                .form
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("save") && !v.is_empty())
+        {
+            return Lane::Heavy;
+        }
+    }
+    // Follow-up links can rerun the report, even though the browser uses
+    // GET. Route only known query shapes. Keep other operations on the owner.
+    if method == "GET" && !has_body && request.uploads.is_empty() && registry_detail(query) {
+        return Lane::Heavy;
+    }
+    // Document frames and filter forms should open even if all report
+    // workers are busy. Neither should occupy the Word owner.
     if method == "GET" && !has_body && request.uploads.is_empty()
-        && (name.eq_ignore_ascii_case("bar") || name.eq_ignore_ascii_case("holder"))
+        && (name.eq_ignore_ascii_case("bar") || name.eq_ignore_ascii_case("holder")
+            || name == "calendar" || legacy_registry || combined_registry
+            || bare && matches!(name.as_str(),
+                "busy_judges" | "reportForPostServices" | "ReportForPostServices")
+            || (matches!(name.as_str(), "styles.css" | "mp_css")
+                && (query.is_empty() || query.trim_end_matches('&') == name))
+            || (name == "gen_reestrz"
+                && (bare
+                    || matches!(
+                        query.trim_end_matches('&'),
+                        "gen_reestrz&mode=1" | "gen_reestrz&mode=2"
+                    )))
+            || (matches!(name.as_str(), "convertToExcel" | "converttoexcel")
+                && registry_ui_read(query, &name)))
     {
-        return Lane::DocumentFrame;
+        return Lane::IndependentUi;
     }
     if matches!(
         name.as_str(),
@@ -772,6 +989,7 @@ fn lane(target: &str, request: &RequestContext) -> Lane {
             // SQL calculations, including the automatic combined view.
             | "busy_judges"
             | "reportForPostServices"
+            | "ReportForPostServices"
             | "convertToExcel"
             | "converttoexcel"
     ) {
@@ -846,17 +1064,16 @@ impl Dispatcher {
         // A full heavy queue must not consume the last admission slot for the
         // UI or Word. These reserves do not admit heavy requests.
         let reserve = match (&lane, count) {
-            (Lane::Interface | Lane::DocumentFrame, n) if n >= 3 => Some(&self.interface_reserve),
+            (Lane::Interface | Lane::IndependentUi, n) if n >= 3 => Some(&self.interface_reserve),
             (Lane::Owner | Lane::Interface, n) if n >= 2 => Some(&self.owner_reserve),
             _ => None,
         };
         let queued = admission::acquire(&self.queue, reserve).await.map_err(|_| ())?;
         let index = match lane {
             Lane::Owner => 0,
-            // With two workers there is no dedicated UI queue. Keep frame
-            // construction off the Word owner and its reserved queue slot.
-            Lane::DocumentFrame if count == 2 => self.layout.bulk,
-            Lane::Interface | Lane::DocumentFrame => self.layout.interface(),
+            // With two workers there is no dedicated UI queue.
+            Lane::IndependentUi if count == 2 => self.layout.bulk,
+            Lane::Interface | Lane::IndependentUi => self.layout.interface(),
             Lane::Search => self.layout.search,
             Lane::Heavy => self.layout.bulk,
         };
@@ -954,8 +1171,17 @@ pub fn dispatch_http(
     if response.status == "200 OK" {
         if let Some((code, headers)) = metadata {
             response.status = match code {
-                200 if dir.mapped_to.eq_ignore_ascii_case("spdas.dbs")
-                    && response.body.is_empty() =>
+                // An empty KS form-save response keeps the current document
+                // open. A 200 with zero bytes replaces the form with a blank
+                // page. Preserve explicit downloads and non-save requests.
+                200 if response.body.is_empty()
+                    && (dir.mapped_to.eq_ignore_ascii_case("spdas.dbs")
+                        || (request.method == "POST"
+                            && request.uploads.is_empty()
+                            && request.form.iter().any(|(k, v)| k == "fser" && v == "1")
+                            && !headers
+                                .iter()
+                                .any(|(k, _)| k.eq_ignore_ascii_case("Content-Disposition")))) =>
                 {
                     "204 No Content"
                 }

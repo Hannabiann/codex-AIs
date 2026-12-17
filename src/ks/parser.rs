@@ -40,6 +40,18 @@ pub enum Expr {
     Object(Vec<(String, Expr)>),
     Function(Option<String>, Vec<String>, Arc<Vec<Stmt>>, bool),
 }
+
+impl Expr {
+    // A literal identifier uses the named-member opcode even in brackets.
+    // All other expressions must be evaluated as computed subscripts.
+    pub(super) fn member_name(&self) -> Option<&str> {
+        let Self::String(name) = self else { return None; };
+        let mut chars = name.chars();
+        (chars.next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+            && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$'))
+            .then_some(name)
+    }
+}
 #[derive(Debug, Clone)]
 pub enum Part {
     Text(String),

@@ -8,6 +8,9 @@ pub(super) struct WriteFile {
     pub charset: crate::ks::shared_cell::Cell<String>,
     pub file: crate::ks::shared_cell::Cell<Option<std::fs::File>>,
     log_path: Option<PathBuf>,
+    // Atomic output is a single-use destination for File.copyTo. Opening
+    // the file alone must never truncate or publish a recipient's packet.
+    pub(super) publication: Option<crate::ks::shared_cell::Cell<Option<PathBuf>>>,
     generation: std::sync::atomic::AtomicU64,
 }
 
@@ -16,16 +19,35 @@ impl WriteFile {
     pub(super) fn skip_count(values: &[Value]) -> Result<u64, Fault> {
         // File.skip takes an unsigned 32-bit count. Native negative integers
         // wrap and therefore reach EOF; non-integer arguments are type errors.
-        match values {
-            [Value::Number(Number::Integer(n))] => Ok(*n as u32 as u64),
-            _ => Err(Fault::api(7002, "Type mismatch")),
+        Ok(stream_read::integer(values)? as u32 as u64)
+    }
+    // crc(count) consumes up to count bytes, just like skip(count). Read
+    // incrementally so that checking an attachment never buffers a whole file.
+    pub(super) fn crc(file: &mut std::fs::File, args: &[Value]) -> Result<Value, Fault> {
+        use std::io::Read;
+        let mut input = file.take(Self::skip_count(args)?);
+        let mut buf = [0u8; 16384];
+        let mut crc = 0;
+        loop {
+            crate::execution::check()?;
+            let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 { break; }
+            crc = crate::db::writer::update_crc16(crc, &buf[..n]);
         }
+        Ok(Value::integer(i64::from(crc)))
+    }
+    pub(super) fn last_modified(meta: &std::fs::Metadata) -> Result<Value, Fault> {
+        if !meta.is_file() { return Ok(Value::Null); }
+        let time = meta.modified().map_err(|e| e.to_string())?;
+        let millis = super::super::file_list::modified_millis(time);
+        Ok(Value::Date(super::super::date::Date::from_number(millis)?.handle()))
     }
     pub(super) fn read(file: &mut std::fs::File, method: &str, args: &[Value], utf8: bool) -> Result<Value, Fault> {
         use std::io::{Read, Seek, SeekFrom};
-        let charset = if utf8 { "utf-8" } else { "windows-1251" };
-        if method == "readLine" {
-            let limit = stream_read::line_limit(args)?;
+        if method == "crc" { return Self::crc(file, args); }
+        let charset = if utf8 || method == "readLineUtf8" { "utf-8" } else { "windows-1251" };
+        if matches!(method, "readLine" | "readLineUtf8") {
+            let limit = if method == "readLineUtf8" { 0 } else { stream_read::line_limit(args)? };
             let mut input = std::io::BufReader::new(&mut *file);
             let result = stream_read::line_bytes(&mut input, limit, 16 * 1024 * 1024);
             let position = input.stream_position().map_err(|e| e.to_string())?;
@@ -48,10 +70,22 @@ impl WriteFile {
         stream_read::text(&bytes, charset)
     }
     fn new(name: &str, file: std::fs::File) -> Arc<Self> {
-        Arc::new(Self { name: name.into(), charset: crate::ks::shared_cell::Cell::new("windows-1251".into()), file: crate::ks::shared_cell::Cell::new(Some(file)), log_path: None, generation: std::sync::atomic::AtomicU64::new(0) })
+        Self::open(name, Some(file), None, None)
     }
     fn log(name: &str, path: PathBuf, file: std::fs::File) -> Arc<Self> {
-        Arc::new(Self { name: name.into(), charset: crate::ks::shared_cell::Cell::new("windows-1251".into()), file: crate::ks::shared_cell::Cell::new(Some(file)), log_path: Some(path), generation: std::sync::atomic::AtomicU64::new(crate::runtime_logs::generation()) })
+        Self::open(name, Some(file), Some(path), None)
+    }
+    fn publication(name: &str, path: PathBuf) -> Arc<Self> {
+        Self::open(name, None, None, Some(path))
+    }
+    fn open(name: &str, file: Option<std::fs::File>, log_path: Option<PathBuf>, target: Option<PathBuf>) -> Arc<Self> {
+        use crate::ks::shared_cell::Cell;
+        let version = if log_path.is_some() { crate::runtime_logs::generation() } else { 0 };
+        Arc::new(Self {
+            name: name.into(), charset: Cell::new("windows-1251".into()),
+            file: Cell::new(file), log_path, generation: std::sync::atomic::AtomicU64::new(version),
+            publication: target.map(|p| Cell::new(Some(p))),
+        })
     }
     pub fn lock_log(&self) -> Result<Option<std::sync::MutexGuard<'static, ()>>, String> {
         let Some(path) = &self.log_path else { return Ok(None) };
@@ -85,6 +119,62 @@ impl ReadFile {
         super::shared_graph::refresh(&self.properties)?;
         Ok(match self.properties.borrow().get("\0stream") {Some(Value::ReadStream(s))=>Some(s.clone()),_=>None})
     }
+    // File.skip/readByte/read(n) are also used to inspect headers of volumes
+    // several GiB in size. Keep a 64-bit offset shared by aliases of the File.
+    // A KS Integer would truncate it on a second skip past 4 GiB.
+    pub(super) fn offset(&self) -> Result<Option<u64>, Fault> {
+        super::shared_graph::refresh(&self.properties)?;
+        match self.properties.borrow().get("\0offset") {
+            None => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.borrow().parse().map_err(|_| "bad file offset")?)),
+            _ => Err(Fault::api(7002, "File closed")),
+        }
+    }
+    pub fn close(&self) -> Result<(), Fault> {
+        if let Some(stream) = self.stream()? {
+            stream.borrow_mut().closed = true;
+        }
+        self.set("\0offset", Value::Null)?;
+        Ok(())
+    }
+    pub fn read_bounded(
+        &self,
+        meta: &std::fs::Metadata,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, Fault> {
+        use std::io::{Seek, SeekFrom};
+        let offset = self.offset()?;
+        if !meta.is_file() || method == "copyTo" || self.stream()?.is_some() {
+            return Ok(None);
+        }
+        // reset() sets a cursor only. Avoid buffering an entire packet
+        // just before File.copyTo transfers it in chunks.
+        if offset.is_none() && meta.len() < 1024 * 1024 && method != "reset" {
+            return Ok(None);
+        }
+        let pos = offset.unwrap_or(0).min(meta.len());
+        let (next, value) = match method {
+            "skip" => {
+                let n = WriteFile::skip_count(args)?.min(meta.len() - pos);
+                (pos + n, Value::integer(n as u32 as i32 as i64))
+            }
+            "reset" => (0, Value::Bool(true)),
+            "read" if stream_codec::is_target(args) => return Ok(None),
+            "read" if stream_read::byte_count(args)? > 16 * 1024 * 1024 => return Ok(None),
+            "read" | "readBytes" | "readByte" | "readLine" | "readLineUtf8" | "crc" => {
+                let mut file = std::fs::File::open(&self.path)
+                    .map_err(|e| script_io("open", &self.path, e))?;
+                file.seek(SeekFrom::Start(pos))
+                    .map_err(|e| script_io("seek", &self.path, e))?;
+                let result = WriteFile::read(&mut file, method, args, self.charset()? == "utf-8")?;
+                (file.stream_position().map_err(|e| e.to_string())?, result)
+            }
+            _ => return Ok(None),
+        };
+        self.set("\0offset", Value::String(next.to_string().into()))?;
+        Ok(Some(value))
+    }
     // Use one cursor for read, copyTo and stream filters such as ToBase64.
     pub fn input(&self, meta: &std::fs::Metadata) -> Result<Rc<InputStream>, Fault> {
         if !meta.is_file() || meta.len() > crate::http_form::MAX_UPLOAD_BODY as u64 {
@@ -93,15 +183,27 @@ impl ReadFile {
         let stream = match self.stream()? {
             Some(stream) => stream,
             None => {
-                let bytes = std::fs::read(&self.path)
+                use std::io::Read;
+                let offset = self.offset()?.unwrap_or(0);
+                let mut bytes = Vec::new();
+                std::fs::File::open(&self.path)
+                    .and_then(|f| {
+                        f.take(crate::http_form::MAX_UPLOAD_BODY as u64 + 1)
+                            .read_to_end(&mut bytes)
+                    })
                     .map_err(|e| Fault::Script(Value::String(e.to_string().into())))?;
+                if bytes.len() > crate::http_form::MAX_UPLOAD_BODY {
+                    return Err("file stream size/type limit".into());
+                }
                 let input = InputStream::value(&bytes);
                 let Value::ReadStream(stream) = &input else { unreachable!() };
                 let stream = stream.clone();
+                stream.borrow_mut().position = offset.min(bytes.len() as u64) as usize;
                 self.set("\0stream", input)?;
                 stream
             }
         };
+        if stream.borrow().closed { return Err(Fault::api(7002, "File closed")); }
         stream.borrow_mut().charset = self.charset()?;
         Ok(stream)
     }
@@ -193,43 +295,6 @@ pub(super) fn log_relative(root: &Path, name: &str) -> Option<PathBuf> {
 }
 
 impl Runtime<'_> {
-    pub(super) fn copy_writable_file(&mut self, source: &Arc<WriteFile>, values: &[Value]) -> Result<Value, Fault> {
-        use std::io::{Read, Seek};
-        if !matches!(values, [Value::LogFile(_) | Value::ReadStream(_) | Value::HttpOutput]) {
-            return Err("copyTo expects a stream or Output".into());
-        }
-        if matches!(values, [Value::LogFile(target)] if Arc::ptr_eq(source,target)) {
-            return Err("cannot copy a stream into itself".into());
-        }
-        let mut remaining = {
-            let mut handle = source.file.borrow_mut();
-            let file = handle.as_mut().ok_or("file closed")?;
-            file.metadata().map_err(|e|e.to_string())?.len().saturating_sub(file.stream_position().map_err(|e|e.to_string())?)
-        };
-        if remaining > crate::http_form::MAX_UPLOAD_BODY as u64 { return Err("file stream size/type limit".into()); }
-        let mut buffer = vec![0;64*1024];
-        while remaining > 0 {
-            crate::execution::check()?;
-            let count = {
-                let _log = source.lock_log()?;
-                let mut handle = source.file.borrow_mut();
-                handle.as_mut().ok_or("file closed")?.read(&mut buffer[..remaining.min(64*1024) as usize]).map_err(|e|e.to_string())?
-            };
-            if count == 0 { break; }
-            if let [Value::ReadStream(target)] = values {
-                // A File writes at the memory stream's current position,
-                // unlike VirtualText.copyTo's append/read-cursor contract.
-                let mut target = target.borrow_mut();
-                if target.closed { return Err("stream closed".into()); }
-                target.insert_text(&buffer[..count])?;
-            } else {
-                let Value::ReadStream(input) = InputStream::value(&buffer[..count]) else { unreachable!() };
-                self.call_host(Value::ReadStreamMethod(input,"copyTo".into()),values.to_vec(),None,"File.copyTo".into())?;
-            }
-            remaining -= count as u64;
-        }
-        Ok(Value::Null)
-    }
     // The vendor deletion form saves .kod recovery files in this one subtree.
     // Validate each existing ancestor, including junctions, before creating it.
     fn deletion_destination(&self, root: &Path, name: &str) -> Result<Option<PathBuf>, Fault> {
@@ -362,8 +427,47 @@ impl Runtime<'_> {
         Ok(None)
     }
 
+    // A KS logger may release and reopen the stream for every line. On
+    // Windows reuse its file only if no KS reference survives the release.
+    // The request, canonical path, file identity and rotation must all match.
+    // Explicit close takes the handle away. Never reuse a create/truncate.
+    #[cfg(windows)]
+    fn take_log_file(&self, path: &Path) -> Option<std::fs::File> {
+        use std::io::Seek;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let stream = Arc::try_unwrap(self.last_log.borrow_mut().take()?).ok()?;
+        if stream.log_path.as_deref() != Some(path)
+            || stream.generation.load(std::sync::atomic::Ordering::Relaxed)
+                != crate::runtime_logs::generation()
+        {
+            return None;
+        }
+        let mut file = stream.file.borrow_mut().take()?;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        let current = std::fs::OpenOptions::new().read(true)
+            .access_mode(FILE_READ_ATTRIBUTES).open(path).ok()?;
+        let attributes = current.metadata().ok()?;
+        if !attributes.is_file()
+            || attributes.permissions().readonly()
+            || !crate::file_identity::same_file(&file, &current)
+        {
+            return None;
+        }
+        file.rewind().ok()?;
+        Some(file)
+    }
+
     pub(super) fn open_file(&self, name: &str, create: bool) -> Result<Value, Fault> {
         let root = self.file_root()?;
+        if self.maintenance_allowed {
+            let entry = if create {
+                self.package_entry(&root, name)?
+            } else {
+                self.package_file(&root, name)?
+            };
+            if let Some(stream) = entry { return Ok(stream); }
+        }
         if let Some((path, writable)) = request_file::resolve(&root, name, create)? {
             if writable {
                 let file = std::fs::OpenOptions::new().read(true).write(true).truncate(create)
@@ -383,10 +487,21 @@ impl Runtime<'_> {
             return Ok(Value::File(ReadFile::new(path)));
         }
         if let Some(path) = self.exchange_path(name, create)? {
+            if create && self.is_exchange_destination(&path) {
+                if path.exists() {
+                    return Err(Fault::Script(Value::ScriptException("Файл доставки уже существует".into())));
+                }
+                return Ok(Value::LogFile(WriteFile::publication(name, path)));
+            }
             if create {
                 let file=std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
                     .open(&path).map_err(|e|script_io("Exchange",&path,e))?;
                 return Ok(Value::LogFile(WriteFile::new(name,file)));
+            }
+            if self.exchange_tool_available(&path) {
+                let file = ReadFile::new(path);
+                file.set("\0stream", InputStream::value(&[]))?;
+                return Ok(Value::File(file));
             }
             std::fs::metadata(&path).map_err(|e|script_io("Exchange",&path,e))?;
             return Ok(Value::File(ReadFile::new(path)));
@@ -442,21 +557,38 @@ impl Runtime<'_> {
                 let destination = self.log_destination(&root, &relative)?;
                 // Probes and listings refer to the same directory as log writes.
                 // No source log directory is required, and none is created.
-                if !create {
-                    let meta = std::fs::metadata(&destination)
-                        .map_err(|e| script_io("log File", &destination, e))?;
-                    if meta.is_dir() {
-                        return Ok(Value::File(ReadFile::new(destination)));
-                    }
-                }
-                let file = std::fs::OpenOptions::new()
+                let open = || std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(create)
                     .truncate(create)
                     .open(&destination)
-                    .map_err(|e| script_io("log File", &destination, e))?;
-                return Ok(Value::LogFile(WriteFile::log(name, destination, file)));
+                    .map_err(|e| script_io("log File", &destination, e));
+                let file = if create {
+                    open()?
+                } else {
+                    let meta = std::fs::metadata(&destination)
+                        .map_err(|e| script_io("log File", &destination, e))?;
+                    if meta.is_dir() {
+                        return Ok(Value::File(ReadFile::new(destination)));
+                    }
+                    #[cfg(windows)]
+                    let cached = if meta.is_file() && !meta.permissions().readonly() {
+                        self.take_log_file(&destination)
+                    } else {
+                        None
+                    };
+                    #[cfg(not(windows))]
+                    let cached = None;
+                    match cached {
+                        Some(handle) => handle,
+                        None => open()?,
+                    }
+                };
+                let stream = WriteFile::log(name, destination, file);
+                #[cfg(windows)]
+                self.last_log.replace(Some(stream.clone()));
+                return Ok(Value::LogFile(stream));
             }
         }
         if create {
@@ -488,7 +620,7 @@ impl Runtime<'_> {
     }
 
     pub(super) fn log_path_operation(
-        &self,
+        &mut self,
         operation: &str,
         values: &[Value],
     ) -> Result<Value, Fault> {
@@ -507,7 +639,15 @@ impl Runtime<'_> {
                 _ => Err("BRAS handoff does not remove directories".into()),
             };
         }
+        if let Some(result) = self.exchange_release(operation, &name)? {
+            return Ok(Value::Bool(result));
+        }
         if let Some(path) = self.exchange_path(&name, operation == "Unlink")? {
+            // CREATE_ALWAYS calls Unlink first. Never discard a concurrent
+            // delivery, even if the sender has selected the same name.
+            if self.is_exchange_destination(&path) {
+                return Ok(Value::Bool(false));
+            }
             let result=match operation {
                 "MkDir"=>std::fs::create_dir(&path),
                 "Unlink"=>std::fs::remove_file(&path),
@@ -553,6 +693,8 @@ impl Runtime<'_> {
         })?;
         let destination = self.log_destination(&root, &relative)?;
         let _guard = crate::runtime_logs::write_guard();
+        #[cfg(windows)]
+        self.last_log.get_mut().take();
         let result = match operation {
             "MkDir" => std::fs::create_dir(&destination),
             "RmDir" => std::fs::remove_dir(&destination),

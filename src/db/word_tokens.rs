@@ -21,9 +21,31 @@ fn uppercase() -> &'static [u8; 256] {
         })
     })
 }
-pub(super) fn text_key(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn is_text_key(bytes: &[u8]) -> bool {
+    let upper = uppercase();
+    bytes.iter().all(|&byte| upper[byte as usize] == byte)
+}
+
+pub(crate) fn text_key(bytes: &[u8]) -> Vec<u8> {
     let upper = uppercase();
     bytes.iter().map(|b| upper[*b as usize]).collect()
+}
+
+/// Compare a type 2 value against a SQL literal using the same single-byte
+/// collation as the DB40 key. Prepare the right side once for index scans.
+pub(crate) fn compare_text_to(literal: &str) -> impl Fn(&[u8]) -> std::cmp::Ordering + '_ {
+    let upper = uppercase();
+    let (bytes, _, errors) = encoding_rs::WINDOWS_1251.encode(literal);
+    move |value| {
+        if errors {
+            // A non-DB40 literal must not compare equal to an HTML numeric escape.
+            return super::decode(value)
+                .to_lowercase()
+                .cmp(&literal.to_lowercase());
+        }
+        let fold = |byte: &u8| upper[*byte as usize];
+        value.iter().map(fold).cmp(bytes.iter().map(fold))
+    }
 }
 
 /// Cheap necessary condition for a literal prefix of a DB40 token.

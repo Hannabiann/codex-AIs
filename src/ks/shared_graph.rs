@@ -20,6 +20,7 @@ enum Kind {
 }
 #[derive(Clone)]
 enum Stored {
+    ObjectOrder(Arc<object_slots::Order>),
     Null,
     Bool(bool),
     Number(Number),
@@ -39,6 +40,7 @@ enum Stored {
     RegistryKey(Arc<registry_host::Key>),
     RegistryValue(Arc<crate::db::registry::Entry>),
     RegistryMethod(u32, String),
+    Definition(Arc<schema_view::View>),
     WriteFile(Arc<file_access::WriteFile>),
     Database(u32, Option<super::super::database::ScopeHandle>),
     Volume(u32, super::super::database::Volume, Option<super::super::database::ScopeHandle>),
@@ -263,6 +265,8 @@ impl Local {
                 | Value::Bool(_)
                 | Value::Number(_)
                 | Value::Scalar(_)
+                | Value::ObjectOrder(_)
+                | Value::Definition(_)
                 | Value::Decimal(_)
                 | Value::String(_)
                 | Value::Native(_)
@@ -450,6 +454,7 @@ impl Local {
             Value::Bool(v) => Stored::Bool(*v),
             Value::Number(v) => Stored::Number(*v),
             Value::Scalar(v) => Stored::Scalar(v.clone()),
+            Value::ObjectOrder(o) => Stored::ObjectOrder(o.clone()),
             Value::Decimal(v) => Stored::Decimal(*v),
             Value::String(v) => {
                 let text = v.share();
@@ -484,6 +489,7 @@ impl Local {
             Value::RegistryKey(v) => Stored::RegistryKey(v.clone()),
             Value::RegistryValue(v) => Stored::RegistryValue(v.clone()),
             Value::RegistryMethod(id, method) => Stored::RegistryMethod(*id, method.clone()),
+            Value::Definition(v) => Stored::Definition(v.clone()),
             Value::LogFile(v) => Stored::WriteFile(v.clone()),
             Value::Database(o) => {
                 let scope = Runtime::db_scope(o)?;
@@ -569,6 +575,7 @@ impl Local {
             Stored::Bool(v) => Value::Bool(*v),
             Stored::Number(v) => Value::Number(*v),
             Stored::Scalar(v) => Value::Scalar(v.clone()),
+            Stored::ObjectOrder(o) => Value::ObjectOrder(o.clone()),
             Stored::Decimal(v) => Value::Decimal(*v),
             Stored::Native(v) => Value::Native(v.clone()),
             Stored::Signal(v) => Value::Signal(v.clone()),
@@ -576,6 +583,7 @@ impl Local {
             Stored::HashedData(v) => Value::HashedData(v.clone()),
             Stored::FilePath(v) => Value::FilePath(v.clone()),
             Stored::ScriptMutex(v) => Value::Mutex(v.clone()),
+            Stored::Definition(v) => Value::Definition(v.clone()),
             Stored::WriteFile(v) => Value::LogFile(v.clone()),
             Stored::Database(scope, context) => {
                 if let Some(context) = context { self.remember_scope(context)?; }
@@ -623,7 +631,8 @@ impl Local {
             Stored::RichText(id,report) => {
                 let parts=self.object(*id)?;
                 self.refresh(*id,&parts)?;
-                Value::RichField(Rc::new(RefCell::new(form_doc::RichText {shared:Some(parts),report:*report,..Default::default()})))
+                let attr = parts.borrow().get("\0attr").and_then(|v|v.number().ok()).unwrap_or(0.0) as u16;
+                Value::RichField(Rc::new(RefCell::new(form_doc::RichText {attr,shared:Some(parts),report:*report,..Default::default()})))
             }
             Stored::Sql(v) => Value::Host(v.clone()),
             Stored::List(v,context) => {
@@ -992,6 +1001,8 @@ fn identical(a: &Value, b: &Value) -> bool {
             a.as_f64().to_bits() == b.as_f64().to_bits()
                 && std::mem::discriminant(a) == std::mem::discriminant(b)
         }
+        (Value::Definition(a), Value::Definition(b)) => Arc::ptr_eq(a, b),
+        (Value::ObjectOrder(a), Value::ObjectOrder(b)) => Arc::ptr_eq(a,b),
         (Value::String(a), Value::String(b)) => a.same(b),
         (Value::Object(a), Value::Object(b))
         | (Value::Array(a), Value::Array(b))

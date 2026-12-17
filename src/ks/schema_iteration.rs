@@ -1,82 +1,65 @@
 //! Index the immutable DefArea collection for guarded for-in loops.
 //! The program still executes the original KS body, including every operation
 //! after the first comparison. No source text, form name or schema ID is used.
-use super::{Expr, Object, Runtime, Stmt, Value};
+use super::{schema_view::View, Expr, Runtime, Stmt, Value};
+use crate::db::schema::Schema;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 #[derive(Default)]
-pub(super) struct Cache(HashMap<usize, Rc<Index>>);
+pub(super) struct Cache(HashMap<(usize, u16), Rc<Index>>);
 
 impl Cache {
     pub(super) fn clear(&mut self) {
         self.0.clear();
     }
 
-    fn index(&mut self, area: &Object) -> Option<Rc<Index>> {
-        let id = Rc::as_ptr(area) as usize;
-        if let Some(index) = self.0.get(&id) {
+    fn index(&mut self, view: &View) -> Option<Rc<Index>> {
+        let (schema, area) = view.field_source()?;
+        let key = (Arc::as_ptr(schema) as usize, area);
+        if let Some(index) = self.0.get(&key) {
             return Some(index.clone());
         }
-        let index = Rc::new(Index::build(area)?);
+        let index = Rc::new(Index::build(schema, area));
         if self.0.len() >= 1024 {
             self.clear();
         }
-        self.0.insert(id, index.clone());
+        self.0.insert(key, index.clone());
         Some(index)
     }
 }
 
 struct Index {
-    // Retaining the object keeps the pointer unique across schema revisions.
-    owner: Object,
+    // A Weak pins the allocation identity without keeping detached catalogs
+    // alive. Distinct KS wrappers over the same snapshot can share this index.
+    schema: Weak<Schema>,
+    area: u16,
     keys: Vec<u16>,
     by_type: HashMap<u16, Vec<usize>>,
 }
 
-fn native(obj: &Object, expected: &str) -> bool {
-    matches!(obj.borrow().get("\0typename"), Some(Value::String(s)) if s.borrow().as_str() == expected)
-}
-
 impl Index {
-    fn build(area: &Object) -> Option<Self> {
-        if !native(area, "DefArea") || !area.borrow().contains_key("\0enumerate_numeric") {
-            return None;
-        }
-        let mut rows = Vec::new();
-        for (key, value) in area.borrow().iter() {
-            let Ok(id) = key.parse::<u16>() else { continue };
-            if id.to_string() != *key {
-                return None;
-            }
-            let Value::ReadOnlyObject(field) = value else {
-                return None;
-            };
-            if !native(field, "DefField") {
-                return None;
-            }
-            let field = field.borrow();
-            let Value::Number(kind) = field.get("Type")? else {
-                return None;
-            };
-            let kind_id = kind.as_f64() as u16;
-            if kind.as_f64() != f64::from(kind_id) {
-                return None;
-            }
-            rows.push((id, kind_id));
-        }
-        rows.sort_unstable_by_key(|row| row.0);
-        let mut keys = Vec::with_capacity(rows.len());
+    fn matches(&self, view: &View) -> bool {
+        view.field_source().is_some_and(|(schema, id)| {
+            id == self.area && self.schema.as_ptr() == Arc::as_ptr(schema)
+        })
+    }
+
+    fn build(schema: &Arc<Schema>, area: u16) -> Self {
+        let fields = &schema.areas[&area].fields;
+        let mut keys = Vec::with_capacity(fields.len());
         let mut by_type = HashMap::<_, Vec<_>>::new();
-        for (key, kind) in rows {
-            by_type.entry(kind).or_default().push(keys.len());
+        for (&key, field) in fields {
+            by_type.entry(field.kind).or_default().push(keys.len());
             keys.push(key);
         }
-        Some(Self {
-            owner: area.clone(),
+        Self {
+            schema: Arc::downgrade(schema),
+            area,
             keys,
             by_type,
-        })
+        }
     }
 }
 
@@ -90,7 +73,7 @@ pub(super) struct Cursor {
 }
 
 impl Cache {
-    pub(super) fn cursor(&mut self, area: &Object) -> Option<Cursor> {
+    pub(super) fn cursor(&mut self, area: &View) -> Option<Cursor> {
         Some(Cursor {
             index: self.index(area)?,
             source: None,
@@ -131,8 +114,8 @@ impl Cursor {
         let scope = runtime.scopes.last()?;
         let local = scope.borrow();
         let current = source.or_else(|| self.source.as_ref().and_then(|n| local.get(n)));
-        if let Some(Value::ReadOnlyObject(area)) = current {
-            if !Rc::ptr_eq(area, &self.index.owner) {
+        if let Some(Value::Definition(area)) = current {
+            if !self.index.matches(area) {
                 if let Some(index) = runtime.schema_fields.index(area) {
                     self.index = index;
                     self.hit = 0;
@@ -147,7 +130,7 @@ impl Cursor {
             // into a write to an outer scope. Never elide such a write.
             if local.contains_key(key)
                 && !super::shared_graph::is_shared(scope)
-                && matches!(current, Some(Value::ReadOnlyObject(o)) if Rc::ptr_eq(o, &self.index.owner))
+                && matches!(current, Some(Value::Definition(view)) if self.index.matches(view))
             {
                 let hits = self.index.by_type.get(kind).map_or(&[][..], Vec::as_slice);
                 while hits.get(self.hit).is_some_and(|&i| i < self.next) {

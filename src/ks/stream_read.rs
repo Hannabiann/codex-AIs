@@ -10,9 +10,8 @@ pub(super) fn integer(values: &[Value]) -> Result<i32, Fault> {
 }
 
 pub(super) fn byte_count(values: &[Value]) -> Result<usize, Fault> {
-    if matches!(values.first(), Some(Value::String(_) | Value::Object(_) | Value::Array(_))) {
-        return Err("stream.read object deserialization is not implemented".into());
-    }
+    // read(target) is dispatched by the codec before this point.
+    // readBytes accepts only an integer, including for a string argument.
     let count = integer(values)?;
     if count < 0 { return Err(Fault::api(7002, "")); }
     Ok(count as usize)
@@ -36,13 +35,13 @@ pub(super) fn text(bytes: &[u8], charset: &str) -> Result<Value, Fault> {
     Ok(Value::String(text.into()))
 }
 
-pub(super) fn line(stream: &mut StreamData, limit: u32) -> Result<Value, Fault> {
+pub(super) fn line(stream: &mut StreamData, limit: u32, utf8: bool) -> Result<Value, Fault> {
     stream.copied_write_end = None;
     let mut input = &stream.data[stream.position..];
     let bytes = line_bytes(&mut input, limit, usize::MAX)?;
     stream.position = stream.data.len() - input.len();
     match bytes {
-        Some(bytes) => text(&bytes, &stream.charset),
+        Some(bytes) => text(&bytes, if utf8 { "utf-8" } else { &stream.charset }),
         None => Ok(Value::Null),
     }
 }

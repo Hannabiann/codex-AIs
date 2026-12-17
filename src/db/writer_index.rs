@@ -59,6 +59,18 @@ fn remove_ids(groups: &mut BTreeMap<u32, Vec<u32>>, affected: &BTreeSet<u32>) {
         !ids.is_empty()
     });
 }
+fn field_changes(
+    old: Option<&Record>,
+    new: Option<&Record>,
+    field: &crate::db::schema::Field,
+) -> u16 {
+    let matches = |f: &&Field| f.id == field.id && f.wire_type == field.kind;
+    let mut removed = old.into_iter().flat_map(|r| r.fields.iter()).filter(matches).peekable();
+    let mut inserted = new.into_iter().flat_map(|r| r.fields.iter()).filter(matches).peekable();
+    let edits = u16::from(removed.peek().is_some()) + u16::from(inserted.peek().is_some());
+    if edits == 2 && removed.eq(inserted) { 0 } else { edits }
+}
+
 pub(super) fn candidate_from_image(
     path: &Path,
     changes: &[Record],
@@ -94,7 +106,7 @@ pub(super) fn candidate_from_image(
             return Err("duplicate DB40 index directory entry".into());
         }
     }
-    let schema = super::super::schema::Schema::read(path)?;
+    let schema = crate::db::writer::cascade::read_schema(&mut index)?;
     let mut image = Image::new(base.as_ref().clone())?;
     if image.bytes[..289] != header {
         return Err("DB40 header changed during transaction".into());
@@ -139,7 +151,11 @@ pub(super) fn candidate_from_image(
     if roots.get(&(65535, 2)).is_some_and(|r| r.1 != 0) {
         user_index::update(&mut index, &mut image, &mut roots, &schema, &before, &replacements, &affected)?;
     }
-    let mut fields = BTreeSet::new();
+    // DB40 advances each secondary index generation per object updated.
+    // Track removal and insertion separately. Rebuilding the B-tree must
+    // not reset the stamp to its current number of keys or links.
+    let mut fields = BTreeMap::<(u16, u16), u16>::new();
+    let mut membership_changes = 0u16;
     for &oid in &affected {
         let old = before.get(&oid);
         let new = replacements.get(&oid);
@@ -147,6 +163,9 @@ pub(super) fn candidate_from_image(
             if a.area != b.area {
                 return Err("DB40 cannot change object area".into());
             }
+        }
+        if old.is_some() != new.is_some() {
+            membership_changes = membership_changes.wrapping_add(1);
         }
         let Some(area_id) = old.or(new).map(|r| r.area) else {
             continue;
@@ -156,17 +175,8 @@ pub(super) fn candidate_from_image(
             .get(&area_id)
             .ok_or("DB40 target area missing")?;
         for field in area.fields.values().filter(|f| f.flags & 1 != 0) {
-            let values = |r: Option<&Record>| {
-                r.map(|r| {
-                    r.fields
-                        .iter()
-                        .filter(|f| f.id == field.id && f.wire_type == field.kind)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-            };
-            if values(old) == values(new) {
+            let delta = field_changes(old, new, field);
+            if delta == 0 {
                 continue;
             }
             if field.kind == 4 {
@@ -174,7 +184,8 @@ pub(super) fn candidate_from_image(
                     return Err("DB40 populated CTF index rewrite is not implemented".into());
                 }
             } else {
-                fields.insert((area_id, field.id));
+                let changes = fields.entry((area_id, field.id)).or_default();
+                *changes = changes.wrapping_add(delta);
             }
         }
     }
@@ -202,7 +213,7 @@ pub(super) fn candidate_from_image(
     let mut updated = BTreeMap::new();
     let mut release = main_tree.blocks;
     release.extend(area_tree.blocks);
-    for &(area, attr) in &fields {
+    for ((area, attr), changes) in fields {
         let field = &schema.areas[&area].fields[&attr];
         let size = match field.kind {
             1 => Some(8),
@@ -213,14 +224,13 @@ pub(super) fn candidate_from_image(
         let tree = index.writer_tree(area, attr, size)?;
         release.extend(tree.blocks);
         let (added, _) = field_items(&replacements, area, field)?;
-        let (items, variable, count) = if field.kind == 5 {
+        let (items, variable) = if field.kind == 5 {
             let mut links = groups(&tree.items)?;
             remove_ids(&mut links, &affected);
             for (key, ids) in groups(&added)? {
                 links.entry(key).or_default().extend(ids);
             }
-            let count: usize = links.values().map(Vec::len).sum();
-            (linked_items(links), true, count)
+            (linked_items(links), true)
         } else {
             let offset = if field.kind == 1 { 4 } else { 0 };
             let mut items = Vec::new();
@@ -233,11 +243,10 @@ pub(super) fn candidate_from_image(
                 }
             }
             items.extend(added);
-            let (items, variable) = sort_field_items(field.kind, items)?;
-            let count = items.len();
-            (items, variable, count)
+            sort_field_items(field.kind, items)?
         };
-        updated.insert((area, attr), (items, variable, count));
+        let generation = roots.get(&(area, attr)).map_or(0, |e| e.0).wrapping_add(changes);
+        updated.insert((area, attr), (items, variable, generation));
     }
     image.release_frame(u32at(&header, 15), b'K')?;
     if u32at(&header, 43) != 0 {
@@ -280,18 +289,18 @@ pub(super) fn candidate_from_image(
         (65535, 0),
         (generation, image.tree(65535, 0, &main_items, false)?),
     );
-    let count: usize = members.values().map(Vec::len).sum();
+    let membership = roots.get(&(65535, 1)).map_or(0, |e| e.0).wrapping_add(membership_changes);
     roots.insert(
         (65535, 1),
         (
-            count as u16,
+            membership,
             image.tree(65535, 1, &linked_items(members), true)?,
         ),
     );
-    for ((area, attr), (items, variable, count)) in updated {
+    for ((area, attr), (items, variable, generation)) in updated {
         roots.insert(
             (area, attr),
-            (count as u16, image.tree(area, attr, &items, variable)?),
+            (generation, image.tree(area, attr, &items, variable)?),
         );
     }
     let mut directory = Vec::new();

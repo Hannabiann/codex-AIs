@@ -120,16 +120,30 @@ pub(super) fn binary_name(opcode: u16) -> Result<&'static str, Fault> {
 
 impl Runtime<'_> {
     pub(super) fn compiled_enumerate(&mut self, stack: &mut Vec<Cell<'_>>) -> Result<Value, Fault> {
-        let source = pop(stack)?.into_value(self)?;
+        let source = pop(stack)?;
         let target = pop(stack)?;
         let cursor = stack.last_mut().ok_or("compiled for-in missing cursor")?;
-        if matches!(cursor, Cell::Value(Value::Number(Number::Integer(0)))) {
-            *cursor = Cell::Enumerator(self.enumerate(source.clone())?);
-        }
+        let first = matches!(cursor, Cell::Value(Value::Number(Number::Integer(0))));
+        // Do not skip evaluating an arbitrary expression or a detached
+        // handle. Only the immutable area list can omit the field objects.
+        let areas = match &source {
+            Cell::Member(base, key, _) if first || matches!(cursor, Cell::Enumerator(Enumeration::Keys(_))) => {
+                self.area_source(base, key)?
+            }
+            _ => None,
+        };
+        let source = if let Some(schema) = areas {
+            if first { *cursor = Cell::Enumerator(Self::area_keys(&schema)); }
+            None
+        } else {
+            let source = source.into_value(self)?;
+            if first { *cursor = Cell::Enumerator(self.enumerate(source.clone())?); }
+            Some(source)
+        };
         let Cell::Enumerator(keys) = cursor else {
             return Err("invalid compiled for-in cursor".into());
         };
-        if let Some(key) = keys.next(self, Some(&source))? {
+        if let Some(key) = keys.next(self, source.as_ref())? {
             target.set(self, key, false)?;
             Ok(Value::Bool(true))
         } else {
@@ -395,7 +409,8 @@ impl Runtime<'_> {
                         };
                         let base = pop(&mut stack)?.into_value(self)?;
                         let invalid_delete = Self::invalid_array_delete(&base, &key);
-                        let key = Self::checked_property_key(&base, key)?;
+                        let key = if i.op == 0x31 { self.indexed_key(&base, key)? }
+                            else { Self::checked_property_key(&base, key)? };
                         stack.push(Cell::Member(base, key, invalid_delete));
                     }
                     0x32 => {

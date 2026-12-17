@@ -90,6 +90,7 @@ impl Reachable {
                 | Value::Bool(_)
                 | Value::Number(_)
                 | Value::Scalar(_)
+                | Value::ObjectOrder(_)
                 | Value::Decimal(_)
                 | Value::DecimalMethod(_, _)
                 | Value::String(_)
@@ -120,6 +121,7 @@ impl Reachable {
                 | Value::File(_)
                 | Value::DirectoryProbe(_)
                 | Value::FileMethod(_, _)
+                | Value::InetAddr(_)
                 | Value::FilePath(_)
                 | Value::PathMethod(_, _)
                 | Value::TextField(_)
@@ -130,6 +132,7 @@ impl Reachable {
                 | Value::ReadStream(_)
                 | Value::ReadStreamMethod(_, _)
                 | Value::Date(_)
+                | Value::Definition(_)
                 | Value::DateMethod(_, _) => {}
             }
         }

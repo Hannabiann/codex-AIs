@@ -274,7 +274,40 @@ pub fn description() -> String {
 }
 
 /// Keep the native settings form except its inapplicable kodweb log controls.
+// The compatibility version is part of Application's KS contract. Identify
+// the running server only in the rendered admin UI, after executing stock KS.
+fn server_info(mut html: String) -> String {
+    if html.contains("github.com/Hannabiann/codex-AIs") {
+        return html;
+    }
+    let version = regex::Regex::new(
+        r"(?i)(Версия\s*<font\b[^>]*>\s*<b>)[^<>]*(</b>\s*</font>)",
+    ).unwrap();
+    let info = format!(
+        r#"<a href="https://github.com/Hannabiann/codex-AIs" target="_blank" rel="noopener noreferrer">codex-AIs на GitHub</a>{}"#,
+        crate::listen_config::address().map(|a| format!("<br>Адрес HTTP-сервера: <b>{a}</b>")).unwrap_or_default()
+    );
+    if let Some(c) = version.captures(&html) {
+        let range = c.get(0).unwrap().range();
+        let text = format!("{}{}{}<br>{info}", &c[1], crate::product::runtime_version(), &c[2]);
+        html.replace_range(range, &text);
+    }
+    html.replace("admin?cookies\"", "admin?status\"")
+}
+
 pub fn admin_html(html: String, object: &str) -> String {
+    if object.eq_ignore_ascii_case("title") {
+        return server_info(html);
+    }
+    if object.eq_ignore_ascii_case("bar") && !html.contains("admin?status") {
+        let link = regex::Regex::new(r#"(?i)<a\s+href="(/?admin\?)title""#).unwrap();
+        if let Some(c) = link.captures(&html) {
+            let mut menu = html.clone();
+            menu.insert_str(c.get(0).unwrap().start(),
+                &format!(r#"<a href="{}status" target="target">СОСТОЯНИЕ</a><br>"#, &c[1]));
+            return menu;
+        }
+    }
     let pattern = match object {
         "pref" => {
             r"(?is)<tr\b[^>]*>\s*<td\b[^>]*>\s*<font\b[^>]*>\s*<b>\s*Протокол:\s*</b>.*?(<tr\b[^>]*>\s*<td\b[^>]*>\s*<font\b[^>]*>\s*<b>\s*Почта:\s*</b>)"

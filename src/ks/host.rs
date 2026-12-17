@@ -2,6 +2,7 @@
 use std::sync::Arc;
 use super::shared_cell::SnapshotCell;
 use super::date::SqlDate;
+use super::runtime::StatementList;
 #[derive(Clone, Debug)]
 pub enum Handle {
     Manager,
@@ -45,7 +46,20 @@ impl Handle {
             _ => false,
         }
     }
-    pub(crate) fn bound_list(&self) -> Option<BoundList> {
+    pub(super) fn is_prepared(&self) -> bool {
+        matches!(self, Self::Statement(s) if s.inspect(|s| s.prepared))
+    }
+    pub(super) fn type_name(&self) -> &'static str {
+        match self {
+            Self::Manager => "DriverManager",
+            Self::Connection(_) => "JDBCConnection",
+            // This spelling is part of the K5 typeof contract.
+            Self::Statement(_) if self.is_prepared() => "JDBCPreparedStatment",
+            Self::Statement(_) => "JDBCStatement",
+            Self::Rows(_) => "JDBCResult",
+        }
+    }
+    pub(crate) fn bound_list(&self) -> Option<StatementList> {
         match self {Self::Statement(s)=>s.inspect(|s| s.bound_list.clone()),_=>None}
     }
     pub(crate) fn list_snapshot(&self) -> Result<(u32,u16,Vec<u32>),String> {
@@ -70,25 +84,42 @@ pub struct Connection {
 pub struct Statement {
     connection: Arc<SnapshotCell<Connection>>,
     sql: String,
+    prepared: bool,
     closed: bool,
     result: Option<Arc<SnapshotCell<Rows>>>,
-    bound_list: Option<BoundList>,
+    bound_list: Option<StatementList>,
     execution_error: Option<String>,
 }
 #[derive(Clone,Debug)]
-pub struct BoundList { pub scope:u32, pub area:u16, pub ids:std::sync::Arc<Vec<u32>> }
+pub struct BoundList {
+    pub scope: u32,
+    pub area: u16,
+    // None is the entire area, Some(empty) is an explicitly empty list.
+    pub ids: Option<Arc<Vec<u32>>>,
+}
+impl BoundList {
+    pub(crate) fn mixed_area() -> crate::db::schema::Area {
+        crate::db::schema::Area {
+            id: u16::MAX, name: "KODEKS_DOCLIST".into(), flags: 0, fields: Default::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Rows {
     pub area: Option<u16>,
     connection: Arc<SnapshotCell<Connection>>,
     oids: Arc<Vec<u32>>,
     projection: Projection,
+    expressions: bool,
     cells: Arc<Vec<Vec<ColumnValues>>>,
     row_cache: Option<(usize, Vec<ColumnValues>)>,
     cursor_fields: Option<Vec<Option<(u16, u16)>>>,
     cursor_window: Option<(usize, usize)>,
     pub fulltext: Arc<crate::db::free_text::ResultData>,
     position: i64,
+    // A failed prefix search sets BOTH cursor boundary flags until a move.
+    prefix_miss: bool,
     lazy: Option<super::database::ObjectCursor>,
     closed: bool,
     mount_revision: Option<u64>,
@@ -99,6 +130,40 @@ impl Connection {
     }
 }
 impl Rows {
+    /// Prefix lookup follows the object-name index, independently of the
+    /// projection and output order. Return the selected object's position
+    /// in this result set. Read only metadata, never full document streams.
+    fn prefix_position(
+        &self,
+        database: &dyn super::database::DatabaseHost,
+        scope: u32,
+        prefix: &str,
+    ) -> Result<Option<i64>, String> {
+        let (encoded, _, bad) = encoding_rs::WINDOWS_1251.encode(prefix);
+        if bad { return Ok(None); }
+        let prefix = crate::db::text_sort_key(&encoded);
+        let mut best: Option<(Vec<u8>, u32, i64)> = None;
+        let mut at = 0i64;
+        while let Some(id) = self.oid_at(at)? {
+            if at % 1024 == 0 { crate::execution::check()?; }
+            if let Some(name) = database.metadata(scope, id)?.and_then(|m| m.name) {
+                let key = crate::db::text_sort_key(&name);
+                if key.starts_with(&prefix)
+                    && best.as_ref().is_none_or(|(prev, oid, _)| (&key, id) < (prev, *oid))
+                {
+                    best = Some((key, id, at));
+                }
+            }
+            at += 1;
+        }
+        Ok(best.map(|(_, _, position)| position))
+    }
+
+    pub(super) fn before_first(&self) -> bool { self.position < 0 || self.prefix_miss }
+    pub(super) fn after_last(&self) -> Result<bool, String> {
+        Ok(self.position >= 0 && self.oid_at(self.position)?.is_none())
+    }
+
     fn contains_oid(&self, id: u32) -> Result<bool, String> {
         let Some(cursor) = &self.lazy else { return Ok(self.oids.contains(&id)); };
         // A lazy result can be millions of records long. Search the shared
@@ -141,7 +206,8 @@ impl Rows {
     }
 }
 pub enum Arg<'a> {
-    List(BoundList),
+    Invalid,
+    List(StatementList),
     Null,
     Database(u32),
     String(&'a str),
@@ -150,6 +216,8 @@ pub enum Arg<'a> {
 pub enum ResultValue {
     Null,
     Bool(bool),
+    BoxedBool(bool),
+    UndefinedElement,
     Number(f64),
     Object(u32, u32),
     Annotation(u32, u32),
@@ -174,6 +242,7 @@ pub enum Column {
     // Bind to attribute 1, but keep the projected name for getString(name).
     Name,
     Field(String),
+    Expression(Arc<super::sql::Expression>),
 }
 impl Column {
     pub(super) fn name(&self) -> &str {
@@ -185,6 +254,7 @@ impl Column {
             Self::Oid => "OID",
             Self::Name => "KODEKS_NAME",
             Self::Field(name) => name,
+            Self::Expression(_) => "",
         }
     }
     pub(super) fn is_field(&self) -> bool {
@@ -223,7 +293,8 @@ impl Projection {
     }
     fn index(&self, args: &[Arg<'_>]) -> Result<Option<usize>, String> {
         match args {
-            [Arg::String(name)] => self
+            [Arg::String(""), ..] => Ok((!self.0.is_empty()).then_some(0)),
+            [Arg::String(name), ..] => self
                 .0
                 .iter()
                 .enumerate()
@@ -231,7 +302,7 @@ impl Projection {
                     .unwrap_or_else(|| c.name()) == *name)
                 .map(Some)
                 .ok_or_else(|| api_error(668, &format!("Ошибка выполнения SQL 42S22 \nНесуществующее поле: {name}"))),
-            [Arg::Number(n)]
+            [Arg::Number(n), ..]
                 if n.is_finite()
                     && n.fract() == 0.0
                     && *n >= i32::MIN as f64
@@ -243,7 +314,7 @@ impl Projection {
                     None
                 })
             }
-            _ => Err("SQL getter requires a column name or integer ordinal".into()),
+            _ => Err(api_error(7002, "Type mismatch")),
         }
     }
 }
@@ -289,6 +360,19 @@ pub(super) fn error_parts(error: &str) -> Option<(u32, &str)> {
     Some((code.parse().ok()?, text))
 }
 
+pub(super) fn row_getter(name: &str) -> bool {
+    matches!(name,
+        "getString" | "_getString" | "getDate" | "_getDate" |
+        "getLongDouble" | "_getLongDouble" | "getInt" | "_getInt" |
+        "getObject" | "_getObject" | "getAsciiStream" | "getStream" | "_getStream")
+}
+pub(super) fn row_method(name: &str) -> bool {
+    row_getter(name) || matches!(name,
+        "close" | "findColumn" | "clearWarnings" | "next" | "prev" |
+        "afterLast" | "beforeFirst" | "isAfterLast" | "isBeforeFirst" |
+        "absolute" | "_getEstimatedSize" | "_searchByPrefix" | "_isExistOID")
+}
+
 pub fn script_query(sql: &str) -> Result<ScriptQuery, String> {
     let result = super::sql::parse(sql).or_else(|error| {
         super::sql_join::parse(sql)?
@@ -309,24 +393,7 @@ impl Handle {
         host: &dyn super::database::DatabaseHost,
         connection: &Connection,
     ) -> Result<(), String> {
-        if !matches!(
-            method,
-            "getString"
-                | "_getString"
-                | "getDate"
-                | "_getDate"
-                | "getTimestamp"
-                | "getLongDouble"
-                | "_getLongDouble"
-                | "getInt"
-                | "_getInt"
-                | "getObject"
-                | "getAsciiStream"
-                | "getStream"
-                | "_getStream"
-        ) {
-            return Ok(());
-        }
+        if !row_getter(method) { return Ok(()); }
         if r.closed
             || connection.closed
             || !r.cells.is_empty()
@@ -385,69 +452,82 @@ impl Handle {
     ) -> Result<ResultValue, String> {
         use ResultValue as V;
         match self {
-            Self::Manager
-                if method == "getConnection"
-                    && (args.is_empty() || matches!(args, [Arg::Null] | [Arg::Database(_)])) =>
-            {
+            Self::Manager if method == "getConnection" => {
+                let scope = match args.first() {
+                    Some(Arg::Database(id)) => *id,
+                    None | Some(Arg::Null | Arg::String("")) => 0,
+                    _ => return Ok(V::Null),
+                };
                 Ok(V::Handle(Self::Connection(Arc::new(SnapshotCell::new(
-                    Connection {
-                        closed: false,
-                        shared_scope: None,
-                        scope: if let [Arg::Database(id)] = args {
-                            *id
-                        } else {
-                            0
-                        },
-                    },
+                    Connection { closed: false, shared_scope: None, scope },
                 )))))
             }
             Self::Connection(c) => {
-                if method == "close" && args.is_empty() {
-                    // JDBCConnection has no close method in kodweb 5.3.
-                    return Err(api_error(7010, ""));
-                }
-                if c.borrow().closed {
-                    return Err("SQL connection closed".into());
-                }
-                if method == "prepareStatement" {
-                    if let [Arg::String(sql), rest @ ..] = args {
-                        let bound_list=match rest {
-                            []|[Arg::Null]=>None,
-                            [Arg::List(list)] if list.scope==c.borrow().scope=>Some(list.clone()),
-                            _=>return Err("SQL list belongs to a different database or has invalid arguments".into()),
+                let scope = c.borrow().scope;
+                if c.borrow().closed { return Err("SQL connection closed".into()); }
+                let mut statement = Statement {
+                    connection: c.clone(), prepared: method == "prepareStatement",
+                    sql: String::new(), closed: false, result: None,
+                    bound_list: None, execution_error: None,
+                };
+                match method {
+                    "createStatement" => {}
+                    "prepareStatement" => {
+                        let Some(Arg::String(sql)) = args.first() else {
+                            return Err(api_error(7002, "Type mismatch"));
                         };
-                        let execution_error = super::sql_errors::prepare(sql, database, c.borrow().scope)?;
-                        return Ok(V::Handle(Self::Statement(Arc::new(SnapshotCell::new(
-                            Statement {
-                                connection: c.clone(),
-                                sql: (*sql).to_owned(),
-                                closed: false,
-                                result: None,
-                                bound_list,
-                                execution_error,
-                            },
-                        )))));
+                        statement.bound_list = match args.get(1) {
+                            None | Some(Arg::Null) => None,
+                            Some(Arg::Database(id)) if *id == scope => None,
+                            Some(Arg::List(list)) if list.scope == scope => Some(list.clone()),
+                            _ => return Err(api_error(7002, "Type mismatch")),
+                        };
+                        statement.execution_error = super::sql_errors::prepare(
+                            sql, database, scope, statement.bound_list.as_ref().map(|l| l.area),
+                        )?;
+                        statement.sql = (*sql).to_owned();
                     }
+                    _ => return Err(api_error(7010, "Unknown method")),
                 }
-                Err(format!("unsupported connection method/arguments: {method}"))
+                Ok(V::Handle(Self::Statement(Arc::new(SnapshotCell::new(statement)))))
             }
             Self::Statement(s) => {
                 let mut s = s.borrow_mut();
-                if method == "close" && args.is_empty() {
-                    return Err(api_error(7010, ""));
-                }
                 if s.closed || s.connection.borrow().closed {
                     return Err("SQL statement/connection closed".into());
                 }
-                if !args.is_empty() {
-                    return Err("prepared statement method expects no arguments".into());
-                }
                 match method {
-                    "execute" | "executeQuery" => {
-                        if let Some(error) = &s.execution_error { return Err(error.clone()); }
+                    "execute" => {
+                        // A failed execute also detaches the previous result.
+                        // Existing independently obtained cursors stay usable.
+                        s.result = None;
                         let scope = s.connection.borrow().scope;
+                        let sql = if s.prepared {
+                            if let Some(error) = &s.execution_error { return Err(error.clone()); }
+                            match args.first() {
+                                None | Some(Arg::Null) => (),
+                                Some(Arg::Database(id)) if *id == scope => (),
+                                _ => return Err(api_error(7002, "Type mismatch")),
+                            }
+                            s.sql.as_str()
+                        } else {
+                            let sql = match args.first() {
+                                None | Some(Arg::Null) => "",
+                                Some(Arg::String(sql)) => *sql,
+                                _ => return Err(api_error(7002, "Type mismatch")),
+                            };
+                            if let Some(error) = super::sql_errors::prepare(sql, database, scope, None)? {
+                                return Err(error);
+                            }
+                            match args.get(1) {
+                                None | Some(Arg::Null) => (),
+                                Some(Arg::Database(id)) if *id == scope => (),
+                                _ => return Err(api_error(7002, "Type mismatch")),
+                            }
+                            sql
+                        };
                         let lazy = if s.bound_list.is_none() {
-                            database.map(|host| host.object_cursor(scope, &s.sql)).transpose()?.flatten()
+                            database.map(|host| host.object_cursor(scope, sql)).transpose()?.flatten()
                         } else { None };
                         let QueryData {
                             area,
@@ -456,8 +536,8 @@ impl Handle {
                             fulltext,
                         } = if let Some(cursor) = &lazy {
                             QueryData { area: Some(cursor.area), ..Default::default() }
-                        } else { query(scope, &s.sql).map_err(|e| super::sql_errors::execution_error(e, &s.sql))? };
-                        let mut projection = script_query(&s.sql)?.projection;
+                        } else { query(scope, sql).map_err(|e| super::sql_errors::execution_error(e, sql))? };
+                        let mut projection = script_query(sql)?.projection;
                         if projection.0 == [Column::All] {
                             let host = database.ok_or("SELECT * requires a database schema")?;
                             let schema = host.shared_schema(s.connection.borrow().scope)?;
@@ -479,8 +559,10 @@ impl Handle {
                             cursor_fields: None,
                             cursor_window: None,
                             fulltext: Arc::new(fulltext),
+                            expressions: projection.0.iter().any(|c| matches!(c, Column::Expression(_))),
                             projection,
                             position: -1,
+                            prefix_miss: false,
                             lazy,
                             closed: false,
                         }));
@@ -490,29 +572,30 @@ impl Handle {
                             let rows = r.borrow();
                             rows.lazy.as_ref().map_or(!rows.oids.is_empty(), |c| c.estimated != 0)
                         };
-                        // Native getResultSet returns undefined after an empty
-                        // execute. Do not retain the previous successful result.
-                        s.result = nonempty.then(|| r.clone());
-                        Ok(if method == "execute" {
-                            V::Bool(nonempty)
-                        } else {
-                            V::Handle(Self::Rows(Arc::new(SnapshotCell::new(r.borrow().clone()))))
-                        })
+                        s.result = nonempty.then_some(r);
+                        Ok(V::Bool(nonempty))
                     }
+                    "clearParameters" if s.prepared => Ok(V::Null),
                     "getResultSet" => Ok(s
                         .result
                         .clone()
                         .map(|r| V::Handle(Self::Rows(Arc::new(SnapshotCell::new(r.borrow().clone())))))
                         .unwrap_or(V::Null)),
-                    _ => Err(format!("unsupported statement method: {method}")),
+                    _ => Err(api_error(7010, "Unknown method")),
                 }
             }
             Self::Rows(r) => {
-                // Native JDBCResult has no getTimestamp method. Dates and
-                // timestamps are read with getDate; reject before touching rows.
-                if method == "getTimestamp" {
+                // Unknown methods are catchable KS errors. Storage failures
+                // below remain host failures and must not be swallowed.
+                if !row_method(method) {
                     return Err(api_error(7010, "Object doesn't have '' method"));
                 }
+                // All operands have already been evaluated by KS. Only the
+                // first is consumed by a getter or an absolute movement.
+                let args = if row_getter(method) || matches!(method,
+                    "absolute" | "_isExistOID" | "_searchByPrefix") {
+                    &args[..args.len().min(1)]
+                } else { &[] };
                 let mut r = r.borrow_mut();
                 let connection = r.connection.borrow();
                 // Native retains the result's positions and OIDs after a
@@ -524,12 +607,7 @@ impl Handle {
                     && r.projection.index(args).ok().flatten()
                         .is_some_and(|col| r.projection.0[col] == Column::Oid);
                 if let Some(database) = database.filter(|_| mount_changed && !identity_getter) {
-                    let position = match method {
-                        "getString"|"_getString"|"getDate"|"_getDate"|"getTimestamp"|
-                        "getLongDouble"|"_getLongDouble"|"getInt"|"_getInt"|"getObject"|
-                        "getAsciiStream"|"getStream"|"_getStream" => r.position,
-                        _ => -1,
-                    };
+                    let position = if row_getter(method) { r.position } else { -1 };
                     if position >= 0 {
                         if let Some(oid) = r.oid_at(position)? {
                             if database.read(connection.scope, oid)?.is_none() { return Err(api_error(603, "")); }
@@ -547,9 +625,31 @@ impl Handle {
                 if r.closed || connection.closed {
                     return Err("SQL result/connection closed".into());
                 }
+                if r.expressions && row_getter(method) {
+                    if let Some(index) = r.projection.index(args)? {
+                        if let Column::Expression(expression) = &r.projection.0[index] {
+                            let Some(oid) = r.oid_at(r.position)? else { return Ok(V::Null); };
+                            return expression.get(method, oid, connection.scope, database);
+                        }
+                    }
+                }
                 match method {
-                    "isBeforeFirst" => Ok(V::Bool(r.position < 0)),
-                    "isAfterLast" => Ok(V::Bool(r.position >= 0 && r.oid_at(r.position)?.is_none())),
+                    "isBeforeFirst" => Ok(V::Bool(r.before_first())),
+                    "isAfterLast" => Ok(V::Bool(r.after_last()?)),
+                    "_searchByPrefix" => {
+                        let text = match args {
+                            [] | [Arg::Null] => "",
+                            [Arg::String(text)] => text,
+                            _ => return Err(api_error(7002, "Type mismatch")),
+                        };
+                        let found = r.prefix_position(
+                            database.ok_or("SQL name search requires a database")?,
+                            connection.scope, text,
+                        )?;
+                        r.position = match found { Some(at) => at, None => r.len()? as i64 };
+                        r.prefix_miss = found.is_none();
+                        Ok(V::Number(found.map_or(u32::MAX as f64, |at| at as f64)))
+                    }
                     "_isExistOID" => match args {
                         [Arg::Number(n)] => Ok(V::Bool(r.contains_oid(*n as u32)?)),
                         _ => Err(api_error(7002, "")),
@@ -561,10 +661,12 @@ impl Handle {
                     // Rewind this result; do not rerun the query or close it.
                     "beforeFirst" if args.is_empty() => {
                         r.position = -1;
+                        r.prefix_miss = false;
                         Ok(V::Null)
                     }
                     "afterLast" if args.is_empty() => {
                         r.position = r.len()? as i64;
+                        r.prefix_miss = false;
                         Ok(V::Null)
                     }
                     "absolute" | "next" | "prev" => {
@@ -574,10 +676,10 @@ impl Handle {
                             r.position - 1
                         } else if method == "absolute" {
                             let [Arg::Number(n)] = args else {
-                                return Err("absolute requires one row index".into());
+                                return Err(api_error(7002, "Type mismatch"));
                             };
                             if !n.is_finite() || n.fract() != 0.0 || n.abs() > i32::MAX as f64 {
-                                return Err("invalid row index".into());
+                                return Err(api_error(7002, "Type mismatch"));
                             }
                             // Native JDBCResult::absolute clamps a negative
                             // absolute index to the first row. prev/beforeFirst
@@ -590,6 +692,7 @@ impl Handle {
                         // Repeated prev/next cannot move further into a gap.
                         let found = r.oid_at(p)?.is_some();
                         r.position = if found { p } else if p < 0 { -1 } else { r.len()? as i64 };
+                        r.prefix_miss = false;
                         Ok(V::Bool(found))
                     }
                     "getAsciiStream" | "getStream" | "_getStream" => {
@@ -736,13 +839,21 @@ impl Handle {
                             value.cloned().map(V::String).unwrap_or(V::Null)
                         })
                     }
-                    "getObject" => {
+                    "getObject" | "_getObject" => {
                         let Some(col) = r.projection.index(args)? else {
                             return Ok(V::Null);
                         };
                         let Some(oid) = r.oid_at(r.position)? else {
                             return Ok(V::Null);
                         };
+                        // The plural getter collects only values physically
+                        // stored with the requested type, with no conversions.
+                        // OBJECT in this projection is a computed identity,
+                        // not an object-valued field. All available DB4 cell
+                        // kinds here are scalar, stream or reference values.
+                        if method == "_getObject" {
+                            return Ok(V::Null);
+                        }
                         if r.projection.0[col] == Column::Object {
                             let oid = match r.cell(col) {
                                 Some(ColumnValues::IdentityOid(id)) => *id,
@@ -803,9 +914,7 @@ impl Handle {
                     _ => Err(format!("unsupported result method: {method}")),
                 }
             }
-            _ => Err(format!(
-                "unsupported DriverManager method/arguments: {method}"
-            )),
+            _ => Err(api_error(7010, "Unknown method")),
         }
     }
 }

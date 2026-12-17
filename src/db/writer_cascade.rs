@@ -1,6 +1,7 @@
 //! Private DB4 images during a write request; one durable decision for all volumes.
 //! Native files are untouched until commit. Recovery runs before mounting config.
 use super::*;
+use crate::db::schema::Schema;
 use std::{
     cell::RefCell,
     fs::{self, File, OpenOptions},
@@ -36,7 +37,40 @@ struct Archive {
     staged: PathBuf,
     before: Option<Vec<u8>>,
 }
+// The mounted volume and its writer read the same compressed definition
+// repeatedly during a group. Keep only the most recent successful parse and
+// compare the full payload, never a volume name, offset or numbered revision.
+struct ParsedSchema {
+    version: u16,
+    payload: Vec<u8>,
+    definition: Arc<Schema>,
+}
+
+pub(in crate::db) fn read_schema(
+    index: &mut crate::db::mainkey::MainKey,
+) -> Result<Arc<Schema>, String> {
+    let (version, payload) = index.schema_payload()?;
+    CURRENT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(last) = slot.as_ref().and_then(|state| state.last_schema.as_ref()) {
+            if last.version == version && last.payload == payload {
+                return Ok(last.definition.clone());
+            }
+        }
+        let definition = Arc::new(Schema::parse(version, &payload)?);
+        if let Some(state) = slot.as_mut() {
+            state.last_schema = Some(ParsedSchema {
+                version,
+                payload,
+                definition: definition.clone(),
+            });
+        }
+        Ok(definition)
+    })
+}
+
 struct State {
+    last_schema: Option<ParsedSchema>,
     started: std::time::Instant,
     root: PathBuf,
     directory: PathBuf,
@@ -276,6 +310,7 @@ impl Transaction {
         sync_directory(&folder)?;
         let lease = locks::transaction_lease(&directory)?;
         let state = State {
+            last_schema: None,
             started,
             root,
             directory,
@@ -348,7 +383,9 @@ pub(crate) fn stage(path: &Path, before: Arc<Vec<u8>>, after: Arc<Vec<u8>>) -> R
         let path = destination(&s.root, &relative(&s.root, path)?, true)?;
         let key = path_key(&path);
         if let Some(previous) = s.images.get(&key) {
-            if previous.after.as_slice() != before.as_slice() {
+            // Consecutive edits usually share the exact immutable image.
+            // Independently loaded images still require a full comparison.
+            if !Arc::ptr_eq(&previous.after, &before) && previous.after.as_slice() != before.as_slice() {
                 return Err("Staged DB4 image changed".into());
             }
         }

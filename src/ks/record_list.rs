@@ -6,6 +6,13 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+#[path = "list_find.rs"]
+mod find;
+#[path = "list_date.rs"]
+mod calendar;
+#[path = "list_order.rs"]
+mod ordering;
+
 pub(super) fn method(key: &str) -> bool {
     matches!(key, "AddCondition" | "Condition" | "AddTemplate" | "Add" | "Find" | "AddEmptyCondition" | "Delete"
         | "IsInArray" | "CRC" | "NumDocByOrder" | "Index" | "Weight" | "isBullet"
@@ -61,6 +68,9 @@ pub(super) fn position(value: Option<&Value>) -> Result<Option<usize>, Fault> {
 #[derive(Debug)]
 pub(super) struct ListIds {
     values: RefCell<Option<Vec<u32>>>,
+    // An executed whole-area cursor counts as accessing the list even if
+    // SQL could answer from an index without building the vector of OIDs.
+    selected_all: Cell<bool>,
     // Keep an ordinary list small. A weighted list must retain its own
     // scores, even if another query is executed by the same KS worker.
     ranks: RefCell<Option<Box<std::collections::BTreeMap<u32, u32>>>>,
@@ -68,23 +78,24 @@ pub(super) struct ListIds {
     // Built only for Index() on large lists. Membership checks in report
     // loops do not need to allocate an OID -> position table.
     positions: RefCell<Option<HashMap<u32, usize>>>,
-    // Keep ordered (link target, document) entries separate from the
-    // membership set. One document may occur at many positions.
+    // The cursor may visit one OID at multiple sorted positions.
+    // Keep those positions separate from unique member IDs.
     link_attr: Cell<Option<u16>>,
-    links: RefCell<Option<Vec<u32>>>,
-    pub reverse: Cell<bool>,
+    ordered_rows: RefCell<Option<Vec<u32>>>,
+    directions: Vec<bool>,
     pub order_pending: Cell<bool>,
 }
 impl ListIds {
     pub(super) fn new(values: Option<Vec<u32>>) -> Self {
         Self {
             values: RefCell::new(values),
+            selected_all: Cell::new(false),
             ranks: RefCell::new(None),
             members: RefCell::new(None),
             positions: RefCell::new(None),
             link_attr: Cell::new(None),
-            links: RefCell::new(None),
-            reverse: Cell::new(false),
+            ordered_rows: RefCell::new(None),
+            directions: Vec::new(),
             order_pending: Cell::new(false),
         }
     }
@@ -94,13 +105,14 @@ impl ListIds {
     pub(super) fn borrow_mut(&self) -> RefMut<'_, Option<Vec<u32>>> {
         // Replacement, deletion, filtering and sorting all go through here.
         *self.members.borrow_mut() = None;
+        self.selected_all.set(false);
         self.invalidate_order();
         self.order_pending.set(false);
         self.values.borrow_mut()
     }
     fn invalidate_order(&self) {
         *self.positions.borrow_mut() = None;
-        *self.links.borrow_mut() = None;
+        *self.ordered_rows.borrow_mut() = None;
     }
     pub(super) fn contains(&self, id: u32) -> bool {
         let values = self.values.borrow();
@@ -118,7 +130,7 @@ impl ListIds {
     fn index(&self, oid: u32) -> Option<usize> {
         let borrowed = self.values.borrow();
         let members = borrowed.as_ref()?;
-        let links = self.links.borrow();
+        let links = self.ordered_rows.borrow();
         let ids = links.as_ref().unwrap_or(members);
         let offset = if ids.len() < 128 {
             ids.iter().position(|&id| id == oid)?
@@ -131,11 +143,17 @@ impl ListIds {
                 positions
             }).get(&oid)?
         };
-        Some(if links.is_none() && self.reverse.get() { ids.len() - 1 - offset } else { offset })
+        Some(offset)
     }
     pub(super) fn append(&self, incoming: &[u32]) -> Result<bool, Fault> {
         let mut values = self.values.borrow_mut();
         let ids = values.get_or_insert_with(Vec::new);
+        // A large read-only area may exceed the materialized result limit.
+        // Adding one of its members remains a no-op, without a second index.
+        if ids.len() >= crate::ks::sql::MAX_SQL_ROWS && incoming.len() == 1 {
+            return if ids.contains(&incoming[0]) { Ok(false) }
+                else { Err("List row limit".into()) };
+        }
         let mut members = self.members.borrow_mut();
         if members.is_none() && ids.len().saturating_add(incoming.len()) >= 128 {
             *members = Some(ids.iter().copied().collect());
@@ -179,11 +197,13 @@ pub(super) struct ListCondition {
 #[derive(Debug, Clone)]
 enum ConditionDetail {
     Plain,
+    Empty,
+    Substring,
     Context,
     EmptyContext,
     FreeText(String),
     Links(Vec<u32>),
-    DateStart(String),
+    Calendar { lower: Option<calendar::Day>, upper: Option<calendar::Day> },
     MissingBound,
 }
 
@@ -207,12 +227,16 @@ fn quoted(s: &str) -> String {
 impl RecordList {
     // Only defer simple, validated predicates. Context errors, incomplete
     // ranges, manual membership and explicit sort keys stay eager.
+    pub(super) fn is_fresh(&self) -> bool {
+        self.conditions.is_empty() && self.ids.borrow().is_none() && !self.ids.selected_all.get()
+    }
+
     pub(super) fn deferred_filter(&self) -> bool {
         self.ids.borrow().is_none() && self.order.is_none()
             && self.condition_error == [0; 3] && self.literal_substrings.is_empty()
             && !self.conditions.is_empty()
             && self.conditions.iter().all(|c| matches!(c.detail,
-                ConditionDetail::Plain | ConditionDetail::Links(_)))
+                ConditionDetail::Plain | ConditionDetail::Empty | ConditionDetail::Substring | ConditionDetail::Links(_)))
     }
 
     pub(super) fn context(&self) -> Option<&str> {
@@ -334,16 +358,15 @@ impl RecordList {
             return Err(invalid());
         }
         let mut order = Vec::with_capacity(orders);
-        let mut reverse = false;
+        let mut directions = Vec::with_capacity(orders);
         for descriptor in frame[end_ids + 2..end_orders].chunks_exact(10) {
             let descending = descriptor[4] != 0;
             if u16::from_le_bytes([descriptor[0], descriptor[1]]) != area
                 || descriptor[4] > 1 || descriptor[5..] != [0; 5]
-                || (!order.is_empty() && reverse != descending)
             {
                 return Err(invalid());
             }
-            reverse = descending;
+            directions.push(descending);
             order.push(u16::from_le_bytes([descriptor[2], descriptor[3]]));
         }
         let mut ids = Vec::with_capacity(count);
@@ -354,8 +377,8 @@ impl RecordList {
             }
             ids.push(oid);
         }
-        let ids = ListIds::new(Some(ids));
-        ids.reverse.set(reverse);
+        let mut ids = ListIds::new(Some(ids));
+        ids.directions = directions;
         ids.order_pending.set(!order.is_empty());
         Ok((Self {
             scope,
@@ -393,19 +416,20 @@ impl Runtime<'_> {
                 self.synchronize_shared_database(list.scope)?;
                 let invalid = || Fault::api(7002, "");
                 let host = self.dbhost.as_ref().ok_or_else(invalid)?.borrow();
+                let schema = host.shared_schema(list.scope)?;
                 if !mixed {
-                    let schema = host.shared_schema(list.scope)?;
                     let area = schema.areas.get(&restored.area).ok_or_else(invalid)?;
                     if order.iter().any(|a| !matches!(*a, 0 | u16::MAX) && !area.fields.contains_key(a)) {
                         return Err(invalid());
                     }
                 }
-                // Absent, out-of-scope and wrong-area OIDs all produce the
-                // same error. Never fall back to a lookup in another scope.
+                // Area describes the search and ordering schema. Like Add,
+                // an explicit list can retain members of other defined areas.
+                // Resolve every member inside the receiving scope before commit.
                 for &oid in members {
                     crate::execution::check()?;
                     let meta = host.metadata(list.scope, oid).map_err(|_| invalid())?.ok_or_else(invalid)?;
-                    if !mixed && meta.area != restored.area {
+                    if !mixed && !schema.areas.contains_key(&meta.area) {
                         return Err(invalid());
                     }
                 }
@@ -438,10 +462,10 @@ impl Runtime<'_> {
             bytes.extend_from_slice(&id.to_le_bytes());
         }
         bytes.extend_from_slice(&(order.len() as u16).to_le_bytes());
-        for attr in order {
+        for (index, attr) in order.iter().enumerate() {
             bytes.extend_from_slice(&list.area.to_le_bytes());
             bytes.extend_from_slice(&attr.to_le_bytes());
-            bytes.push(u8::from(list.ids.reverse.get()));
+            bytes.push(u8::from(list.ids.descending(index)));
             bytes.extend_from_slice(&[0; 5]);
         }
         bytes.extend_from_slice(&list.area.to_le_bytes());
@@ -455,7 +479,7 @@ impl Runtime<'_> {
             self.list_ids(list)?;
         }
         let Some(attr) = list.ids.link_attr.get() else { return Ok(()); };
-        if list.ids.links.borrow().is_some() { return Ok(()); }
+        if list.ids.ordered_rows.borrow().is_some() { return Ok(()); }
         let mut keys = Vec::new();
         let mut missing = Vec::new();
         let members = list.ids.borrow();
@@ -473,7 +497,7 @@ impl Runtime<'_> {
                         return Err("List link order limit".into());
                     }
                     let key = if raw_keys { target.swap_bytes() } else { target };
-                    keys.push((if list.ids.reverse.get() { !key } else { key }, id));
+                    keys.push((if list.ids.descending(0) { !key } else { key }, id));
                 }
             }
             if keys.len() == start { missing.push(id); }
@@ -484,7 +508,7 @@ impl Runtime<'_> {
         ordered.dedup();
         missing.sort_unstable();
         ordered.extend(missing);
-        *list.ids.links.borrow_mut() = Some(ordered);
+        *list.ids.ordered_rows.borrow_mut() = Some(ordered);
         Ok(())
     }
     pub(super) fn list_index(&self, list: &RecordList, id: u32) -> Result<Value, Fault> {
@@ -497,6 +521,9 @@ impl Runtime<'_> {
         let Some(order) = &list.order else { return Ok(Value::Null); };
         let zero = Value::numeric(0.0);
         if order.first() != Some(&1) { return Ok(zero); }
+        // CRC() without an index queries the unsigned sentinel, outside
+        // the list, and returns zero for a sorted list.
+        if args.is_empty() { return Ok(zero); }
         let Some(index) = position(args.first())? else { return Ok(zero); };
         let Some(id) = self.list_item(list, index)? else { return Ok(zero); };
         let record = self.read_document(id, list.scope)?;
@@ -504,6 +531,25 @@ impl Runtime<'_> {
         let crate::db::fields::Value::String(raw) = &field.value else { return Ok(zero); };
         Ok(Value::numeric(crate::db::writer::annotation_crc(raw) as f64))
     }
+    pub(super) fn statement_members(&self, binding: &super::StatementList)
+        -> Result<crate::ks::host::BoundList, Fault>
+    {
+        let list = binding.handle.borrow();
+        if (list.scope, list.area) != (binding.scope, binding.area) {
+            return Err(Fault::api(102, ""));
+        }
+        let ids = if list.query_all && list.conditions.is_empty() && list.ids.borrow().is_none() {
+            list.ids.selected_all.set(true);
+            None
+        } else {
+            let mut ids = self.list_ids(&list)?;
+            ids.sort_unstable();
+            ids.dedup();
+            Some(std::sync::Arc::new(ids))
+        };
+        Ok(crate::ks::host::BoundList { scope: list.scope, area: list.area, ids })
+    }
+
     pub(super) fn list_len(&self, list: &RecordList) -> Result<usize, Fault> {
         if let Some(ids) = list.ids.borrow().as_ref() {
             return Ok(ids.len());
@@ -523,14 +569,12 @@ impl Runtime<'_> {
     }
     pub(super) fn list_item(&self, list: &RecordList, index: usize) -> Result<Option<u32>, Fault> {
         self.prepare_list_order(list)?;
-        if let Some(ids) = list.ids.links.borrow().as_ref() {
+        if let Some(ids) = list.ids.ordered_rows.borrow().as_ref() {
             return Ok(ids.get(index).copied());
         }
         let ids = list.ids.borrow();
         let ids = ids.as_deref().unwrap_or_default();
-        Ok(if list.ids.reverse.get() {
-            ids.len().checked_sub(index.saturating_add(1)).and_then(|i| ids.get(i))
-        } else { ids.get(index) }.copied())
+        Ok(ids.get(index).copied())
     }
     pub(super) fn list_area(&self, value: &Value, scope: u32) -> Result<u16, Fault> {
         let area = match value {
@@ -555,34 +599,16 @@ impl Runtime<'_> {
         key: &str,
         value: Value,
     ) -> Result<(), Fault> {
-        fn field(value: &Value) -> Result<u16, Fault> {
-            let n = value.number()?;
-            if !n.is_finite() || n < 0.0 || n > u16::MAX as f64 || n.fract() != 0.0 {
-                return Err("Invalid List field or area number".into());
-            }
-            Ok(n as u16)
-        }
         match key {
             "Context" => list.add_context(value.text(), true)?,
             "isReverse" => {
                 let Value::Bool(_) = value else { return Err(Fault::api(7002,"")); };
                 let Some(order) = &list.order else { return Ok(()); };
                 if order.iter().all(|&a| a == 0 || a == u16::MAX) { return Ok(()); }
-                // Both true and false toggle an existing sort. A new Order
-                // always starts in the forward direction.
-                // Reverse ties before reapplying the stable sort. Backwards
-                // traversal then preserves equal-key order.
-                if list.ids.link_attr.get().is_some() {
-                    list.ids.invalidate_order();
-                } else if order.iter().all(|&a| a != 0 && a != u16::MAX) {
-                    let mut ids = self.list_ids(list)?;
-                    ids.reverse();
-                    for attr in order.iter().rev() {
-                        ids = self.ordered_ids(ids, list.scope, *attr)?;
-                    }
-                    *list.ids.borrow_mut() = Some(ids);
-                }
-                list.ids.reverse.set(!list.ids.reverse.get());
+                // Both boolean assignments toggle every existing direction.
+                list.ids.directions.resize(order.len(), false);
+                for descending in &mut list.ids.directions { *descending = !*descending; }
+                list.ids.reapply();
             }
             "Area" => {
                 // Unlike the constructor, the property takes only an integer.
@@ -597,25 +623,13 @@ impl Runtime<'_> {
             }
             "Size" => return Err(Fault::api(7010, "")),
             "Order" => {
-                let fields = if let Value::Array(a) = &value {
-                    let a = a.borrow();
-                    let len = a.get("length").ok_or("Array length missing")?.number()? as usize;
-                    (0..len)
-                        .map(|i| field(a.get(&i.to_string()).unwrap_or(&Value::Null)))
-                        .collect::<Result<Vec<_>, _>>()?
-                } else {
-                    vec![field(&value)?]
-                };
+                // Parse into temporaries: a bad descriptor must not install
+                // a partially built ordering in a shared List.
+                let (fields, directions) = ordering::descriptors(&value)?;
                 let link_attr = self.list_link_attr(list, &fields)?;
-                if link_attr.is_none() {
-                    // Stable sorts from last to first implement native multi-field ordering.
-                    for &attr in fields.iter().rev() {
-                        self.list_sort(list, attr)?;
-                    }
-                }
-                list.ids.invalidate_order();
                 list.ids.link_attr.set(link_attr);
-                list.ids.reverse.set(false);
+                list.ids.directions = directions;
+                list.ids.reapply();
                 list.order = Some(fields);
             }
             _ => return Err("Unsupported List property".into()),
@@ -705,7 +719,7 @@ impl Runtime<'_> {
             return Err("List condition limit".into());
         }
         list.conditions.push(ListCondition {
-            attr: field.id, operation: None, detail: ConditionDetail::Plain,
+            attr: field.id, operation: None, detail: ConditionDetail::Empty,
             sql: format!("{} IS NULL", quoted(&field.name)),
         });
         *list.ids.borrow_mut() = None;
@@ -715,12 +729,9 @@ impl Runtime<'_> {
         let cached=list.ids.borrow().clone();
         if let Some(mut ids) = cached {
             if list.ids.order_pending.get() {
-                if let Some(attrs)=list.order.as_ref().filter(|_| list.ids.link_attr.get().is_none()) {
-                    if list.area!=0 && attrs.iter().all(|a| *a!=0 && *a!=u16::MAX) {
-                        for &attr in attrs.iter().rev() { ids=self.ordered_ids(ids,list.scope,attr)?; }
-                    } else { ids.sort_unstable(); }
-                } else { ids.sort_unstable(); }
-                *list.ids.borrow_mut()=Some(ids.clone());
+                ids.sort_unstable();
+                self.store_selection(list, ids, false)?;
+                return Ok(list.ids.borrow().clone().unwrap_or_default());
             }
             return Ok(ids);
         }
@@ -780,14 +791,8 @@ impl Runtime<'_> {
             ids = selected;
         }
         drop(host);
-        let mut ids = ids;
-        if let Some(attrs) = list.order.as_ref().filter(|_| !ranked && list.ids.link_attr.get().is_none()) {
-            for &attr in attrs.iter().rev() {
-                ids = self.ordered_ids(ids, list.scope, attr)?;
-            }
-        }
-        *list.ids.borrow_mut() = Some(ids.clone());
-        Ok(ids)
+        self.store_selection(list, ids, ranked)?;
+        Ok(list.ids.borrow().clone().unwrap_or_default())
     }
     pub(super) fn list_condition(
         &self,
@@ -795,8 +800,8 @@ impl Runtime<'_> {
         values: &[Value],
         incoming: Option<&[u32]>,
     ) -> Result<Value, Fault> {
-        if !(2..=3).contains(&values.len()) {
-            return Err("List.AddCondition expects field, value[, mode]".into());
+        if values.len() < 2 {
+            return Err(Fault::api(7002, ""));
         }
         let mode = match values.get(2) {
             Some(Value::Number(Number::Integer(mode))) => *mode as u16,
@@ -832,59 +837,60 @@ impl Runtime<'_> {
         let mut operation = Some(mode);
         let mut detail = ConditionDetail::Plain;
         let sql = match field.kind {
-            1 => {
-                let Value::Date(d) = &values[1] else {
-                    return Err(Fault::api(7002, ""));
-                };
-                let p = d.borrow().parts();
-                let literal = format!("{{d '{:04}-{:02}-{:02}'}}", p[0], p[1] + 1, p[2]);
-                // Range modes 3/4 leave one boundary pending. The next
-                // condition on this field completes or replaces the bound.
-                if let Some(prev) = list.conditions.iter_mut().find(|c|
-                    c.attr == attr && c.operation.is_some() && matches!(c.detail, ConditionDetail::DateStart(_)))
-                {
-                    let ConditionDetail::DateStart(first) = &prev.detail else { unreachable!() };
-                    let (op, predicate) = match (prev.operation, mode) {
-                        (Some(3), 1) => (3, format!("({column} >= {first} AND {column} <= {literal})")),
-                        (Some(4), 2) => (4, format!("({column} <= {first} OR {column} >= {literal})")),
-                        (_, 1) => (1, format!("{column} <= {literal}")),
-                        (_, 2) => (2, format!("{column} >= {literal}")),
-                        (Some(3), 3) => (2, format!("{column} >= {first}")),
-                        (Some(4), 4) => (1, format!("{column} <= {first}")),
-                        _ => return Err(Fault::api(7002, "")),
-                    };
-                    prev.operation = Some(op);
-                    prev.sql = predicate;
-                    prev.detail = ConditionDetail::Plain;
-                    *list.ids.borrow_mut() = None;
-                    return Ok(Value::Null);
-                }
-                match mode {
-                    0 => format!("{column} = {literal}"),
-                    1 => format!("{column} <= {literal}"),
-                    2 => format!("{column} >= {literal}"),
-                    3 | 4 => {
-                        detail = ConditionDetail::DateStart(literal);
-                        if mode == 3 { "OID=0" } else { "OID<>0" }.into()
+            1 | 12 => {
+                let p = match &values[1] {
+                    Value::Date(date) => date.borrow().parts(),
+                    Value::String(text) if field.kind == 1 => {
+                        // Date fields also accept a local calendar string.
+                        // Timestamp fields require an actual Date value.
+                        super::super::date::Date::list_parts(&text.borrow())
+                        .ok_or_else(|| Fault::api(7002, ""))?
                     }
-                    5 => format!("{column} < {literal}"),
-                    6 => format!("{column} > {literal}"),
-                    7 => format!("{column} <> {literal}"),
                     _ => return Err(Fault::api(7002, "")),
+                };
+                if field.kind == 12 {
+                    // A timestamp never participates in the date-condition
+                    // lookup. Consecutive timestamp predicates are independent.
+                    operation = None;
+                    let literal = format!("{{ts '{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}'}}",
+                        p[0], p[1] + 1, p[2], p[3], p[4], p[5], p[6]);
+                    let op = match mode { 3 => 2, 4 => 1, _ => mode };
+                    calendar::single(&column, &literal, op)?
+                } else {
+                    let day = calendar::Day::new(p);
+                    if calendar::merge(&mut list.conditions, attr, &column, mode, day) {
+                        *list.ids.borrow_mut() = None;
+                        return Ok(Value::Null);
+                    }
+                    if (1..=4).contains(&mode) {
+                        detail = ConditionDetail::Calendar {
+                            lower: matches!(mode, 2 | 3).then_some(day),
+                            upper: matches!(mode, 1 | 4).then_some(day),
+                        };
+                    }
+                    calendar::single(&column, &day.literal(), mode)?
                 }
             }
             2 | 3 => {
                 // String and number-string fields share the matching rules,
                 // but only the latter expose an inspectable Condition.
                 let text = values[1].text();
+                let text = text.trim_end_matches(' ');
+                if text.is_empty() { return Ok(Value::Null); }
+                // In the default numeric-string mode only the final star
+                // opens a prefix search. Interior stars and '?' are literal.
+                let (mode, text) = if field.kind == 3 && mode == 0 {
+                    match text.strip_suffix('*') {
+                        Some("") => return Ok(Value::Null),
+                        Some(prefix) => (4, prefix),
+                        None => (1, text),
+                    }
+                } else { (mode, text) };
                 let wildcard = text.contains(['*', '?']);
-                operation = (field.kind == 3).then(|| {
-                    if mode == 0 && wildcard {
-                        if text.strip_suffix('*').is_some_and(|s| !s.contains(['*', '?'])) { 3 } else { 4 }
-                    } else { mode.saturating_sub(1) }
-                });
+                if mode == 2 { detail = ConditionDetail::Substring; }
+                operation = (field.kind == 3).then_some(mode.saturating_sub(1));
                 match mode {
-                    0 if field.kind == 2 => {
+                    0 => {
                         list.condition_error = crate::ks::sql::list_context_error(&text)?;
                         if text.trim_matches(' ').is_empty() || list.condition_error[0] != 0 {
                             // A rejected context does not replace existing filters.
@@ -892,9 +898,9 @@ impl Runtime<'_> {
                         }
                         format!("CONTAINS({column},'{}')", text.replace('\'', "''"))
                     }
-                    0 | 1 if mode == 1 || !wildcard =>
+                    1 =>
                         format!("{column} = '{}'", text.replace('\'', "''")),
-                    0 | 5 => format!("{column} LIKE '{}'", text.replace('\'', "''")),
+                    5 => format!("{column} LIKE '{}'", text.replace('\'', "''")),
                     17 | 49 | 65 | 97 if field.kind == 3 => {
                         // Number-string AddCondition modes are one-based.
                         // Condition.Operation exposes the actual operator.
@@ -953,7 +959,9 @@ impl Runtime<'_> {
                 detail = ConditionDetail::Links(ids);
                 query
             }
-            _ => return Err("List equality for this field type is not implemented".into()),
+            // K5 installs conditions only for date, string, number-string,
+            // link and timestamp fields. Other field types add no filter.
+            _ => return Ok(Value::Null),
         };
         list.conditions.push(ListCondition { attr, operation, detail, sql });
         *list.ids.borrow_mut() = None;

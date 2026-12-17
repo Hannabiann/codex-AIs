@@ -9,6 +9,8 @@ pub(super) fn field_type_name(kind: u16) -> &'static str {
         2 | 3 => "StringField",
         4 => "TextFld",
         5 => "LinkField",
+        8 | 14 => "BinaryField",
+        12 => "TimeStampField",
         13 => "LongDoubleField",
         _ => "Object",
     }
@@ -36,7 +38,8 @@ pub(super) fn binary_property(field: &DbField, key: &str) -> Result<Value, Fault
             ])?.handle()))
         }
         // The DB4 binary-file descriptor does not carry MIME/charset values.
-        "FileDate" | "CharSet" | "Mime" => Ok(Value::Null),
+        "FileDate" => Err(Fault::api(786, "")),
+        "CharSet" | "Mime" => Ok(Value::Null),
         _ => Err("unsupported binary metadata property".into()),
     }
 }
@@ -222,7 +225,7 @@ impl Runtime<'_> {
             check_links,
         )
     }
-    fn wrap_field(&self, mut field: Field, check_links: bool) -> Result<Value, Fault> {
+    pub(super) fn wrap_field(&self, mut field: Field, check_links: bool) -> Result<Value, Fault> {
         let attr = field.data().id;
         let kind = field.data().wire_type;
         while let Some(candidate) = field.record.fields.get(field.index) {
