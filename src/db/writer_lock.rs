@@ -150,3 +150,141 @@ pub(crate) fn cleanup_volume_locks() {
         }
     }
 }
+
+/// Result of inspecting sidecar lock files left by an interrupted process.
+#[derive(Debug, Default)]
+pub(crate) struct LockCleanup {
+    pub removed: usize,
+    pub candidates: Vec<PathBuf>,
+}
+
+/// Remove empty orphaned volume locks while holding the same exclusive lock
+/// used by DB40 writers. A busy, non-empty, redirected, or transaction lease
+/// file is retained for recovery or inspection.
+pub(crate) fn cleanup_orphan_locks(root: &Path) -> Result<usize, String> {
+    cleanup_orphan_locks_detailed(root, false).map(|result| result.removed)
+}
+
+/// Inspect or remove orphaned lock sidecars. Dry-run mode only lists files
+/// that could be removed and never unlinks them.
+pub(crate) fn cleanup_orphan_locks_detailed(
+    root: &Path,
+    dry_run: bool,
+) -> Result<LockCleanup, String> {
+    let metadata = std::fs::symlink_metadata(root).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || is_reparse_point(&metadata) {
+        return Err("DB40 recovery root must be a regular directory".into());
+    }
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let mut pending = vec![root];
+    let mut result = LockCleanup::default();
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            if kind.is_symlink() || is_reparse_point(&metadata) {
+                continue;
+            }
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !kind.is_file()
+                || !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".codex-lock"))
+                || is_transaction_lease(&path)
+            {
+                continue;
+            }
+            match retire_orphan(&path, dry_run) {
+                Ok(true) if dry_run => result.candidates.push(path),
+                Ok(true) => result.removed += 1,
+                Ok(false) => {}
+                Err(error) if is_expected_lock_race(&error) => {}
+                Err(error) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "Leaving DB40 lock {}: {error}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn is_transaction_lease(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name != "lease.codex-lock" {
+        return false;
+    }
+    let Some(transaction_dir) = path.parent() else {
+        return false;
+    };
+    let Some(transaction_name) = transaction_dir.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !(transaction_name.starts_with("tx-") || transaction_name.starts_with("done-")) {
+        return false;
+    }
+    transaction_dir
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "codex-AIs.transactions")
+}
+
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn is_expected_lock_race(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::AlreadyExists
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn retire_orphan(path: &Path, dry_run: bool) -> io::Result<bool> {
+    let file = exclusive(path, true)?;
+    if file.metadata()?.len() != 0 {
+        return Ok(false);
+    }
+    if !dry_run {
+        unlink_locked(&file, path)?;
+    }
+    Ok(true)
+}

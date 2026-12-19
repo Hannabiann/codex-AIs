@@ -237,6 +237,7 @@ mod journal;
 mod locks;
 use locks::volume_lock;
 pub(crate) use locks::cleanup_volume_locks;
+pub(crate) use locks::{cleanup_orphan_locks, cleanup_orphan_locks_detailed};
 #[path = "writer_cascade.rs"]
 pub(crate) mod cascade;
 #[path = "writer_report.rs"]

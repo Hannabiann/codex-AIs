@@ -43,7 +43,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
              Inspection\n  inspect\n  diagnose [URL] (default /20a/)\n  inspect-schema VOLUME [AREA]\n  lookup-oid VOLUME OID\n  inspect-oid VOLUME OID\n\n\
              KS tools\n  compile-ks SOURCE OUTPUT [utf8|cp1251]\n  check-ks FILE [utf8|cp1251]\n  run-ks FILE [utf8|cp1251]\n  check-ks-code BYTECODE_FILE\n  run-ks-code BYTECODE_FILE\n  audit-ks VOLUME\n  audit-ks-code VOLUME [EXPORT_DIRECTORY]\n  audit-kod-code VOLUME\n\n\
              Export\n  export-kod VOLUME OID OUTPUT.kod (offline volume, new file only)\n  extract VOLUME OBJECT source|code OUTPUT\n  extract-oid VOLUME OID OUTPUT\n  preview-oid VOLUME OID OUTPUT.html\n  export-attr VOLUME OID ATTR_ID WIRE_TYPE raw|metadata|rtf OUTPUT\n\n\
-             Recovery\n  recover DATA_ROOT"
+             Recovery\n  recover DATA_ROOT [--dry-run]"
         );
         return Ok(());
     }
@@ -57,10 +57,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if command == "recover" {
-        let root = args.get(2).ok_or("usage: codex-AIs recover DATA_ROOT")?;
-        let count = db::writer::recover_directory(std::path::Path::new(root))?;
+        let root = args
+            .get(2)
+            .ok_or("usage: codex-AIs recover DATA_ROOT [--dry-run]")?;
+        let dry_run = match args.get(3).map(String::as_str) {
+            None => false,
+            Some("--dry-run") => true,
+            Some(_) => return Err("usage: codex-AIs recover DATA_ROOT [--dry-run]".into()),
+        };
+        let root = std::path::Path::new(root);
+        if dry_run {
+            let preview = db::writer::cleanup_orphan_locks_detailed(root, true)?;
+            println!(
+                "Dry run: would remove {} orphan DB40 locks",
+                preview.candidates.len()
+            );
+            for path in preview.candidates {
+                println!("Would remove {}", path.display());
+            }
+            return Ok(());
+        }
+        let count = db::writer::recover_directory(root)?;
         db::writer::cleanup_volume_locks();
-        println!("Recovered {count} DB40 journals");
+        let locks = db::writer::cleanup_orphan_locks(root)?;
+        println!("Recovered {count} DB40 journals; removed {locks} orphan DB40 locks");
         return Ok(());
     }
     if command == "audit-local-paths" {
