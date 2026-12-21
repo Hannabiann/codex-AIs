@@ -1,15 +1,175 @@
-//! Host objects for one authenticated HTTP request. Passwords never enter KS.
+//! Host objects for one HTTP request after the HTTP and catalog access checks.
 use super::*;
-
-
 
 fn object(fields: HashMap<String, Value>) -> Value {
     Value::ReadOnlyObject(Rc::new(RefCell::new(fields)))
 }
-fn auth_param(values: &std::collections::BTreeMap<String, crate::db::ConfigValue>) -> Value {
-    let mut fields = config(values);
-    fields.insert("\0typename".into(), Value::String("AuthParam".into()));
+
+// The authentication callback and the selected directory see the same
+// connection metadata. The callback receives the KS-encoded Basic header.
+pub(super) fn request_fields(
+    request: &crate::server::RequestContext,
+    directory: &str,
+    scheduled: bool,
+    authorization: Option<&str>,
+) -> HashMap<String, Value> {
+    let (url, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+    let prefix = directory.trim_end_matches('/');
+    let mut fields = HashMap::from([
+        ("\0typename".into(), Value::String("Request".into())),
+        ("URI".into(), Value::String(request.target.clone().into())),
+        ("URL".into(), Value::String(if scheduled { prefix } else { url }.into())),
+        ("QueryArgs".into(), Value::String(query.into())),
+        ("Path".into(), Value::String(url.strip_prefix(prefix).unwrap_or("").into())),
+        ("nPath".into(), Value::numeric(url.bytes().filter(|c| *c == b'/').count() as f64 - 2.0)),
+    ]);
+    for (key, value, default) in [
+        ("protocol", request.protocol.as_str(), "HTTP/1.1"),
+        ("method", request.method.as_str(), "GET"),
+    ] {
+        fields.insert(key.into(), if scheduled { Value::Null } else {
+            Value::String(if value.is_empty() { default } else { value }.into())
+        });
+    }
+    if !scheduled {
+        if let Some(ip) = request.client_ip {
+            fields.insert("ip".into(), inet_addr::Addresses::value(vec![ip], ip.to_string()));
+        }
+        if let Some(header) = authorization {
+            fields.insert("AUTHORIZATION".into(), Value::String(header.into()));
+        }
+        for (name, value) in &request.script_headers {
+            fields.entry(name.clone()).or_insert_with(|| Value::String(value.clone().into()));
+        }
+    }
+    fields
+}
+fn directory_properties(dir: &crate::db::VirtualDir, fields: &mut HashMap<String, Value>) {
+    let kind = if matches!(dir.kind, 3 | 5) { "BaseVirtualDir" } else { "VirtualDir" };
+    fields.insert("\0catalog".into(), Value::String(dir.path.clone().into()));
+    fields.insert("\0typename".into(), Value::String(kind.into()));
+    let mut auth = config(&dir.auth);
+    if let Some(access) = &dir.access {
+        auth.entry("Access".into()).or_insert_with(|| Value::String(access.clone().into()));
+    }
+    auth.insert("\0typename".into(), Value::String("AuthParam".into()));
+    auth.insert("\0catalog".into(), Value::String(format!("auth:{}",dir.path).into()));
+    fields.insert("AuthParam".into(), object(auth));
+    let mut extended = config(&dir.extended);
+    extended.insert("\0catalog".into(), Value::String(format!("config:{}",dir.path).into()));
+    extended.insert("\0typename".into(), Value::String("ExtendedConfig".into()));
+    fields.insert("Config".into(), object(extended));
+}
+
+pub(super) fn callback_directory(dir: &crate::db::VirtualDir, globals: Object) -> Value {
+    let mut fields = config(&dir.properties);
+    directory_properties(dir, &mut fields);
+    fields.insert("Path".into(), Value::String(dir.path.clone().into()));
+    fields.insert("Globals".into(), Value::Object(globals));
     object(fields)
+}
+
+// A KS function may construct a class with the same name as a native host.
+// Only the directory descriptor supplied by the HTTP layer has this role.
+pub(super) fn directory_type(o: &Object) -> Option<&'static str> {
+    let fields = o.borrow();
+    if fields.contains_key("\0constructor") { return None; }
+    let Value::String(name) = fields.get("\0typename")? else { return None };
+    let name = name.borrow();
+    match name.as_str() {
+        "VirtualDir" => Some("VirtualDir"),
+        "BaseVirtualDir" => Some("BaseVirtualDir"),
+        _ => None,
+    }
+}
+pub(super) fn host_object(value: &Value) -> bool {
+    match value {
+        Value::Database(_) | Value::Application(_) => true,
+        Value::Object(o) | Value::ReadOnlyObject(o) => {
+            directory_type(o).is_some() || o.borrow().contains_key("\0globals")
+                || matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if matches!(n.borrow().as_str(),"Request"|"ExtendedConfig"|"AuthParam"))
+        }
+        _ => false,
+    }
+}
+
+/// Capture the selected URL job once, before its script gets control.
+/// Keep the item itself for the queue's status and signal.
+pub(super) struct ScheduledJob {
+    item: Object,
+    url: Option<u32>,
+    name: String,
+    mode: String,
+    creator: Option<u32>,
+}
+
+#[derive(Default)]
+pub(super) struct JobAccess {
+    pub write: bool,
+    pub export: bool,
+    pub transfer: bool,
+}
+
+impl Runtime<'_> {
+    // Paths exposes numeric slots, not Array methods or a length property.
+    // Resolve live catalogs at lookup time so they cannot create a strong
+    // cycle through Application or retain an earlier HTTP connection.
+    pub(super) fn path_at(&self, paths: &Object, key: &str) -> Result<Value, Fault> {
+        let Some(value) = paths.borrow().get(key).cloned() else { return Ok(Value::Null) };
+        let Value::ReadOnlyObject(o) = &value else { return Ok(value) };
+        let Some(path) = o.borrow().get("Path").map(Value::text) else { return Ok(value) };
+        if path.eq_ignore_ascii_case(&self.path) {
+            if let Some((_, directory, _)) = &self.request_baseline {
+                return Ok(Value::Object(directory.clone()));
+            }
+            if let Some(directory) = self.scopes[0].borrow().get("this") {
+                return Ok(directory.clone());
+            }
+        }
+        if let Some(Value::Application(app)) = self.scopes[0].borrow().get("Application") {
+            for view in app.borrow().values() {
+                if let Value::ReadOnlyObject(dir) = view {
+                    if directory_type(dir).is_some()
+                        && dir.borrow().get("Path").is_some_and(|p| p.text().eq_ignore_ascii_case(&path))
+                    {
+                        return Ok(view.clone());
+                    }
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    // Globals resolves the startup namespace, not the active form, its
+    // parameters or the current stack frame. Only a local view can resolve
+    // persisted globals. A remote view carries its own exports.
+    pub(super) fn global_property(&self, object: &Object, key: &str) -> Result<Option<Value>, Fault> {
+        if key.starts_with('\0') || matches!(key, "this" | "socket" | "Request") { return Ok(None); }
+        if let Some(value) = object.borrow().get(key) { return Ok(Some(value.clone())); }
+        if key == "Application" {
+            return Ok(self.scopes[0].borrow().get(key).cloned());
+        }
+        if object.borrow().get("\0globals").is_some_and(Value::truth) {
+            if self.shared_globals.shadows.contains(key) {
+                if let Some(db @ Value::Database(_)) = self.scopes[0].borrow().get(key) {
+                    return Ok(Some(db.clone()));
+                }
+            }
+            if let Some((baseline, _, _)) = &self.request_baseline {
+                if let Some(v) = baseline.get(key) {
+                    return Ok(Some(self.shared_globals.get(key)?.unwrap_or_else(||v.clone())));
+                }
+            }
+        }
+        if key == "Math" { return Ok(Some(Value::Native(key.into()))); }
+        if key == "DriverManager" {
+            return Ok(Some(Value::Host(super::super::host::Handle::Manager)));
+        }
+        if key == "RegistryRoot" {
+            return Ok(self.scopes[0].borrow().get(key).cloned());
+        }
+        self.classes.global(key)
+    }
 }
 fn config(
     values: &std::collections::BTreeMap<String, crate::db::ConfigValue>,
@@ -205,23 +365,14 @@ impl Runtime<'_> {
         self.check_request_key(&name)?;
         self.scopes[0].borrow_mut().remove(&name);
         connection.borrow_mut().insert(name.clone(), value);
-        if !self.request_parameters.contains(&name) {
-            self.request_parameters.push(name);
-        }
+        self.request_parameters.insert(name);
         Ok(())
     }
-    /// Inspect the same decoded form/query value that the KS dispatcher sees.
-    pub(crate) fn request_mode_is(&self, mode: &str) -> bool {
-        self.request_parameters.iter().any(|key| key == "mode")
-            && matches!(self.scopes[0].borrow().get("this"), Some(Value::Object(dir))
-                if dir.borrow().get("mode").is_some_and(|v| v.text() == mode))
-    }
-
-    pub fn with_http_paths(self, dirs: &[crate::db::VirtualDir]) -> Self {
+    pub(crate) fn with_http_paths(mut self, dirs: &[crate::db::VirtualDir], names: shared_state::CatalogNames) -> Self {
+        self.catalog_names = names;
         if let Some(dir) = dirs.iter().find(|d| d.path == self.path) {
             if let Value::Object(this) = &self.scopes[0].borrow()["this"] {
-                this.borrow_mut()
-                    .insert("AuthParam".into(), auth_param(&dir.auth));
+                directory_properties(dir, &mut this.borrow_mut());
             }
         }
         // PathPool enumerates the routing table: longest paths first, then name.
@@ -233,14 +384,16 @@ impl Runtime<'_> {
                 .cmp(&a.path.len())
                 .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
         });
-        let paths = array(ordered.into_iter().map(|dir| {
+        let paths = Value::Paths(Rc::new(RefCell::new(ordered.into_iter().enumerate().map(|(i,dir)| {
             let mut fields = config(&dir.properties);
-            fields.insert("\0typename".into(), Value::String("BaseVirtualDir".into()));
+            directory_properties(dir, &mut fields);
+            if !matches!(dir.kind, 3 | 5) {
+                return (i.to_string(), object(fields));
+            }
             fields.insert(
                 "\0mapped".into(),
                 Value::String(dir.mapped_to.clone().into()),
             );
-            fields.insert("AuthParam".into(), auth_param(&dir.auth));
             // The original routing entries expose the configured BaseN mounts
             // as a one-based vol array. Export opens a separate database from
             // these descriptors; preserve RedactN, without sharing foreign
@@ -290,8 +443,8 @@ impl Runtime<'_> {
             }
             volumes.insert("length".into(), Value::numeric(index as f64));
             fields.insert("vol".into(), Value::Array(Rc::new(RefCell::new(volumes))));
-            object(fields)
-        }));
+            (i.to_string(), object(fields))
+        }).collect())));
         if let Some(Value::Application(app)) = self.scopes[0].borrow().get("Application") {
             app.borrow_mut().insert("Paths".into(), paths);
         }
@@ -301,6 +454,11 @@ impl Runtime<'_> {
     // not the caller's database. An admin lookup must not run the other KS
     // startup or share the other executor's database handle.
     pub(super) fn path_base(&self, dir: &Object) -> Result<Option<Value>, Fault> {
+        if directory_type(dir) == Some("BaseVirtualDir") {
+            if let Some(base @ Value::Database(_)) = dir.borrow().get("Base") {
+                return Ok(Some(base.clone()));
+            }
+        }
         if !dir.borrow().contains_key("\0mapped")
             || !self.settings_paths().iter().any(|p| Rc::ptr_eq(p, dir))
         {
@@ -363,7 +521,7 @@ impl Runtime<'_> {
         let Ok(Value::Application(app)) = self.get("Application") else {
             return;
         };
-        let Some(Value::Array(paths)) = app.borrow().get("Paths").cloned() else {
+        let Some(Value::Paths(paths)) = app.borrow().get("Paths").cloned() else {
             return;
         };
         for value in paths.borrow().values() {
@@ -389,10 +547,10 @@ impl Runtime<'_> {
         }
     }
     /// An HTTP rejection stops dispatch before the mounted script runs.
-    pub fn begin_request(&mut self, request: &crate::server::RequestContext)
+    pub(crate) fn begin_request(&mut self, request: &crate::server::RequestContext, identity: Option<RequestIdentity>)
         -> Result<Option<(u16, &'static str)>, String> {
         self.preview_request = crate::deletion_preview::Request::parse(request, &self.path);
-        self.begin_connection(request, false)
+        self.begin_connection(request, false, identity)
     }
     /// Only the in-process At dispatcher calls this entry point. A scheduler
     /// Connection has a Request, but no HTTP protocol or authenticated user.
@@ -404,12 +562,14 @@ impl Runtime<'_> {
                 ..Default::default()
             },
             true,
+            None,
         ).map(|_| ())
     }
     fn begin_connection(
         &mut self,
         request: &crate::server::RequestContext,
         scheduled: bool,
+        identity: Option<RequestIdentity>,
     ) -> Result<Option<(u16, &'static str)>, String> {
         self.end_request();
         self.refresh_system_settings()?;
@@ -423,23 +583,12 @@ impl Runtime<'_> {
             .unwrap_or((&request.target, ""));
         let command = query.split('&').next().unwrap_or("");
         let command = command.strip_suffix('=').unwrap_or(command);
-        let mut participant_mode = String::new();
-        for (key, value) in query.split('&').filter_map(|p| p.split_once('=')) {
-            if crate::server::percent_decode(key)?.eq_ignore_ascii_case("mode") {
-                participant_mode = crate::server::percent_decode(&value.replace('+', " "))?;
-            }
-        }
-        for (key, value) in &request.form {
-            if key.eq_ignore_ascii_case("mode") {
-                participant_mode = value.clone();
-            }
-        }
+        let query_fields = crate::http_form::arguments(&request.target, &self.path)?;
+        let parameters = crate::http_form::connection_values(&query_fields, &request.form)?;
+        let participant_mode = parameters.iter().find(|(key, _)| key.eq_ignore_ascii_case("mode"))
+            .map_or("", |(_, value)| value.as_str());
         // Native registration reserves a case and its number while opening the
         // form; subsequent POSTs attach parties and complete the registration.
-        // The complete postal range scan is read-only and can be larger than
-        // one million rows. Other reports retain their materialized SQL cells.
-        self.cursor_projections = !scheduled && matches!(path, "/20a" | "/20a/")
-            && command.eq_ignore_ascii_case("regletters") && participant_mode == "1";
         self.registration_write_allowed = !scheduled
             && request.user.is_some()
             && matches!(path, "/20a" | "/20a/")
@@ -466,16 +615,15 @@ impl Runtime<'_> {
             && request.method == "POST" && matches!(path, "/20a" | "/20a/")
             && command == "mgmt";
         self.archive_access = archive::Access::request(
-            path, command, query, &request.method, request.user.is_some(),
-            !request.body.is_empty() || !request.form.is_empty(), scheduled,
+            path, command, &request.method, request.user.is_some(), scheduled,
         );
         self.exchange_access.request = !scheduled && request.user.is_some()
             && request.method == "POST" && matches!(path, "/20a" | "/20a/")
             && command.eq_ignore_ascii_case("senddocs");
         // A manual transfer posts its own URL job then waits synchronously.
-        // Only its authenticated submitter may join it on this executor.
+        // Only the job object submitted by this POST may inherit that access.
         if self.exchange_access.request {
-            self.exchange_access.join_mode = match participant_mode.as_str() {
+            self.exchange_access.join_mode = match participant_mode {
                 "1" => Some("11"),
                 "4" => Some("12"),
                 _ => None,
@@ -491,7 +639,7 @@ impl Runtime<'_> {
         self.document_write_allowed = !scheduled
             && request.user.is_some()
             && (self.registration_write_allowed || self.history_callback || matches!(path, "/99" | "/99/")
-                || self.exchange_access.request && matches!(participant_mode.as_str(), "2" | "5" | "10" | "15")
+                || self.exchange_access.request && matches!(participant_mode, "2" | "5" | "10" | "15")
                 // /users is authenticated against its own configured ACL before
                 // KS starts. Its native account form saves groups, H (disabled)
                 // and expiration in UserBase via POST users?users.
@@ -514,7 +662,7 @@ impl Runtime<'_> {
                             && matches!(request.method.as_str(), "GET" | "POST")
                             && participant_mode == "4"
                         || request.method == "POST" && command == "regletters"
-                            && matches!(participant_mode.as_str(), "2" | "4" | "6")
+                            && matches!(participant_mode, "2" | "4" | "6")
                         || request.method == "POST" && command == "anshlag"
                         // Saving the electronic execution document persists its
                         // XML, attachment streams and digests in the same record.
@@ -523,17 +671,12 @@ impl Runtime<'_> {
                         // Printing a case label stores its barcode and subject.
                         // Selecting a case/template and barcode-only export do not.
                         || request.method == "POST" && command.eq_ignore_ascii_case("sticker")
-                            && matches!(participant_mode.as_str(), "3" | "sticker_print")
+                            && matches!(participant_mode, "3" | "sticker_print")
                         || request.method == "POST" && matches!(command, "makeVacation" | "regassessors")
                         // The original assessor form removes a period by AJAX GET.
                         || command == "regassessors" && request.method == "GET" && participant_mode == "5")
                 || matches!(path, "/20a" | "/20a/") && command == "commonajaxpm"
-                    && matches!(participant_mode.as_str(), "11"|"12"|"14"|"27"|"34")
-                || matches!(path, "/20a" | "/20a/")
-                    && request.method == "POST"
-                    // mgmt verifies the stock mode ACL before executing its
-                    // maintenance callback. Merely opening a form cannot write.
-                    && matches!(command, "ispravlenieForm" | "DeleteObject" | "statcard171" | "statcard111" | "mgmt"));
+                    && matches!(participant_mode, "11"|"12"|"14"|"27"|"34"));
         self.schedule_export_allowed = self.document_write_allowed
             && matches!(path, "/20a" | "/20a/") && command == "anshlag"
             && request.method == "POST";
@@ -552,22 +695,14 @@ impl Runtime<'_> {
         // Startup libraries keep references to the virtual directory. A request
         // is a distinct Connection, never a mutation of that persistent object.
         let path_object = directory.clone();
-        if path.trim_end_matches('/') == "/20a" && command.eq_ignore_ascii_case("infSystem") {
-            path_object.borrow_mut().insert("SaveState".into(), Value::Native("path.SaveInformation".into()));
-        }
-        if self.exchange_access.request {
-            path_object.borrow_mut().insert("SaveState".into(), Value::Native("path.SaveExchange".into()));
-        }
-        if path.trim_end_matches('/') == "/20a" && command == "raspred_settings" {
-            path_object
-                .borrow_mut()
-                .insert("SaveState".into(), Value::Native("path.SaveState".into()));
-        }
-        if path.trim_end_matches('/') == "/20a" && command == "makeVacation" {
-            path_object.borrow_mut().insert(
-                "SaveState".into(),
-                Value::Native("path.SaveCalendarAccess".into()),
-            );
+        // Only the directory supplied by the host is writable, never the
+        // Connection populated from query, form or upload fields. An existing
+        // migration runs while opening its page and has a separate write grant.
+        if !scheduled && request.user.is_some() && (request.method == "POST"
+            || request.method == "GET" && self.document_write_allowed
+                && command.eq_ignore_ascii_case("infSystem")) {
+            shared_graph::refresh(&path_object).map_err(|e| e.to_string())?;
+            self.path_state = Some(path_settings::snapshot(&path_object));
         }
         // A Connection owns only the current request. Copying the virtual
         // directory here leaks its settings and startup variables into KS
@@ -581,12 +716,12 @@ impl Runtime<'_> {
             .borrow_mut()
             .insert("this".into(), Value::Object(directory.clone()));
         self.http_stream = None;
+        self.http_committed = None;
+        self.script_failed = false;
         self.http_output.borrow_mut().clear();
-        // These values describe this HTTP listener, independent of the legacy
-        // server's compression and trusted-proxy configuration.
         let listener_globals = object(HashMap::from([
-            ("DeflateLevel".into(), Value::numeric(0.0)),
-            ("RealIP".into(), Value::numeric(0.0)),
+            ("\0globals".into(), Value::Bool(true)),
+            ("\0catalog".into(), Value::String(format!("globals:{}", self.path).into())),
         ]));
         path_object
             .borrow_mut()
@@ -616,28 +751,17 @@ impl Runtime<'_> {
         let Value::Object(dir) = self.get("this").map_err(|e| e.to_string())? else {
             return Err("catalog object missing".into());
         };
-        for name in self.request_parameters.drain(..) {
+        for name in self.request_parameters.drain() {
             dir.borrow_mut().remove(&name);
         }
         dir.borrow_mut().remove("mode");
-        let (_, query) = request
-            .target
-            .split_once('?')
-            .unwrap_or((&request.target, ""));
-        let query_fields = if command.eq_ignore_ascii_case("find") {
-            crate::http_form::decode_for(&request.target, "application/x-www-form-urlencoded", query.as_bytes())?
-        } else {
-            // Only the first bare token selects a KS script. The rest are
-            // empty string properties on Connection, including Word's
-            // &setcond flag. Omitting it silently drops the SQL predicate.
-            query.split('&').filter(|p| !p.is_empty()).enumerate()
-                .filter_map(|(i, p)| p.split_once('=').or_else(|| (i != 0).then_some((p, ""))))
-                .map(|(k, v)| Ok((
-                    crate::server::percent_decode(k)?,
-                    crate::server::percent_decode(&v.replace('+', " "))?,
-                )))
-                .collect::<Result<Vec<_>, String>>()?
-        };
+        self.archive_access.restrict_to_submission(&query_fields, &request.form);
+        if self.maintenance_allowed && query_fields.iter().chain(&request.form)
+            .any(|(name, v)| name.eq_ignore_ascii_case("trecov") && !matches!(v.trim(), "" | "0")) {
+            return Err("Восстановление повреждённых записей средствами Repair пока не поддерживается. Доступна проверка чтения.".into());
+        }
+        self.document_write_allowed |= !scheduled
+            && request.editor_write_allowed(path, command, &query_fields);
         // Never grant the general editor capability to the exchange endpoint.
         // Read the same decoded fields as KS and reject ambiguous receipts.
         if !scheduled && request.user.is_some() && request.method == "POST"
@@ -679,48 +803,60 @@ impl Runtime<'_> {
                 }
             }
         }
-        for (key, value) in query_fields {
-            {
-                self.check_request_key(&key)?;
-                // Parameters cannot replace the execution database or directory metadata.
-                if matches!(
-                    key.as_str(),
-                    "Base" | "Path" | "AuthParam" | "Globals" | "WorkJud" | "WorkYear"
-                ) {
-                    return Err("reserved request parameter".into());
+        // Bind the checked payload's real area before KS evaluates write
+        // permissions. A missing (or forged) hidden field cannot grant access.
+        // Executable objects use the separate code-import permission.
+        let mut classic = None;
+        if crate::vm::kod_restore::classic_save(request) {
+            let upload = request.uploads.iter().find(|u| u.name == "filekod")
+                .ok_or("Missing KOD file")?;
+            let (area, data) = crate::vm::kod_restore::prepare_classic(&upload.data)?;
+            let params = || query_fields.iter().chain(&request.form);
+            if params().any(|(key, val)| key.eq_ignore_ascii_case("fser") && !val.is_empty()) {
+                let mut declared = params().filter(|(key, _)| key.eq_ignore_ascii_case("area"));
+                let supplied = declared.next();
+                if declared.next().is_some()
+                    || supplied.is_some_and(|(key, val)| key != "area" || val.trim().parse::<u16>().ok() != Some(area))
+                    || request.uploads.iter().any(|u| u.name.eq_ignore_ascii_case("area")) {
+                    return Err("Область в запросе не совпадает с содержимым .kod".into());
                 }
-                self.bind_request_parameter(&dir, &key, Value::String(value.into()))?;
+                if supplied.is_none() && !matches!(area, 900 | 901 | 1002 | 1010) {
+                    self.bind_request_parameter(&dir, "area", Value::String(area.to_string().into()))?;
+                }
+            }
+            classic = Some(data);
+        }
+        // Validate every original name before case folding. A second spelling
+        // cannot hide a reserved key or shadow a binary stream.
+        for (key, _) in query_fields.iter().chain(&request.form) {
+            self.check_request_key(key)?;
+            if request.uploads.iter().any(|u| u.name.eq_ignore_ascii_case(key)) {
+                return Err("repeated upload field".into());
             }
         }
-        for (key, value) in &request.form {
-            self.check_request_key(key)?;
-            if matches!(
-                key.as_str(),
-                "Base" | "Path" | "AuthParam" | "Globals" | "WorkJud" | "WorkYear"
-            ) {
-                return Err("reserved form parameter".into());
-            }
-            self.bind_request_parameter(&dir, key, Value::String(value.clone().into()))?;
+        for (key, value) in parameters {
+            self.bind_request_parameter(&dir, &key, Value::String(value.into()))?;
         }
         for upload in &request.uploads {
             self.check_request_key(&upload.name)?;
-            let value = if upload.name == "filekod" && crate::vm::kod_restore::classic_save(request) {
-                InputStream::value(&crate::vm::kod_restore::prepare_classic(&upload.data)?)
-            } else { InputStream::value(&upload.data) };
+            let bytes = if upload.name == "filekod" {
+                classic.as_deref().unwrap_or(&upload.data)
+            } else { &upload.data };
+            let value = InputStream::value(bytes);
             self.bind_request_parameter(&dir, &upload.name, value)?;
         }
-        if command == "raspred_settings" && request.method == "POST" {
-            // Unchecked controls are absent HTTP arguments. Do not inherit the
-            // previous directory value through Connection's global lookup.
-            for name in crate::vm::distribution::setting_names() {
-                if !request
-                    .form
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case(name))
-                {
-                    self.bind_request_parameter(&dir, name, Value::Null)?;
-                }
-            }
+        // For ordinary URL encoded POSTs the connection exposes the original
+        // byte string as INPUT in addition to the decoded lower-case fields.
+        // Binary streams, uploads and credentials must not be reflected in
+        // PackingVars (often used to build navigation links).
+        if request.method == "POST" && request.uploads.is_empty()
+            && (request.body.is_empty() || !request.form.is_empty())
+            && !request.form.iter().any(|(name,_)| name.contains('%') || error_diagnostics::secret(name)
+                || name.to_ascii_lowercase().contains("pass"))
+            && request.script_headers.iter().any(|(key,value)| key == "CONTENT_TYPE" &&
+                value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+        {
+            dir.borrow_mut().insert("INPUT".into(), Value::String(crate::db::decode(&request.body).into()));
         }
         // readVar(Connection) in the Word library assigns the keys of its
         // first input line to the request object, just like query parameters.
@@ -740,140 +876,19 @@ impl Runtime<'_> {
                 }
             }
         }
-        let user = if let Some(user) = &request.user {
-            if self.user_scope.is_none() {
-                let mut host = self
-                    .dbhost
-                    .as_ref()
-                    .ok_or("user database host missing")?
-                    .borrow_mut();
-                let scope = host.create()?;
-                let script = self
-                    .config
-                    .as_ref()
-                    .and_then(|c| c.borrow().get("AuthScript").cloned())
-                    .ok_or("AuthScript missing")?
-                    .text();
-                host.open(scope, &script, &[true])
-                    .map_err(|e| format!("UserBase script: {e:?}"))?;
-                host.open(scope, "ubase.db4", &[true])
-                    .map_err(|e| format!("UserBase.Open: {e:?}"))?;
-                self.user_scope = Some(scope);
-            }
-            let db = self
-                .database_for(self.user_scope.unwrap())
-                .map_err(|e| e.to_string())?;
-            self.scopes[0]
-                .borrow_mut()
-                .insert("UserBase".into(), db.clone());
-            if let Value::Application(app) = self.get("Application").map_err(|e| e.to_string())? {
-                app.borrow_mut().insert(
-                    "UserBase".into(),
-                    object(HashMap::from([
-                        ("Base".into(), db),
-                        ("Path".into(), Value::String("/users".into())),
-                    ])),
-                );
-            }
-            object(HashMap::from([
-                ("\0text".into(), Value::String(user.login.clone().into())),
-                ("Name".into(), Value::String(user.login.clone().into())),
-                ("FullName".into(), Value::String(user.full_name.clone().into())),
-                ("LogID".into(), Value::numeric(user.oid as f64)),
-                (
-                    "Groups".into(),
-                    array(user.groups.iter().map(|n| Value::numeric(*n as f64))),
-                ),
-            ]))
-        } else {
-            Value::Null
+        let (user, login) = match identity {
+            Some(identity) => self.install_identity(identity, &path_object)?,
+            None => (Value::Null, Value::Null),
         };
-        let fields = HashMap::from([
-            (
-                "AUTHORIZATION".into(),
-                request
-                    .authorization
-                    .as_ref()
-                    .map(|s| Value::String(s.clone().into()))
-                    .unwrap_or(Value::Null),
-            ),
-            (
-                "protocol".into(),
-                if scheduled {
-                    Value::Null
-                } else {
-                    Value::String(if request.protocol.is_empty() {
-                        "HTTP/1.1".into()
-                    } else {
-                        request.protocol.clone().into()
-                    })
-                },
-            ),
-            (
-                "method".into(),
-                if scheduled {
-                    Value::Null
-                } else {
-                    Value::String(if request.method.is_empty() {
-                        "GET".into()
-                    } else {
-                        request.method.clone().into()
-                    })
-                },
-            ),
-            (
-                "USER_AGENT".into(),
-                Value::String(request.user_agent.clone().into()),
-            ),
-            (
-                "nPath".into(),
-                Value::numeric(
-                    request
-                        .target
-                        .split('?')
-                        .next()
-                        .unwrap_or("")
-                        .bytes()
-                        .filter(|b| *b == b'/')
-                        .count() as f64
-                        - 2.0,
-                ),
-            ),
-            ("User".into(), user),
-            (
-                "user".into(),
-                request
-                    .user
-                    .as_ref()
-                    .map(|u| Value::String(u.login.clone().into()))
-                    .unwrap_or(Value::Null),
-            ),
-            ("PathObject".into(), Value::Object(path_object)),
-            ("URI".into(), Value::String(request.target.clone().into())),
-            (
-                "URL".into(),
-                Value::String(if scheduled {
-                    self.path.trim_end_matches('/').into()
-                } else {
-                    request.target.split('?').next().unwrap_or("").into()
-                }),
-            ),
-            (
-                "URLdir".into(),
-                Value::String(self.path.trim_end_matches('/').into()),
-            ),
-            ("QueryArgs".into(), Value::String(query.into())),
-            ("HOST".into(), Value::String(request.host.clone().into())),
-            ("COOKIE".into(), Value::String(request.cookie.clone().into())),
-            (
-                "IF_MODIFIED_SINCE".into(),
-                Value::String(request.if_modified_since.clone().into()),
-            ),
-        ]);
+        let mut fields = request_fields(request, &self.path, scheduled, request.authorization.as_deref());
+        fields.insert("User".into(), user);
+        fields.insert("user".into(), login);
+        if !scheduled {
+            fields.insert("AuthOK".into(), Value::Bool(request.user.is_some()));
+        }
+        fields.insert("PathObject".into(), Value::Object(path_object));
         // mp_jobs changes URI and User while dispatching a queued job. HTTP
         // request metadata stays read-only and cannot impersonate this context.
-        let mut fields = fields;
-        fields.insert("\0typename".into(), Value::String("Request".into()));
         let value = if scheduled {
             Value::Object(Rc::new(RefCell::new(fields)))
         } else {
@@ -886,15 +901,9 @@ impl Runtime<'_> {
         Ok(None)
     }
     pub fn end_request(&mut self) {
-        // An exception between postJob and waitForJobEnd cannot leave an
-        // already claimed job running with no worker assigned to it.
-        if self.exchange_access.reserved {
-            self.exchange_access.reserved = false;
-            if let Err(e) = self.fail_scheduled_job("Запрос завершён до выполнения задания") {
-                crate::runtime_logs::error("Joined At job", &e);
-            }
-        }
+        self.clear_identity();
         self.registry_write_allowed = false;
+        self.path_state = None;
         if let Some((before, _)) = self.registry_overlay.take() {
             self.registry = Some(before);
             self.settings_generation = u64::MAX;
@@ -916,13 +925,14 @@ impl Runtime<'_> {
         self.schema_fields.clear();
         #[cfg(windows)]
         self.last_log.get_mut().take();
+        self.temp_commands.get_mut().clear();
         self.document_write_allowed = false;
         self.history_callback = false;
         self.defer_topic_filters = false;
         self.receipt_target = None;
         self.letter_attachment = None;
         self.bras_export_allowed = false;
-        self.cursor_projections = false;
+        self.export_stage.get_mut().clear();
         self.schedule_export_allowed = false;
         self.kod_snapshot_loaded = false;
         self.scheduled_request = false;
@@ -943,16 +953,9 @@ impl Runtime<'_> {
             host.borrow_mut().end_write_batches();
             host.borrow().finish_profile();
         }
-        for object in self.document_vars.borrow().values() {
-            object.borrow_mut().clear();
-        }
-        self.document_vars.borrow_mut().clear();
         self.closure_cells
             .borrow_mut()
             .retain(|cell| cell.strong_count() > 0);
-        self.form_tabs.borrow_mut().clear();
-        self.form_fields.borrow_mut().clear();
-        self.context_marks.clear();
         self.rich_context_marks.clear();
         self.rtf_styles.borrow_mut().take();
         self.classes.end_request();
@@ -967,200 +970,123 @@ impl Runtime<'_> {
         self.profile = None;
         self.output_stream = None;
         self.http_stream = None;
+        self.http_committed = None;
+        self.script_failed = false;
         self.release_unused_databases();
     }
-    /// Only known native jobs with a recorded creator may write from At.
-    /// Their submission and execution still pass through the native KS queue.
-    pub(super) fn writable_job_principal(&self, script: &str) -> bool {
-        let Ok(Value::Object(principal)) = self.get("mp_g_ascJobPrincipal") else {
-            return false;
-        };
-        let principal = principal.borrow();
-        let mode = principal.get("nJobPagemode").map(Value::text).unwrap_or_default();
-        // Stored URL names can differ in case from the name used at submission
-        // (regLetters in the volume, regletters in the HTTP request).
-        self.path.trim_end_matches('/') == "/20a"
-            && matches!(principal.get("sJobUrlName"), Some(Value::String(name)) if name.borrow().eq_ignore_ascii_case(script))
-            && match script.to_ascii_lowercase().as_str() {
-                "newjudandholiday" => mode == "3",
-                "regletters" => matches!(mode.as_str(), "3" | "5" | "7"),
-                "senddocs" => self.exchange_access.request
-                    && self.exchange_access.join_mode == Some(mode.as_str()),
-                _ => false,
-            }
-            && matches!(principal.get("oidJobCreator"), Some(Value::Number(oid)) if oid.is_finite() && *oid > 0.0)
-    }
-    /// Called from inside the synchronous postJob critical section, after
-    /// the new job was appended. Do not post a second wakeup on the owner:
-    /// the current executor would end up waiting on a worker in its own pool.
-    pub(super) fn reserve_joined_job(&mut self) -> Result<bool, Fault> {
-        let Some(mode) = self.exchange_access.join_mode else { return Ok(false); };
-        if self.exchange_access.reserved || self.scheduled_job.is_some() || !self.exchange_access.request {
-            return Ok(false);
+    /// Bind permissions to the selected queue item and its actual script,
+    /// not to the global principal which KS can reassign for a nested call.
+    pub(super) fn job_access(&self, oid: u32, script: &str) -> JobAccess {
+        let mut access = JobAccess::default();
+        let Some(job) = &self.scheduled_job else { return access; };
+        if self.path.trim_end_matches('/') != "/20a" || job.url != Some(oid)
+            || !job.name.eq_ignore_ascii_case(script) {
+            return access;
         }
-        let Value::Object(queue) = self.get("mp_g_JobsQueue")? else { return Ok(false); };
-        let (next, jobs) = {
-            let q = queue.borrow();
-            let (Some(Value::Number(next)), Some(Value::Array(jobs))) =
-                (q.get("nNextId"), q.get("aJobs")) else { return Ok(false); };
-            (next.as_f64(), jobs.clone())
-        };
-        let pending = self.get("MP_AT_JOB_STATE_PENDING")?.number()?;
+        let mode = job.mode.as_str();
+        match script.to_ascii_lowercase().as_str() {
+            "newjudandholiday" => access.write = mode == "3" && job.creator.is_some(),
+            "regletters" => access.write = matches!(mode, "3" | "5" | "7") && job.creator.is_some(),
+            "senddocs" => {
+                access.transfer = job.creator.is_some() && self.exchange_access.request
+                    && self.exchange_access.join_mode == Some(mode);
+                access.write = access.transfer;
+            }
+            "~senddocsauto" | "~senddocsautoget" => access.transfer = true,
+            "gixport" => access.export = mode == "1",
+            "~brasexchangetasks" => access.export = mode == "export",
+            _ => (),
+        }
+        access
+    }
+
+    /// A transfer is authorized by its originating authenticated POST.
+    /// Record the permission on the actual shared object while the submitter
+    /// still owns the queue lock. Do not claim the job or change its state.
+    pub(super) fn authorize_exchange_submission(&self) -> Result<(), Fault> {
+        let Some(mode) = self.exchange_access.join_mode else { return Ok(()); };
+        if !self.exchange_access.request || self.scheduled_request { return Ok(()); }
+        let Value::Object(queue) = self.get("mp_g_JobsQueue")? else { return Ok(()); };
+        shared_graph::refresh(&queue)?;
+        let Some(Value::Array(jobs)) = queue.borrow().get("aJobs").cloned() else { return Ok(()); };
+        shared_graph::refresh(&jobs)?;
         let job = {
             let entries = jobs.borrow();
-            let Some(Value::Number(n)) = entries.get("length") else { return Ok(false); };
-            let Some(index) = (n.as_f64() as usize).checked_sub(1) else { return Ok(false); };
-            let Some(Value::Object(job)) = entries.get(&index.to_string()) else { return Ok(false); };
+            let Some(Value::Number(n)) = entries.get("length") else { return Ok(()); };
+            let Some(index) = (n.as_f64() as usize).checked_sub(1) else { return Ok(()); };
+            let Some(Value::Object(job)) = entries.get(&index.to_string()) else { return Ok(()); };
             job.clone()
         };
-        {
-            let data = job.borrow();
-            if !matches!(data.get("idJob"), Some(Value::Number(v)) if v.as_f64() == next - 1.0)
-                || !matches!(data.get("nJobState"), Some(Value::Number(n)) if *n == pending)
-                || !matches!(data.get("oidJobCreator"), Some(Value::Number(n)) if *n > 0.0)
-                || !matches!(data.get("sJobUrlName"), Some(Value::String(s)) if s.borrow().eq_ignore_ascii_case("senddocs"))
-                || !data.get("nJobPagemode").is_some_and(|v| v.text() == mode)
-            {
-                return Ok(false);
-            }
-        }
-        self.assign_member(Value::Object(job.clone()), "nJobState".into(), self.get("MP_AT_JOB_STATE_EXECUTES")?)?;
-        self.scheduled_job = Some(job.clone());
-        self.exchange_access.reserved = true;
-        self.assign_member(Value::Object(job), "sJobStatus".into(), Value::String("выполняется".into()))?;
-        Ok(true)
-    }
-
-    /// Join a synchronously submitted KS job while preserving its completion
-    /// signal, status, creator and exception handling. Restore HTTP metadata
-    /// even if the nested KS program fails.
-    pub(super) fn run_waited_job(
-        &mut self,
-        args: &[Value],
-        receiver: Option<&Value>,
-    ) -> Result<Option<Value>, Fault> {
-        if self.scheduled_request || args.len() != 2 || args[1].number()? != -1.0 {
-            return Ok(None);
-        }
-        if self.exchange_access.reserved {
-            let job = self.scheduled_job.clone().ok_or("Missing reserved KS job")?;
-            let id = args[0].number()?;
-            if !matches!(job.borrow().get("idJob"), Some(Value::Number(v)) if *v == id) {
-                return Err("The wait does not match the posted KS job".into());
-            }
-            return self.execute_joined_job(job);
-        }
-        if !self.document_write_allowed {
-            return Ok(None);
-        }
-        let Some(Value::Object(queue)) = receiver else {
-            return Ok(None);
-        };
-        // Use the same lock as the native queue's synchronized claim. A heavy
-        // executor must not select the job while the owner joins it inline.
-        let claim = self.synchronized_lock()?;
-        shared_graph::refresh(queue)?;
-        let Some(Value::Array(jobs)) = queue.borrow().get("aJobs").cloned() else {
-            return Ok(None);
-        };
-        shared_graph::refresh(&jobs)?;
-        let id = args[0].number()?;
-        let job = jobs.borrow().values().find_map(|value| {
-            let Value::Object(job) = value else { return None };
-            let data = job.borrow();
-            (matches!(data.get("idJob"), Some(Value::Number(n)) if *n == id)
-                && matches!(data.get("sJobUrlName"), Some(Value::String(n)) if *n.borrow().as_str() == *"newJudAndHoliday")
-                && data.get("nJobPagemode").is_some_and(|mode| mode.text() == "3"))
-                .then(|| job.clone())
-        });
-        let Some(job) = job else { return Ok(None) };
         shared_graph::refresh(&job)?;
-        let pending = self.get("MP_AT_JOB_STATE_PENDING")?.number()?;
-        if !matches!(job.borrow().get("nJobState"), Some(Value::Number(n)) if *n == pending) {
-            return Ok(None);
+        let fields = job.borrow();
+        let (Some(Value::Number(id)), Some(Value::Number(creator)), Some(Value::Number(next))) =
+            (fields.get("idJob"), fields.get("oidJobCreator"), queue.borrow().get("nNextId").cloned())
+            else { return Ok(()); };
+        if id.as_f64() + 1.0 == next.as_f64() && *creator > 0.0
+            && matches!(fields.get("nJobState"), Some(Value::Number(state)) if *state == self.get("MP_AT_JOB_STATE_PENDING")?.number()?)
+            && matches!(fields.get("sJobUrlName"), Some(Value::String(s)) if s.borrow().eq_ignore_ascii_case("senddocs"))
+            && fields.get("nJobPagemode").is_some_and(|value| value.text() == mode)
+        {
+            shared_graph::grant_exchange(&job, mode, id.as_f64() as i64, creator.as_f64() as i64)?;
         }
-        let (now, _, _) = super::super::scheduler::clock()?;
-        if !self.scheduler.take_once(&format!("{}/~mp_at", self.path.trim_end_matches('/')), now) {
-            // Its At invocation has already left the timer table. Let the
-            // queued heavy executor finish it and use the native signal wait.
-            return Ok(None);
-        }
-        self.assign_member(Value::Object(job.clone()), "nJobState".into(), self.get("MP_AT_JOB_STATE_EXECUTES")?)?;
-        self.assign_member(Value::Object(job.clone()), "sJobStatus".into(), Value::String("выполняется".into()))?;
-        drop(claim);
-        self.execute_joined_job(job)
+        Ok(())
     }
 
-    fn execute_joined_job(&mut self, job: Object) -> Result<Option<Value>, Fault> {
-        let execute = job.borrow().get("_executeJob").cloned().ok_or("KS job has no executor")?;
-        let mut fields = match self.get("Request")? {
-            Value::ReadOnlyObject(fields) | Value::Object(fields) => fields.borrow().clone(),
-            _ => return Err("KS job has no request context".into()),
-        };
-        let directory = match self.scopes[0].borrow().get("this").cloned() {
-            Some(Value::Object(directory)) => directory,
-            _ => return Err("KS job has no directory context".into()),
-        };
-        let saved_globals = self.scopes[0].borrow().clone();
-        let saved_directory = directory.borrow().clone();
-        if let Some((globals, _, properties)) = &self.request_baseline {
-            *self.scopes[0].borrow_mut() = globals.clone();
-            *directory.borrow_mut() = properties.clone();
+    pub(super) fn observe_queue_item(&mut self, job: &Object) -> Result<(), Fault> {
+        if !matches!(job.borrow().get("sigJobEnded"), Some(Value::Signal(_))) {
+            return Ok(());
         }
-        fields.insert("protocol".into(), Value::Null);
-        fields.insert("method".into(), Value::Null);
-        let mutable_request = Value::Object(Rc::new(RefCell::new(fields)));
-        self.scopes[0]
-            .borrow_mut()
-            .insert("Request".into(), mutable_request.clone());
-        directory
-            .borrow_mut()
-            .insert("Request".into(), mutable_request);
-        self.scheduled_request = true;
-        let result = self.call_host(
-            execute,
-            vec![],
-            Some(Value::Object(job)),
-            "_executeJob".into(),
-        );
-        if let Err(error) = &result {
-            if let Err(status_error) = self.fail_scheduled_job(&error.to_string()) {
-                crate::runtime_logs::error("Joined At job", &status_error);
+        shared_graph::refresh(job)?;
+        let fields = job.borrow();
+        if !matches!(fields.get("nJobState"), Some(Value::Number(n)) if *n == self.get("MP_AT_JOB_STATE_EXECUTES")?.number()?) {
+            return Ok(());
+        }
+        drop(fields);
+        // A local object with fields resembling a job is not a queue item.
+        let Value::Object(queue) = self.get("mp_g_JobsQueue")? else { return Ok(()) };
+        shared_graph::refresh(&queue)?;
+        let Some(Value::Array(jobs)) = queue.borrow().get("aJobs").cloned() else { return Ok(()) };
+        shared_graph::refresh(&jobs)?;
+        if !jobs.borrow().values().any(|v| matches!(v, Value::Object(o) if Rc::ptr_eq(o, job))) {
+            return Ok(());
+        }
+        let fields = job.borrow();
+        let identifier = |key: &str| {
+            let Value::Number(n) = fields.get(key)? else { return None; };
+            u32::try_from(n.integer()?).ok().filter(|n| *n != 0)
+        };
+        self.scheduled_job = Some(ScheduledJob {
+            item: job.clone(),
+            url: identifier("oidJobUrl"),
+            name: fields.get("sJobUrlName").map(Value::text).unwrap_or_default(),
+            mode: fields.get("nJobPagemode").map(Value::text).unwrap_or_default(),
+            creator: identifier("oidJobCreator"),
+        });
+        if let Some((mode, id, creator)) = shared_graph::take_exchange_grant(job)? {
+            if matches!(fields.get("idJob"), Some(Value::Number(n)) if *n == id as f64)
+                && matches!(fields.get("oidJobCreator"), Some(Value::Number(n)) if *n == creator as f64)
+                && matches!(fields.get("sJobUrlName"), Some(Value::String(s)) if s.borrow().eq_ignore_ascii_case("senddocs"))
+                && fields.get("nJobPagemode").is_some_and(|value| value.text() == mode)
+            {
+                self.exchange_access.request = true;
+                self.exchange_access.join_mode = Some(mode);
             }
         }
-        self.scheduled_request = false;
-        self.scheduled_job = None;
-        self.exchange_access.reserved = false;
-        *self.scopes[0].borrow_mut() = saved_globals;
-        *directory.borrow_mut() = saved_directory;
-        result?;
-        Ok(Some(Value::Bool(false)))
+        Ok(())
     }
-    /// Replica startup supplies functions and DB contexts. Its temporary queue
-    /// is discarded before binding the owner's shared globals and timer table.
-    /// HTTP job-control routes remain on the owner; At execution uses the heavy pool.
+
+    /// Only the owner publishes timers. If a non-transferable host resource
+    /// requires local startup, its temporary scheduler remains isolated.
     pub fn with_replica_startup(mut self, replica: bool) -> Self {
         self.http_replica = replica;
         self.replica_startup = replica;
         self
     }
-    pub fn make_http_replica(&mut self) {
-        self.scheduler = Default::default();
-        self.http_replica = true;
-        self.replica_startup = false;
-        if let Ok(Value::Object(queue)) = self.get("mp_g_JobsQueue") {
-            if let Some(Value::Array(jobs)) = queue.borrow().get("aJobs").cloned() {
-                jobs.borrow_mut().clear();
-                jobs.borrow_mut()
-                    .insert("length".into(), Value::numeric(0.0));
-            }
-        }
-    }
     /// Fatal host faults intentionally bypass KS catch/finally. Keep the
     /// original queue's failed job visible instead of leaving it EXECUTES.
     /// Do not run arbitrary cleanup KS, retry, or report an export as successful.
     pub fn fail_scheduled_job(&mut self, message: &str) -> Result<(), String> {
-        let Some(job) = self.scheduled_job.take() else { return Ok(()); };
+        let Some(ScheduledJob { item: job, .. }) = self.scheduled_job.take() else { return Ok(()); };
         shared_graph::refresh(&job).map_err(|e| e.to_string())?;
         let running = self
             .get("MP_AT_JOB_STATE_EXECUTES")
@@ -1188,21 +1114,83 @@ impl Runtime<'_> {
         }
         Ok(())
     }
+    /// StopBuffMode commits a response when an explicit MIME type is
+    /// available. A later assignment to Code cannot change the wire status.
+    /// Buffering the bytes locally still permits safe transaction rollback.
+    pub(super) fn commit_output_headers(&mut self) -> Result<(), Fault> {
+        if self.http_committed.is_none() && !self.scheduled_request
+            && self.http_output.borrow().keys().any(|k| k.eq_ignore_ascii_case("Content-Type"))
+        {
+            self.http_committed = Some(self.response_headers(false)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn failed_output_status(&self) -> bool {
+        self.http_output.borrow().get("Code").is_some_and(|value| {
+            !matches!(value, Value::Number(n) if n.fract() == 0.0 && *n >= 100.0 && *n < 400.0)
+        })
+    }
+
+    /// Called only after aborting the request and recording the exception.
+    /// Host failures, cancellation, binary files and active streams are not
+    /// script-generated error pages. Never return an incomplete download.
+    pub(crate) fn script_error_page(&mut self) -> Option<(Vec<u8>, u16, Vec<(String, String)>)> {
+        if !self.script_failed || self.binary_output.is_some() || self.scheduled_request
+            || self.http_stream.as_ref().is_some_and(|s| s.started()) || crate::execution::cancelled()
+        {
+            return None;
+        }
+        let (code, mut headers) = self.response_headers(false).ok()?;
+        if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Content-Disposition")
+            || k.eq_ignore_ascii_case("Content-Type") && !v.is_empty()
+                && !v.trim().to_ascii_lowercase().starts_with("text/"))
+        {
+            return None;
+        }
+        let code = if self.http_committed.is_some() { code } else { 500 };
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Content-Type")) {
+            headers.push(("Content-Type".into(), "text/html".into()));
+        }
+        let text = std::mem::take(&mut self.output);
+        let (bytes, _, invalid) = encoding_rs::WINDOWS_1251.encode(&text);
+        if invalid { return None; }
+        let mut body = bytes.into_owned();
+        self.complete_error_body(code, &mut body, &mut headers);
+        Some((body, code, headers))
+    }
+
+    pub(crate) fn complete_error_body(
+        &self, code: u16, body: &mut Vec<u8>, headers: &mut Vec<(String, String)>,
+    ) {
+        if body.is_empty() && code >= 400 && self.http_committed.is_none()
+            && !self.http_stream.as_ref().is_some_and(|s| s.started())
+        {
+            *body = crate::server::empty_error_body(code);
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Content-Type"));
+            headers.push(("Content-Type".into(), "text/html".into()));
+        }
+    }
+
     pub fn response_headers(&self, empty_body: bool) -> Result<(u16, Vec<(String, String)>), String> {
+        if let Some(headers) = &self.http_committed {
+            return Ok(headers.clone());
+        }
         let fields = self.http_output.borrow();
         let code = match fields.get("Code") {
-            // A successful status or history callback produces no document. Only use
-            // the implicit 204 when KS did not supply a status or a body.
-            None if empty_body && (self.receipt_target.is_some() || self.history_callback) => 204,
             None => 200,
             Some(Value::Number(n)) if n.fract() == 0.0 && *n >= 100.0 && *n <= 599.0 => n.as_f64() as u16,
             _ => return Err("invalid HTTP response code".into()),
         };
+        // No Content is determined after rendering, independent of the KS
+        // method. A completed stream can have an empty trailing buffer.
+        let streamed = self.http_stream.as_ref().is_some_and(|s| s.started());
+        let code = if code == 200 && empty_body && !streamed { 204 } else { code };
         let mut headers = Vec::new();
         for (name, value) in fields.iter().filter(|(k, _)| {
             !matches!(
                 k.as_str(),
-                "Code" | "CharSet" | "Escape" | "escapeStr" | "\0buffering"
+                "Code" | "CharSet" | "Escape" | "escapeStr"
             )
         }) {
             let value = value.text();
@@ -1222,7 +1210,11 @@ impl Runtime<'_> {
             ) {
                 return Err("transport header cannot be set by KS".into());
             }
-            headers.push((name.to_owned(), value));
+            if name.eq_ignore_ascii_case("Content-Type") && value.is_empty() {
+                headers.push(("Content-Type".to_owned(), "text/html".to_owned()));
+            } else {
+                headers.push((name.to_owned(), value));
+            }
         }
         Ok((code, headers))
     }

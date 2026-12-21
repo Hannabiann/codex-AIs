@@ -115,6 +115,35 @@ impl Runtime<'_> {
     // reference, even for a read. Direct member lookup (0x2f) does not.
     // Host objects and arrays retain their own indexing conventions.
     pub(super) fn indexed_key(&self, base: &Value, key: Value) -> Result<String, Fault> {
+        if matches!(&key, Value::String(_)) {
+            if let Value::Object(object) | Value::ReadOnlyObject(object) = base {
+                let (catalog, request) = {
+                    let fields = object.borrow();
+                    (fields.get("\0catalog").map(Value::text),
+                     matches!(fields.get("\0typename"), Some(Value::String(t)) if t.borrow().as_str() == "Request"))
+                };
+                if catalog.is_some() || request {
+                    let name = Self::checked_property_key(base, key)?;
+                    if !name.contains('\0') && !builtin(&name) && name != "toString"
+                        && !object.borrow().contains_key(&name)
+                        && !(web_request::directory_type(object).is_some()
+                            && matches!(name.as_str(), "Base" | "Globals" | "At" | "SaveState"))
+                        && !(object.borrow().contains_key("\0globals")
+                            && self.global_property(object, &name)?.is_some())
+                        && self.classes.member(base, &name)?.is_none()
+                    {
+                        if let Some(owner) = catalog {
+                            self.catalog_names.reserve(owner, &name)?;
+                        } else {
+                            let mut fields = object.borrow_mut();
+                            if fields.len() >= 10_000 { return Err("KS object member limit".into()); }
+                            fields.insert(name.clone(), Value::Null);
+                        }
+                    }
+                    return Ok(name);
+                }
+            }
+        }
         let Value::Object(object) = base else {
             return Self::checked_property_key(base, key);
         };
@@ -124,8 +153,8 @@ impl Runtime<'_> {
             if !tracked(&fields) {
                 // The current HTTP connection also interns a computed name.
                 // A later unqualified assignment can resolve that entry. A
-                // literal property (0x2f) does not reserve it. Keep this local
-                // to the request; never extend the shared directory here.
+                // literal property (0x2f) does not reserve it. This slot
+                // belongs only to the current connection.
                 let connection = matches!(fields.get("\0typename"),
                     Some(Value::String(t)) if t.borrow().as_str() == "Connection")
                     && matches!(self.scopes[0].borrow().get("this"),

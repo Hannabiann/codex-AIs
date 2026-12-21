@@ -26,6 +26,33 @@ enum Value {
 }
 use Value::*;
 
+// Formatting a numeric operand in a concatenation uses 15 significant
+// decimal digits. Leave the stored cell and arithmetic operands untouched.
+fn display_number(n: f64) -> String {
+    if n == 0.0 { return "0".into(); }
+    if n.fract() == 0.0 && n.abs() < 1e15 {return n.to_string();}
+    let decimal = format!("{:.14e}", n.abs());
+    let (mantissa, exp) = decimal.split_once('e').unwrap();
+    let digits = mantissa.replace('.', "");
+    let digits = digits.trim_end_matches('0');
+    let point = exp.parse::<i32>().unwrap() + 1;
+    let mut out = if n < 0.0 { String::from("-") } else { String::new() };
+    if point <= 0 {
+        out.push_str("0,");
+        out.push_str(&"0".repeat((-point) as usize));
+        out.push_str(digits);
+    } else if (point as usize) < digits.len() {
+        let (int, frac) = digits.split_at(point as usize);
+        out.push_str(int);
+        out.push(',');
+        out.push_str(frac);
+    } else {
+        out.push_str(digits);
+        out.push_str(&"0".repeat(point as usize - digits.len()));
+    }
+    out
+}
+
 impl Value {
     fn number(&self) -> Option<f64> {
         match self {
@@ -41,7 +68,7 @@ impl Value {
             Text(t) => Some(t.to_string()),
             // Russian Excel uses a decimal comma in the *text* of a
             // control message. Numeric cells remain binary doubles/RKs.
-            Num(n) if n.is_finite() => Some(n.to_string().replace('.', ",")),
+            Num(n) if n.is_finite() => Some(display_number(*n)),
             _ => None,
         }
     }

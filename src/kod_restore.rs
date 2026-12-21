@@ -73,10 +73,10 @@ pub(crate) fn classic_save(request: &RequestContext) -> bool {
 
 /// Prepare executable uploads before running the stock replacement script.
 /// This is an import feature, not a change to Document.ReadFromStream/Compile.
-pub(crate) fn prepare_classic(bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn prepare_classic(bytes: &[u8]) -> Result<(u16, Vec<u8>), String> {
     let record = crate::db::writer::kod::decode_file(bytes)?;
     let record = crate::db::writer::kod::prepare(&record)?;
-    crate::db::writer::kod::encode_file(&record)
+    Ok((record.area, crate::db::writer::kod::encode_file(&record)?))
 }
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")

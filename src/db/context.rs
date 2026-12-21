@@ -56,6 +56,28 @@ struct Mount {
     schema: std::sync::Arc<Schema>,
     lease: Option<std::sync::Weak<crate::ks::database::VolumeLease>>,
 }
+impl Mount {
+    fn descriptor(&self) -> crate::ks::database::SharedMount {
+        crate::ks::database::SharedMount {
+            volume: self.volume.clone(),
+            key: self.key.clone(),
+            writable: self.writable,
+            operational: self.operational.clone(),
+            schema: self.schema.clone(),
+            lease: self.lease.clone(),
+        }
+    }
+    fn from_descriptor(m: &crate::ks::database::SharedMount) -> Self {
+        Self {
+            volume: m.volume.clone(),
+            key: m.key.clone(),
+            writable: m.writable,
+            operational: m.operational.clone(),
+            schema: m.schema.clone(),
+            lease: m.lease.clone(),
+        }
+    }
+}
 fn conflict_text<'a>(
     scope: u32,
     conflict: &super::schema::MergeConflict,
@@ -107,7 +129,7 @@ pub struct Contexts<E> {
 }
 #[derive(Default)]
 struct RecordCache {
-    items: ClockCache<(u32, u32), Record>,
+    items: ClockCache<(u32, u32), (Record, u16)>,
     metadata: BTreeMap<(u32, u32), (super::fields::RecordMetadata, u32)>,
     metadata_bytes: usize,
 }
@@ -126,7 +148,7 @@ impl RecordCache {
             self.metadata.insert(key, (data.clone(), mount));
         }
     }
-    fn insert(&mut self, key: (u32, u32), record: &Record) {
+    fn insert(&mut self, key: (u32, u32), (record, version): &(Record, u16)) {
         use super::fields::Value;
         let size = 128
             + record
@@ -153,7 +175,7 @@ impl RecordCache {
             return;
         }
         self.items
-            .insert(key, record.clone(), size, 64 * 1024 * 1024, 65536);
+            .insert(key, (record.clone(), *version), size + 2, 64 * 1024 * 1024, 65536);
     }
 }
 impl<E: Deref<Target = Db4Engine>> Contexts<E> {
@@ -344,11 +366,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
     }
     fn publish_scope(&mut self, scope: u32) -> Result<(), String> {
         if scope == 0 { return Ok(()); }
-        let mounts = self.mounts(scope)?.iter().map(|m| crate::ks::database::SharedMount {
-            volume: m.volume.clone(), key: m.key.clone(), writable: m.writable, operational: m.operational.clone(),
-            schema: m.schema.clone(),
-            lease: m.lease.clone(),
-        }).collect();
+        let mounts = self.mounts(scope)?.iter().map(Mount::descriptor).collect();
         let (shared, seen) = self.shared_scopes.get_mut(&scope).ok_or("DataBase shared identity missing")?;
         let mut shared = shared.lock().map_err(|_| "DataBase mount table poisoned")?;
         shared.counters = self.counters.get(&scope).copied().unwrap_or_default();
@@ -409,6 +427,9 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         Ok(self.record_mount(scope, oid)?.map(|(r, m)| (r, m.schema.as_ref())))
     }
     fn record_mount(&self, scope: u32, oid: u32) -> Result<Option<(Record, &Mount)>, String> {
+        Ok(self.versioned_record(scope, oid)?.map(|((r, _), m)| (r, m)))
+    }
+    fn versioned_record(&self, scope: u32, oid: u32) -> Result<Option<((Record, u16), &Mount)>, String> {
         self.refresh_writes();
         let _measure = Measure::new(&self.timings.record);
         // Write generations and mount changes invalidate both caches. Large
@@ -423,8 +444,8 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             if let Some(record) = self.records.borrow_mut().items.get(&(scope, oid)) {
                 return Ok(Some((record.clone(), mount)));
             }
-            let record = match self.engine.lookup_record(oid, &mount.key)? {
-                RecordLookup::Missing => self.extra.lookup_record(oid, &mount.key)?,
+            let record = match self.engine.lookup_versioned(oid, &mount.key)? {
+                RecordLookup::Missing => self.extra.lookup_versioned(oid, &mount.key)?,
                 other => other,
             };
             return match record {
@@ -439,8 +460,8 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         // The implementation stops at a deletion marker; it must not expose an older copy.
         // Schema merging deliberately keeps its separate forward traversal.
         for m in self.mounts(scope)?.iter().rev() {
-            let r = match self.engine.lookup_record(oid, &m.key)? {
-                RecordLookup::Missing => self.extra.lookup_record(oid, &m.key)?,
+            let r = match self.engine.lookup_versioned(oid, &m.key)? {
+                RecordLookup::Missing => self.extra.lookup_versioned(oid, &m.key)?,
                 other => other,
             };
             match r {
@@ -487,7 +508,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         self.refresh_writes();
         let selected = self.record_mounts.borrow_mut().get(&(scope, oid)).copied();
         if selected == Some(None) { return Ok(None); }
-        if let Some(record) = self.records.borrow_mut().items.get(&(scope, oid)) {
+        if let Some((record, _)) = self.records.borrow_mut().items.get(&(scope, oid)) {
             return Ok(Some(super::fields::ScalarRecord(record.clone())));
         }
         for mount in self.mounts(scope)?.iter().rev() {
@@ -548,7 +569,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                 .iter()
                 .find(|m| m.volume.id == id)
                 .ok_or("stale record mount cache")?;
-            if let Some(record) = self.records.borrow_mut().items.get(&(scope, oid)) {
+            if let Some((record, _)) = self.records.borrow_mut().items.get(&(scope, oid)) {
                 return Ok(Some((record.into(), mount)));
             }
             return match lookup(mount)? {
@@ -647,6 +668,48 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
     }
 }
 impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
+    fn catalog_mounts(&self) -> Option<crate::ks::database::CatalogMounts> {
+        let base = self.scopes.get(&0)?;
+        // A script that replaced the primary MappedTo requires its own host.
+        if base.first()?.volume.id != 1 { return None; }
+        Some(crate::ks::database::CatalogMounts {
+            root: self.root.clone(),
+            mounts: base.iter().map(Mount::descriptor).collect(),
+            counters: *self.counters.get(&0)?,
+            next_mount: self.next_mount,
+            schema: self.schemas.borrow().get(&0).cloned(),
+        })
+    }
+    fn restore_catalog(&mut self, catalog: &crate::ks::database::CatalogMounts) -> Result<(), String> {
+        let [initial] = self.mounts(0)?.as_slice() else {
+            return Err("Catalog requires a fresh database context".into());
+        };
+        if self.root != catalog.root || catalog.mounts.first().is_none_or(|m|
+            m.key != initial.key || m.volume.name != initial.volume.name || m.writable != initial.writable)
+        {
+            return Err("Catalog belongs to a different primary volume".into());
+        }
+        // Check the real paths again, including the data-root boundary. Keep
+        // the original case on Unix. The normalized lookup key is not a path.
+        let mut seen = std::collections::HashSet::new();
+        for mount in catalog.mounts.iter().skip(1) {
+            crate::execution::check()?;
+            let path = super::script_volume_path(&self.root, &mount.volume.name);
+            self.extra.register(&self.root, &path, &mut seen)?;
+            if self.extra.volume_id(&mount.key)?.is_none() ||
+                (mount.writable && !self.writable.contains(&super::volume_key(&mount.key)))
+            {
+                return Err("Catalog mount or write permission changed".into());
+            }
+        }
+        self.scopes.insert(0, catalog.mounts.iter().map(Mount::from_descriptor).collect());
+        self.counters.insert(0, catalog.counters);
+        self.next_mount = catalog.next_mount;
+        if let Some(schema) = &catalog.schema {
+            self.schemas.get_mut().insert(0, schema.clone());
+        }
+        Ok(())
+    }
     fn export_scope(&self, scope: u32) -> Option<crate::ks::database::ScopeHandle> {
         self.shared_scopes.get(&scope).map(|(s, _)| s.clone())
     }
@@ -666,9 +729,13 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         }
         let mut mounts = Vec::with_capacity(descriptor.mounts.len());
         for m in &descriptor.mounts {
-            self.extra.mount_readonly(&self.root, &m.key)?;
-            mounts.push(Mount { volume: m.volume.clone(), key: m.key.clone(),
-                schema: m.schema.clone(), writable: m.writable, operational: m.operational.clone(), lease: m.lease.clone() });
+            // The key is case-folded for lookup. Use the actual path when
+            // reopening a secondary database on a case-sensitive filesystem.
+            let (_, key) = self.extra.mount_readonly(&self.root, &m.volume.name)?;
+            if key != m.key {
+                return Err("Shared DataBase mount changed".into());
+            }
+            mounts.push(Mount::from_descriptor(m));
             self.next_mount = self.next_mount.max(m.volume.id.checked_add(1).ok_or("Volume identity overflow")?);
         }
         self.counters.insert(scope, descriptor.counters);
@@ -678,7 +745,7 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         self.clear_scope_cache(scope);
         Ok(())
     }
-    fn deletion_preview(&self, scope: u32, oid: u32, cascade: bool, all: bool) -> Result<Option<Vec<u32>>, String> {
+    fn reverse_link_closure(&self, scope: u32, oid: u32, cascade: bool, all: bool) -> Result<Option<Vec<u32>>, String> {
         if !super::writer::report::active() { return Ok(None); }
         self.preview_closure(scope, oid, cascade, all).map(Some)
     }
@@ -1189,6 +1256,9 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         self.schemas.borrow_mut().insert(scope, schema.clone());
         Ok(schema)
     }
+    fn read_versioned(&self, scope: u32, oid: u32) -> Result<Option<(Record, Option<u16>)>, String> {
+        Ok(self.versioned_record(scope, oid)?.map(|((r, version), _)| (r, Some(version))))
+    }
     fn read(&self, scope: u32, oid: u32) -> Result<Option<Record>, String> {
         Ok(self.record(scope, oid)?.map(|(r, _)| r))
     }
@@ -1407,10 +1477,9 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
                 Box::new(q.predicate),
             );
         }
-        let fields=q.fields(area)?;
+        q.fields(area)?;
         let oids=self.query_select_mode(list.scope,&q,true)?;
-        let mut cells=Vec::with_capacity(oids.len());
-        for oid in &oids {crate::execution::check()?;cells.push(self.project_row(list.scope,*oid,area.id,&fields)?);}
+        let cells = Vec::new();
         let key=(list.scope,format!("{q:?}"));
         let fulltext=self.fulltext.borrow().get(&key).cloned().unwrap_or_default();
         Ok(crate::ks::host::QueryData{area:Some(area.id),oids,cells,fulltext})

@@ -15,7 +15,7 @@ pub struct Signal {
 static SIGNALS: OnceLock<Mutex<HashMap<String, Weak<Signal>>>> = OnceLock::new();
 impl Signal {
     pub fn named(name: &str) -> Result<Arc<Self>, String> {
-        if name.is_empty() || name.len() > 1024 || name.contains('\0') {
+        if name.len() > 1024 || name.contains('\0') {
             return Err("invalid Signal name".into());
         }
         let mut pool = SIGNALS

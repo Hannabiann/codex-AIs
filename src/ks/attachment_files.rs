@@ -168,7 +168,11 @@ impl Runtime<'_> {
             return Ok(None);
         }
         let path = resolved(&path).map_err(|e| {
-            Fault::Script(Value::String(format!("Attachment path {}: {e}", path.display()).into()))
+            // This probe also runs during a normal File open, before the
+            // caller knows whether the path belongs to a repository.
+            let root = data.canonicalize();
+            let public = super::super::path::file_name(root.as_deref().unwrap_or(data), name);
+            super::file_access::open_io(&public, &path, e)
         })?;
         let data = data.canonicalize().map_err(|e| {
             Fault::Script(Value::String(format!("Attachment data root {}: {e}", data.display()).into()))
@@ -189,6 +193,7 @@ impl Runtime<'_> {
     }
 
     pub(super) fn attachment_shell(&mut self, values: &[Value]) -> Result<Value, Fault> {
+        if let Some(result) = self.run_local_command(values) { return result; }
         if !self.in_exchange_workspace() && !self.attachment_write_allowed && !self.maintenance_allowed {
             return Err("attachment operations require authenticated registration".into());
         }
@@ -198,6 +203,10 @@ impl Runtime<'_> {
             .text();
         if values.len() > 6 {
             return Err("Shell.Execute arguments".into());
+        }
+        if self.in_exchange_workspace() &&
+           (command.starts_with("\"curl.exe\" ")||command.starts_with("\"curl\" ")) {
+            return self.ftp_transfer(&command, values);
         }
         // Parse quoted file operands; reject command chaining and shell expansion.
         let mut words = Vec::new();

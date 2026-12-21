@@ -7,6 +7,26 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 1_000_000;
 const MAX_DEPTH: usize = 64;
 
+/// VirtualText writes one byte per character. KS keeps the bytes in a
+/// Windows-1251 string when it reads them back, including encoded mail text.
+pub(super) fn to_koi8_r(bytes: &mut [u8]) {
+    // The legacy single-byte conversion substitutes line drawing characters
+    // and spaces for unrepresentable punctuation, never multi-byte escapes.
+    const UPPER: &[u8; 32] = b"\xe1\xe2\xf7\xe7\xe4\xe5\xf6\xfa\xe9\xea\xeb\xec\xed\xee\xef\xf0\
+                               \xf2\xf3\xf4\xf5\xe6\xe8\xe3\xfe\xfb\xfd\xff\xf9\xf8\xfc\xe0\xf1";
+    for b in bytes {
+        *b = match *b {
+            0..=127 => continue,
+            0x80..=0x8f => b" ---|+++|+++|+++"[usize::from(*b - 0x80)],
+            0xa8 => 0xb3,
+            0xb8 => 0xa3,
+            0xc0..=0xdf => UPPER[usize::from(*b - 0xc0)],
+            0xe0..=0xff => UPPER[usize::from(*b - 0xe0)] - 0x20,
+            _ => b' ',
+        };
+    }
+}
+
 fn bytes(text: &str) -> Result<Vec<u8>, Fault> {
     let text = text.split('\0').next().unwrap_or("");
     let (bytes, _, bad) = encoding_rs::WINDOWS_1251.encode(text);
@@ -188,7 +208,7 @@ impl Writer {
     }
 }
 
-pub(super) fn write(rt: &mut Runtime<'_>, values: &[Value]) -> Result<Vec<u8>, Fault> {
+pub(super) fn write(rt: &mut Runtime<'_>, values: &[Value], koi8: bool) -> Result<Vec<u8>, Fault> {
     let mut out = Writer {
         data: Vec::new(),
         active: HashSet::new(),
@@ -204,7 +224,11 @@ pub(super) fn write(rt: &mut Runtime<'_>, values: &[Value]) -> Result<Vec<u8>, F
                 Value::Number(Number::Real(n)) => number_text(*n),
                 _ => value.text(),
             };
-            out.put(&bytes(&text)?)?;
+            let mut part = bytes(&text)?;
+            if koi8 {
+                to_koi8_r(&mut part);
+            }
+            out.put(&part)?;
         }
     }
     Ok(out.data)

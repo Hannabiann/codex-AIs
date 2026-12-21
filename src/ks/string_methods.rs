@@ -11,6 +11,7 @@ pub(super) fn argument(value: Option<&Value>) -> Result<Cow<'_, str>, Fault> {
             Value::Object(_)
             | Value::Array(_)
             | Value::Arguments(_)
+            | Value::Mail(_)
             | Value::RegistryKey(_)
             | Value::RegistryValue(_),
         ) => Err(boxed_scalar::mismatch()),
@@ -19,24 +20,53 @@ pub(super) fn argument(value: Option<&Value>) -> Result<Cow<'_, str>, Fault> {
 }
 
 impl Runtime<'_> {
+    // Non-strict comparison between distinct KS objects requests a scalar
+    // from each operand. A user-defined toString can run arbitrary KS. Do not
+    // invoke it for identity tests, or when the other operand is undefined.
+    pub(super) fn object_comparison(&mut self, a: &Value, b: &Value) -> Result<Option<bool>, Fault> {
+        fn needs_conversion(v: &Value) -> bool {
+            match v {
+                Value::Array(_) => true,
+                Value::Object(o) => web_request::host_object(v)
+                    || o.borrow().contains_key("\0constructor") || object_slots::tracked(&o.borrow()),
+                Value::ReadOnlyObject(_) => web_request::host_object(v),
+                _ => false,
+            }
+        }
+        let (left, right) = (needs_conversion(a), needs_conversion(b));
+        if !left && !right { return Ok(None); }
+        if equal(a,b) { return Ok(Some(true)); }
+        let first = if left { Value::String(self.required_text(a)?.into()) } else { a.clone() };
+        let second = if right { Value::String(self.required_text(b)?.into()) } else { b.clone() };
+        Ok(Some(field_equal(&first, &second)))
+    }
+
     // KS distinguishes a failed conversion from an empty string. An object's
     // conversion method may call KS again, so hold no map borrows over invoke.
-    fn concatenation_text(&mut self, value: &Value) -> Result<Option<String>, Fault> {
+    pub(super) fn concatenation_text(&mut self, value: &Value) -> Result<Option<String>, Fault> {
         match value {
-            Value::Array(_) | Value::Database(_) | Value::Definition(_) | Value::List(_) => return Ok(None),
+            Value::Array(_) | Value::Database(_) | Value::Definition(_) | Value::List(_) | Value::Mail(_) | Value::Paths(_) => return Ok(None),
+            Value::InetAddr(addr) => return Ok(Some(addr.first())),
+            _ if web_request::host_object(value) => return Ok(None),
             Value::ReadOnlyObject(o) if record_list::is_condition(o) => return Ok(None),
-            Value::Native(n) if n == "stream.unbound" => return Ok(None),
+            Value::Native(n) if matches!(n.as_str(), "method.unbound" | "Shell") => return Ok(None),
+            Value::ReadOnlyObject(o) if shell_host::kind(o).is_some() => return Ok(None),
             Value::Object(o) if class::name(value).is_none() => {
-                if let Some(Value::Function(f)) = Self::property(o, "toString")? {
-                    let result =
-                        self.invoke_values(f, &[], Some(value.clone()), "toString".into())?;
+                if let Some(method) = Self::property(o, "toString")? {
+                    // An explicitly assigned non-function (even null) shadows
+                    // the native method. Dispatch it just like o.toString().
+                    let result = match method {
+                        Value::Function(f) =>
+                            self.invoke_values(f, &[], Some(value.clone()), "toString".into())?,
+                        other => self.call_host(other, Vec::new(), Some(value.clone()), "toString".into())?,
+                    };
                     return Ok(match result {
                         Value::String(s) => Some(s.to_string()),
                         _ => None,
                     });
                 }
                 let map = o.borrow();
-                if !map.contains_key("\0typename")
+                if !map.contains_key("\0typename") || map.contains_key("\0constructor")
                     || matches!(map.get("\0typename"), Some(Value::String(n)) if n.borrow().as_str() == "Connection")
                 {
                     return Ok(None);
@@ -191,7 +221,7 @@ impl Runtime<'_> {
         };
         if !text.is_empty() {
             if let Some(Value::Regex(re)) = values.first() {
-                for part in re.split(text) {
+                for part in re.inner.split(text) {
                     add(part)?;
                 }
             } else if let Some(sep) = separator.as_deref().filter(|_| !values.is_empty()) {

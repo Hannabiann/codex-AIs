@@ -1,6 +1,9 @@
 //! Form definitions are read from area 1002 in the active database. Nothing here
 //! embeds court-specific record IDs, field names or document contents.
-use super::{Fault, Object, Runtime, Value};
+use super::{
+    format_dom::{self, Piece, Rendered},
+    Fault, Object, Runtime, Value,
+};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::OnceLock};
 pub(super) fn is_empty_html(html: &str) -> bool {
     static CONTENT: OnceLock<regex::Regex> = OnceLock::new();
@@ -25,6 +28,23 @@ pub(super) struct Tab {
     pub kind: String,
     pub name: String,
     pub source: String,
+    pub format: u16,
+    newline: bool,
+    pub form: Object,
+    pub field: RefCell<Option<Value>>,
+}
+pub(super) fn generated_tab(doc: &Object, args: &[Value]) -> Option<Rc<Tab>> {
+    let [Value::Number(n), _, Value::Number(kind)] = args else {
+        return None;
+    };
+    let attr = u16::try_from(n.integer()?).ok()?;
+    if attr < 0xf000 || kind.integer() != Some(4) {
+        return None;
+    }
+    match doc.borrow().get(&format!("\0holder:{attr}")) {
+        Some(Value::FormTab(tab)) => Some(tab.clone()),
+        _ => None,
+    }
 }
 #[derive(Debug, Default)]
 pub(super) struct RichText {
@@ -34,34 +54,95 @@ pub(super) struct RichText {
     pub shared: Option<Object>,
 }
 impl RichText {
-    pub fn share(&mut self)->Object {
-        self.shared.get_or_insert_with(|| {
-            let length=self.parts.len();let mut map:HashMap<String,Value>=std::mem::take(&mut self.parts).into_iter().enumerate().map(|(i,p)|(i.to_string(),Value::Object(p))).collect();
-            map.insert("\0attr".into(),Value::integer(self.attr as i64));
-            map.insert("length".into(),Value::integer(length as i64));Rc::new(RefCell::new(map))
-        }).clone()
+    pub fn share(&mut self) -> Object {
+        self.shared
+            .get_or_insert_with(|| {
+                let length = self.parts.len();
+                let mut map: HashMap<String, Value> = std::mem::take(&mut self.parts)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| (i.to_string(), Value::Object(p)))
+                    .collect();
+                map.insert("\0attr".into(), Value::integer(self.attr as i64));
+                map.insert("length".into(), Value::integer(length as i64));
+                Rc::new(RefCell::new(map))
+            })
+            .clone()
     }
-    pub fn local_parts(&self)->Vec<Object> { self.shared.clone().into_iter().chain(self.parts.iter().cloned()).collect() }
-    pub fn len(&self)->Result<usize,Fault> {
-        if let Some(o)=&self.shared {super::shared_graph::refresh(o)?;Ok(o.borrow().get("length").map(Value::number).transpose()?.unwrap_or(0.0) as usize)}else{Ok(self.parts.len())}
+    pub fn local_parts(&self) -> Vec<Object> {
+        self.shared
+            .clone()
+            .into_iter()
+            .chain(self.parts.iter().cloned())
+            .collect()
     }
-    pub fn at(&self,index:usize)->Result<Option<Object>,Fault> {
-        if let Some(o)=&self.shared {super::shared_graph::refresh(o)?;Ok(match o.borrow().get(&index.to_string()){Some(Value::Object(p))=>Some(p.clone()),_=>None})}else{Ok(self.parts.get(index).cloned())}
+    pub fn len(&self) -> Result<usize, Fault> {
+        if let Some(o) = &self.shared {
+            super::shared_graph::refresh(o)?;
+            Ok(o.borrow()
+                .get("length")
+                .map(Value::number)
+                .transpose()?
+                .unwrap_or(0.0) as usize)
+        } else {
+            Ok(self.parts.len())
+        }
     }
-    pub fn parts(&self)->Result<Vec<Object>,Fault> {
-        if let Some(o)=&self.shared {super::shared_graph::refresh(o)?;let p=o.borrow();let n=p.get("length").map(Value::number).transpose()?.unwrap_or(0.0) as usize;Ok((0..n).filter_map(|i|match p.get(&i.to_string()){Some(Value::Object(p))=>Some(p.clone()),_=>None}).collect())}else{Ok(self.parts.clone())}
+    pub fn at(&self, index: usize) -> Result<Option<Object>, Fault> {
+        if let Some(o) = &self.shared {
+            super::shared_graph::refresh(o)?;
+            Ok(match o.borrow().get(&index.to_string()) {
+                Some(Value::Object(p)) => Some(p.clone()),
+                _ => None,
+            })
+        } else {
+            Ok(self.parts.get(index).cloned())
+        }
     }
-    pub fn push(field: &Rc<RefCell<Self>>,part:Object)->Result<(),Fault> {
+    pub fn parts(&self) -> Result<Vec<Object>, Fault> {
+        if let Some(o) = &self.shared {
+            super::shared_graph::refresh(o)?;
+            let p = o.borrow();
+            let n = p
+                .get("length")
+                .map(Value::number)
+                .transpose()?
+                .unwrap_or(0.0) as usize;
+            Ok((0..n)
+                .filter_map(|i| match p.get(&i.to_string()) {
+                    Some(Value::Object(p)) => Some(p.clone()),
+                    _ => None,
+                })
+                .collect())
+        } else {
+            Ok(self.parts.clone())
+        }
+    }
+    pub fn push(field: &Rc<RefCell<Self>>, part: Object) -> Result<(), Fault> {
         let shared = field.borrow().shared.clone();
-        if let Some(o)=&shared {
-            let change=super::shared_graph::Mutation::begin(Some(o),None)?;
-            {let mut p=o.borrow_mut();let n=p.get("length").map(Value::number).transpose()?.unwrap_or(0.0) as usize;p.insert(n.to_string(),Value::Object(part));p.insert("length".into(),Value::integer(n as i64+1));}
+        if let Some(o) = &shared {
+            let change = super::shared_graph::Mutation::begin(Some(o), None)?;
+            {
+                let mut p = o.borrow_mut();
+                let n = p
+                    .get("length")
+                    .map(Value::number)
+                    .transpose()?
+                    .unwrap_or(0.0) as usize;
+                p.insert(n.to_string(), Value::Object(part));
+                p.insert("length".into(), Value::integer(n as i64 + 1));
+            }
             change.finish(Ok(()))
-        }else{field.borrow_mut().parts.push(part);Ok(())}
+        } else {
+            field.borrow_mut().parts.push(part);
+            Ok(())
+        }
     }
 }
 #[derive(Debug)]
 enum Part {
+    Paragraph(u16),
+    Font(Option<u32>),
     Text(String),
     Field(String),
     Optional(Vec<Part>),
@@ -111,7 +192,7 @@ fn template(source: &str, sql_annotation: bool) -> Result<Vec<Part>, Fault> {
         at: &mut usize,
         depth: usize,
         sql_annotation: bool,
-    ) -> Result<Vec<Part>, Fault> {
+    ) -> Result<(Vec<Part>, bool), Fault> {
         if depth > 32 {
             return Err("Form template nesting limit".into());
         }
@@ -120,15 +201,42 @@ fn template(source: &str, sql_annotation: bool) -> Result<Vec<Part>, Fault> {
             let tail = &s[*at..];
             let c = tail.chars().next().unwrap();
             match c {
+                // Internal boundary inserted only into template source at
+                // offsets read from the text field's paragraph table.
+                '\u{fdd1}' => {
+                    *at += c.len_utf8();
+                    let code = s[*at..].get(..8).ok_or("Truncated font attributes")?;
+                    out.push(Part::Font(Some(
+                        u32::from_str_radix(code, 16).map_err(|_| "Invalid font style")?,
+                    )));
+                    *at += 8;
+                }
+                '\u{fdd2}' => {
+                    *at += c.len_utf8();
+                    out.push(Part::Font(None));
+                }
+                '\u{fdd0}' => {
+                    let rest = tail.trim_start_matches('\u{fdd0}');
+                    let code = rest.get(..4).ok_or("Truncated paragraph format")?;
+                    out.push(Part::Paragraph(
+                        u16::from_str_radix(code, 16).map_err(|_| "Invalid paragraph format")?,
+                    ));
+                    *at += tail.len() - rest.len() + 4;
+                }
                 '>' => {
                     *at += 1;
-                    if depth > 0 {
-                        break;
-                    }
+                    return Ok((out, true));
                 }
                 '<' => {
                     *at += 1;
-                    out.push(Part::Optional(parts(s, at, depth + 1, sql_annotation)?));
+                    // Optional content rolls back at the closing delimiter.
+                    // A holder boundary can cut through an open group.
+                    let (children, closed) = parts(s, at, depth + 1, sql_annotation)?;
+                    if closed {
+                        out.push(Part::Optional(children));
+                    } else {
+                        out.extend(children);
+                    }
                 }
                 '%' => out.push(Part::Field(field(s, at)?)),
                 '\\' => {
@@ -167,6 +275,7 @@ fn template(source: &str, sql_annotation: bool) -> Result<Vec<Part>, Fault> {
                                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                                 .collect::<String>();
                             *at += name.len();
+                            let after_name = *at;
                             whitespace(s, at);
                             let sort = if s[*at..].starts_with("\\sort") {
                                 *at += 5;
@@ -176,8 +285,27 @@ fn template(source: &str, sql_annotation: bool) -> Result<Vec<Part>, Fault> {
                                         .map_err(|_| "listscript sort invalid")?,
                                 )
                             } else {
+                                *at = after_name;
                                 None
                             };
+                            let rest = s[*at..].trim_start_matches([' ', '\t']);
+                            if let Some(next) = rest
+                                .strip_prefix("\r\n")
+                                .or_else(|| rest.strip_prefix(['\n', '\r']))
+                            {
+                                let blank = next.trim_start_matches([' ', '\t']);
+                                let next = if next.len() != blank.len() {
+                                    blank
+                                        .strip_prefix("\r\n")
+                                        .or_else(|| blank.strip_prefix(['\n', '\r']))
+                                        .unwrap_or(next)
+                                } else {
+                                    next
+                                };
+                                *at = s.len() - next.len();
+                            } else if s[*at..].starts_with([' ', '\t']) {
+                                *at += 1;
+                            }
                             out.push(Part::ScriptList(name, sort));
                         }
                         "listauto" => {
@@ -206,7 +334,12 @@ fn template(source: &str, sql_annotation: bool) -> Result<Vec<Part>, Fault> {
                 _ => {
                     let text = tail
                         .chars()
-                        .take_while(|c| !matches!(c, '<' | '>' | '%' | '\\'))
+                        .take_while(|c| {
+                            !matches!(
+                                c,
+                                '<' | '>' | '%' | '\\' | '\u{fdd0}' | '\u{fdd1}' | '\u{fdd2}'
+                            )
+                        })
                         .collect::<String>();
                     *at += text.len();
                     out.push(Part::Text(text));
@@ -216,9 +349,17 @@ fn template(source: &str, sql_annotation: bool) -> Result<Vec<Part>, Fault> {
                 return Err("Form template item limit".into());
             }
         }
-        Ok(out)
+        Ok((out, false))
     }
-    parts(source, &mut 0, 0, sql_annotation)
+    parts(source, &mut 0, 0, sql_annotation).map(|(items, _)| items)
+}
+fn needs_script(parts: &[Part]) -> bool {
+    parts.iter().any(|p| match p {
+        Part::Field(key) => key.parse::<u16>().is_err(),
+        Part::ScriptList(..) => true,
+        Part::Optional(items) => needs_script(items),
+        _ => false,
+    })
 }
 fn object(values: impl IntoIterator<Item = (String, Value)>) -> Value {
     Value::Object(Rc::new(RefCell::new(values.into_iter().collect())))
@@ -251,20 +392,43 @@ impl Runtime<'_> {
             "node" => &["createRange", "nodeByLocation"],
             "NodeLocationInAncestorContainer" => &["toString"],
             "listAttribute" => &["list"],
-            "range" => &["selectNode"],
+            "range" => &[
+                "selectNode",
+                "setStartBefore",
+                "setEndAfter",
+                "setStart",
+                "setEnd",
+            ],
+            "Abstract" => &["IsBullet"],
             "situations" => &["add", "pushElement", "addAttribute"],
             "KodeksTextSections" => &["searchForSectionByElement"],
             "attributes" => &["getNamedItem"],
             _ => return Err("Unknown format object".into()),
         };
-        let mut fields = HashMap::from([("\0kind".into(), Value::String(kind.into()))]);
+        if kind == "NodeLocationInAncestorContainer" {
+            return format_dom::location(&values);
+        }
+        let name = match kind {
+            "KodeksFormatHTMLWriter" | "KodeksFormatRTFWriter" => "DocumentHnadler",
+            "node" => "Node",
+            "attributes" => "AttributesList",
+            "range" => "Range",
+            _ => kind,
+        };
+        let mut fields = HashMap::from([
+            ("\0kind".into(), Value::String(kind.into())),
+            ("\0typename".into(), Value::String(name.into())),
+        ]);
         if kind == "KodeksFormatRTFWriter" {
             if !matches!(values.as_slice(), [Value::HttpOutput]) {
                 return Err("RTF writer requires HTTP Output()".into());
             }
             fields.insert(
                 "documentArea".into(),
-                object([("propertiesWords".into(), Value::String(String::new().into()))]),
+                object([(
+                    "propertiesWords".into(),
+                    Value::String(String::new().into()),
+                )]),
             );
             let styles = super::report_rtf::styles();
             *self.rtf_styles.borrow_mut() = Some(styles.clone());
@@ -316,20 +480,16 @@ impl Runtime<'_> {
             "toString" if kind == "NodeLocationInAncestorContainer" => {
                 Ok(o.borrow().get("\0field").cloned().unwrap_or(Value::Null))
             }
-            "nodeByLocation" if kind == "node" => {
-                let location = values.first().ok_or("List location missing")?;
-                let location = match location {
-                    Value::Object(location) => location.borrow().get("\0field").cloned().unwrap_or(Value::Null).text(),
-                    other => other.text(),
-                };
-                let index = location.strip_prefix("cai1-").and_then(|v| v.parse::<usize>().ok())
-                    .ok_or("Unsupported form list location")?;
-                let field = o.borrow().get("\0field").cloned().ok_or("node field missing")?;
-                let list = self.form_embedded_list(&field, index)?;
-                self.format_object("node", vec![list])
-            }
+            "abstract" if kind == "form" => self.form_abstract(&o),
+            "IsBullet" if kind == "Abstract" => Ok(Value::Bool(true)),
+            "nodeByLocation" if kind == "node" => format_dom::lookup_node(&o, values.first()),
             "list" if kind == "listAttribute" => {
-                o.borrow().get("\0field").cloned().ok_or_else(|| "List attribute missing".into())
+                let value = o
+                    .borrow()
+                    .get("\0field")
+                    .cloned()
+                    .ok_or("List attribute missing")?;
+                self.copy_form_list(value)
             }
             "searchForSectionByElement" if kind == "KodeksTextSections" => {
                 if values.len() != 1 {
@@ -351,7 +511,17 @@ impl Runtime<'_> {
                 if values[0].text() == "list" && matches!(field, Value::List(_)) {
                     return self.format_object("listAttribute", vec![field]);
                 }
-                if values[0].text() != "context-count" { return Ok(Value::Null); }
+                if values[0].text() != "context-count" {
+                    if let Some(item) = format_dom::named_attribute(&o, &values[0].text()) {
+                        return Ok(item);
+                    }
+                }
+                if values[0].text() != "context-count" {
+                    return Ok(Value::Null);
+                }
+                if !matches!(&field, Value::StoredField(_) | Value::RichField(_)) {
+                    return Ok(Value::Null);
+                }
                 let count = self.rich_html(&field)?.matches("<A NAME=\"C").count();
                 Ok(object([("value".into(), Value::numeric(count as f64))]))
             }
@@ -367,6 +537,9 @@ impl Runtime<'_> {
                 if values.len() != 1 {
                     return Err("format parse expects field".into());
                 }
+                if matches!(&values[0], Value::Null) {
+                    return Err(Fault::api(7002, ""));
+                }
                 let handler = o.borrow().get("\0setHandler").cloned();
                 // Preserve the node-returning form without an explicit handler.
                 if let Some(Value::Object(writer)) = handler {
@@ -374,7 +547,8 @@ impl Runtime<'_> {
                         == Some("KodeksFormatRTFWriter")
                     {
                         if matches!(&values[0], Value::RichField(_)) {
-                            self.binary_output = Some(super::report_rtf::render(&values[0], &writer)?);
+                            self.binary_output =
+                                Some(super::report_rtf::render(&values[0], &writer)?);
                             self.output.clear();
                             return self.format_object("node", values);
                         }
@@ -396,57 +570,37 @@ impl Runtime<'_> {
                         self.output.clear();
                         return self.format_object("node", values);
                     }
-                    let html = self.rich_html_with_writer(&values[0], Some(&writer))?;
-                    let target = writer.borrow().get("\0field").cloned();
-                    if let Some(stream) = target {
-                        let print = self.member_for_call(stream.clone(), "Print".into())?;
-                        self.call_host(
-                            print,
-                            vec![Value::String(html.into())],
-                            Some(stream),
-                            "Print".into(),
-                        )?;
-                    } else {
-                        self.write(&html)?;
-                    }
+                    let node = self.form_root(&values[0])?;
+                    self.emit_form(&node, &writer, None, None)?;
+                    return Ok(node);
                 }
-                self.format_object("node", values)
+                self.form_root(&values[0])
             }
-            "createRange" => {
-                let field = o
-                    .borrow()
-                    .get("\0field")
-                    .cloned()
-                    .ok_or("node field missing")?;
-                self.format_object("range", vec![field])
+            "createRange" if kind == "node" => {
+                let range = self.format_object("range", vec![Value::Object(o)])?;
+                Ok(range)
             }
-            "selectNode" => {
-                let Some(Value::Object(node)) = values.first() else {
-                    return Err("selectNode expects node".into());
-                };
-                let field = node
-                    .borrow()
-                    .get("\0field")
-                    .cloned()
-                    .ok_or("node field missing")?;
-                o.borrow_mut().insert("\0field".into(), field);
-                Ok(Value::Null)
+            "selectNode" | "setStartBefore" | "setEndAfter" | "setStart" | "setEnd"
+                if kind == "range" =>
+            {
+                format_dom::adjust_range(&o, name, &values)
             }
             "parse" if kind == "KodeksDOMParser" => {
                 let Some(Value::Object(range)) = values.first() else {
                     return Err("DOM parse expects range".into());
                 };
-                let field = range
+                let root = range
                     .borrow()
                     .get("\0field")
                     .cloned()
-                    .ok_or("range field missing")?;
-                let writer = match o.borrow().get("\0setHandler") {
-                    Some(Value::Object(writer)) => Some(writer.clone()),
-                    _ => None,
-                };
-                let html = self.rich_html_with_writer(&field, writer.as_ref())?;
-                self.write(&html)?;
+                    .ok_or("range root missing")?;
+                let handler = o.borrow().get("\0setHandler").cloned();
+                if let Some(Value::Object(writer)) = handler {
+                    self.emit_form(&root, &writer, Some(&o), Some(range))?;
+                } else {
+                    let html = self.form_plain(&root)?;
+                    self.write(&html)?;
+                }
                 Ok(Value::Null)
             }
             "add" | "pushElement" | "addAttribute" => {
@@ -469,17 +623,20 @@ impl Runtime<'_> {
             _ => Err(format!("{kind}.{name} is not implemented").into()),
         }
     }
-    pub(super) fn make_form(&mut self, args: Vec<Value>) -> Result<Value, Fault> {
-        self.try_make_form(args)?
-            .ok_or_else(|| "FormDoc: default form missing".into())
+    pub(super) fn make_form(&mut self, name: &str, args: Vec<Value>) -> Result<Value, Fault> {
+        let form = self
+            .try_make_form(args)?
+            .ok_or("FormDoc: default form missing")?;
+        form.borrow_mut()
+            .insert("\0typename".into(), Value::String(name.into()));
+        Ok(Value::Object(form))
     }
-    fn try_make_form(&mut self, args: Vec<Value>) -> Result<Option<Value>, Fault> {
+    fn try_make_form(&mut self, args: Vec<Value>) -> Result<Option<Object>, Fault> {
         let Some(Value::Document(oid, scope, props)) = args.first().cloned() else {
             return Err("FormDoc expects a document".into());
         };
-        self.document_vars.borrow_mut().insert((scope, oid), props.clone());
         let form_started = std::time::Instant::now();
-        let record = self.read_document(oid, scope)?;
+        let record = self.handle_record(oid, scope, &props)?;
         let mut selected = None;
         if let Some(Value::Document(id, _, _)) = args.get(2) {
             selected = Some(*id);
@@ -488,7 +645,11 @@ impl Runtime<'_> {
             // like Attr(1100). A dangling link does not disable the area form.
             // Only an absent target is skipped; I/O and decoding errors remain
             // errors, and an explicitly requested form is still mandatory.
-            for field in record.fields.iter().filter(|f| f.id == 1100 && f.wire_type == 5) {
+            for field in record
+                .fields
+                .iter()
+                .filter(|f| f.id == 1100 && f.wire_type == 5)
+            {
                 if let crate::db::fields::Value::Integer(id) = field.value {
                     match self.read_document(id, scope) {
                         Ok(_) => {
@@ -537,7 +698,102 @@ impl Runtime<'_> {
             }
             live[0]
         };
-        let form_selected = std::time::Instant::now();
+        if self.profile_functions {
+            let elapsed = form_started.elapsed().as_micros();
+            let entry = self
+                .function_times
+                .entry("[FormDoc select]".into())
+                .or_default();
+            entry.0 += 1;
+            entry.1 += elapsed;
+            entry.2 += elapsed;
+        }
+        let doc = Value::Document(oid, scope, props);
+        let form = Rc::new(RefCell::new(HashMap::from([
+            ("\0kind".into(), Value::String("form".into())),
+            ("\0definition".into(), Value::integer(i64::from(form_oid))),
+            ("\0owner".into(), doc.clone()),
+            ("doc".into(), doc),
+            ("abstract".into(), Value::Native("format.abstract".into())),
+            ("reserved".into(), object([])),
+        ])));
+        // Tabs, the form's own methods and the document can reference each
+        // other. Use the same reachability traversal as document closures.
+        self.track_document_properties(&form);
+        Ok(Some(form))
+    }
+    fn target(form: &Object) -> Result<(u32, u32, Object, u32), Fault> {
+        let fields = form.borrow();
+        let Some(Value::Document(oid, scope, props)) = fields.get("\0owner") else {
+            return Err(Fault::api(7002, ""));
+        };
+        let id = fields
+            .get("\0definition")
+            .ok_or("Form definition missing")?
+            .number()? as u32;
+        Ok((*oid, *scope, props.clone(), id))
+    }
+    pub(super) fn read_member(&mut self, base: Value, key: String) -> Result<Value, Fault> {
+        if key == "holder" {
+            if let Value::Object(form) = &base {
+                let init = {
+                    let fields = form.borrow();
+                    fields.contains_key("\0definition")
+                        && fields.contains_key("\0owner")
+                        && !fields.contains_key("holder")
+                        && !fields.contains_key("\0loading")
+                };
+                if init {
+                    form.borrow_mut()
+                        .insert("\0loading".into(), Value::Bool(true));
+                    let result = self.load_holder(form);
+                    form.borrow_mut().remove("\0loading");
+                    result?;
+                }
+            }
+        }
+        self.member(base, key)
+    }
+    fn form_program(
+        &mut self,
+        form: &Object,
+        definition: &crate::db::fields::Record,
+        form_oid: u32,
+    ) -> Result<(), Fault> {
+        if form.borrow().contains_key("\0form_script") {
+            return Ok(());
+        }
+        if self.include_depth >= 32 {
+            return Err("Form script recursion limit".into());
+        }
+        let program = self.record_program(definition, 7, &format!("FormDoc({form_oid})"))?;
+        {
+            let mut fields = form.borrow_mut();
+            fields.insert("\0form_script".into(), Value::Bool(true));
+            fields.insert("_is_html".into(), Value::Bool(false));
+        }
+        if let Some(program) = program {
+            self.include_depth += 1;
+            let target = form.borrow()["\0owner"].clone();
+            form.borrow_mut().insert("this".into(), target);
+            let globals = self.scopes[0].clone();
+            let old = std::mem::replace(&mut self.scopes, vec![globals, form.clone()]);
+            let old_with = std::mem::take(&mut self.with_objects);
+            let result = self.list(&program);
+            self.scopes = old;
+            self.with_objects = old_with;
+            self.include_depth -= 1;
+            form.borrow_mut().remove("this");
+            if result.is_err() {
+                form.borrow_mut().remove("\0form_script");
+            }
+            result?;
+        }
+        Ok(())
+    }
+    fn load_holder(&mut self, form: &Object) -> Result<(), Fault> {
+        let (oid, scope, props, form_oid) = Self::target(form)?;
+        let form_started = std::time::Instant::now();
         let definition = self.read_document(form_oid, scope)?;
         let form_loaded = std::time::Instant::now();
         let structure = definition
@@ -545,17 +801,9 @@ impl Runtime<'_> {
             .iter()
             .find(|f| f.id == 4 && f.wire_type == 4)
             .ok_or("FormDoc structure missing")?;
+        let boundaries = format_dom::paragraph_offsets(structure)?;
         let structure = crate::db::decode(crate::document::bytes(structure)?);
-        if let Some(script) = definition
-            .fields
-            .iter()
-            .find(|f| f.id == 7 && f.wire_type == 4)
-        {
-            self.execute_code(
-                &crate::db::decode(crate::document::bytes(script)?),
-                Some(Value::Document(oid, scope, props.clone())),
-            )?;
-        }
+        self.form_program(form, &definition, form_oid)?;
         let form_executed = std::time::Instant::now();
         static HOLDERS: OnceLock<regex::Regex> = OnceLock::new();
         let pattern = HOLDERS.get_or_init(|| {
@@ -563,6 +811,8 @@ impl Runtime<'_> {
         });
         let matches = pattern.captures_iter(&structure).collect::<Vec<_>>();
         let mut tabs = Vec::new();
+        let mut auto_attr = 0xf000u16;
+        let mut script_attr = 0xf400u16;
         for (i, c) in matches.iter().enumerate() {
             let kind = &c[1];
             if matches!(kind, "script" | "form") {
@@ -575,7 +825,9 @@ impl Runtime<'_> {
                 .unwrap_or(structure.len());
             let section =
                 structure[start..end].trim_matches(|c| matches!(c, '\r' | '\n' | '<' | '>' | ' '));
-            let (line, body) = section.split_once('\n').unwrap_or((section, ""));
+            let (line, _body) = section.split_once('\n').unwrap_or((section, ""));
+            let mut paragraph_format = 0;
+            let mut newline = false;
             let (attr, name, source) = if kind == "text" {
                 let (number, name) = line
                     .trim()
@@ -596,18 +848,43 @@ impl Runtime<'_> {
                 if function.is_empty() {
                     return Err("scripttext requires function".into());
                 }
-                (
-                    32768 + tabs.len() as u16,
-                    name.trim().to_string(),
-                    function.to_string(),
-                )
+                let attr = script_attr;
+                script_attr = script_attr
+                    .checked_add(1)
+                    .ok_or("Too many scripts in form")?;
+                (attr, name.trim().to_string(), function.to_string())
             } else {
-                let split = line.find(['%', '\\', '<']).unwrap_or(line.len());
-                (
-                    32768 + tabs.len() as u16,
-                    line[..split].trim().to_string(),
-                    format!("{}\n{body}", &line[split..]),
-                )
+                let attr = auto_attr;
+                auto_attr = auto_attr
+                    .checked_add(1)
+                    .ok_or("Too many text fields in form")?;
+                let raw = &structure[start..end];
+                let split = raw
+                    .find(['%', '\\', '<', '\n', '\r', '\0'])
+                    .unwrap_or(raw.len());
+                let name = raw[..split].trim_end();
+                // One delimiter belongs to the holder declaration. Extra
+                // spaces and line breaks are part of the first paragraph.
+                let mut body_start = start + name.len();
+                if let Some(delimiter) = structure[body_start..end]
+                    .chars()
+                    .next()
+                    .filter(|c| c.is_whitespace())
+                {
+                    newline = matches!(delimiter, '\r' | '\n');
+                    body_start += delimiter.len_utf8();
+                    if delimiter == '\r' && structure[body_start..end].starts_with('\n') {
+                        body_start += 1;
+                    }
+                }
+                let mut body_end = end;
+                if structure[body_start..end].ends_with('<') {
+                    body_end -= 1;
+                }
+                let (fmt, source) =
+                    format_dom::marked_template(&structure, &boundaries, body_start, body_end)?;
+                paragraph_format = fmt;
+                (attr, name.to_string(), source)
             };
             let tab = Rc::new(Tab {
                 oid,
@@ -616,19 +893,16 @@ impl Runtime<'_> {
                 kind: kind.into(),
                 name,
                 source,
+                format: paragraph_format,
+                newline,
+                form: form.clone(),
+                field: RefCell::new(None),
             });
-            self.form_tabs
-                .borrow_mut()
-                .insert((scope, oid, attr), tab.clone());
             tabs.push(Value::FormTab(tab));
         }
         if self.profile_functions {
             for (name, elapsed) in [
-                (
-                    "[FormDoc select]",
-                    form_selected.duration_since(form_started),
-                ),
-                ("[FormDoc load]", form_loaded.duration_since(form_selected)),
+                ("[FormDoc load]", form_loaded.duration_since(form_started)),
                 (
                     "[FormDoc execute]",
                     form_executed.duration_since(form_loaded),
@@ -654,48 +928,66 @@ impl Runtime<'_> {
             entry.1 += elapsed;
             entry.2 += elapsed;
         }
-        Ok(Some(object([
-            ("doc".into(), Value::Document(oid, scope, props.clone())),
-            (
-                "abstract".into(),
-                Value::DocumentMethod(oid, scope, "\0abstract".into(), props.clone()),
-            ),
-            ("\0definition".into(), Value::numeric(form_oid as f64)),
-            ("holder".into(), array(tabs)),
-            ("reserved".into(), object([])),
-            ("\0type".into(), Value::String("HashFormDoc".into())),
-        ])))
+        for value in &tabs {
+            if let Value::FormTab(tab) = value {
+                if tab.kind != "text" {
+                    props
+                        .borrow_mut()
+                        .insert(format!("\0holder:{}", tab.attr), value.clone());
+                }
+            }
+        }
+        let holder = array(tabs);
+        if let Value::Array(o) = &holder {
+            o.borrow_mut().insert("\0holder".into(), Value::Bool(true));
+        }
+        form.borrow_mut().insert("holder".into(), holder);
+        Ok(())
     }
-    pub(super) fn doc_object(&self, oid: u32, scope: u32) -> Object {
-        self.document_vars
-            .borrow_mut()
-            .entry((scope, oid))
-            .or_insert_with(|| Rc::new(RefCell::new(HashMap::new())))
-            .clone()
-    }
-    pub(super) fn form_function(
+    fn form_function(
         &mut self,
-        oid: u32,
-        scope: u32,
+        form: &Object,
         name: &str,
         args: Vec<Value>,
     ) -> Result<Value, Fault> {
-        let object = self.doc_object(oid, scope);
-        let function = object
-            .borrow()
-            .get(name)
-            .cloned()
-            .unwrap_or(self.get(name)?);
+        let (oid, scope, object, _) = Self::target(form)?;
+        let function = match form.borrow().get(name).cloned() {
+            Some(value) => value,
+            None => self.get(name)?,
+        };
         let Value::Function(f) = function else {
             return Err(format!("Form function {name} unavailable").into());
         };
-        for env in f.env.iter() {
-            if env.borrow().contains_key("_is_html") {
-                env.borrow_mut()
-                    .insert("_is_html".into(), Value::Bool(false));
-            }
+        // Library substitutions can be defined outside the form. Give only
+        // this invocation a place to set the HTML flag. It must neither leak
+        // to the request nor let a previous call mark plain data as markup.
+        form.borrow_mut()
+            .insert("_is_html".into(), Value::Bool(false));
+        let mut target = f;
+        let mut flag = None;
+        if !target.env.iter().any(|env| Rc::ptr_eq(env, form)) {
+            let mut local = (*target).clone();
+            let mut env = (*local.env).clone();
+            let flags = Rc::new(RefCell::new(HashMap::from([(
+                "_is_html".into(),
+                Value::Bool(false),
+            )])));
+            env.push(flags.clone());
+            flag = Some(flags);
+            local.env = Rc::new(env);
+            target = Rc::new(local);
         }
-        let result = self.invoke(f, args, Some(Value::Document(oid, scope, object)), name.into());
+        let result = self.invoke(
+            target,
+            args,
+            Some(Value::Document(oid, scope, object)),
+            name.into(),
+        );
+        if let Some(flags) = flag {
+            let is_html = flags.borrow().get("_is_html").is_some_and(Value::truth);
+            form.borrow_mut()
+                .insert("_is_html".into(), Value::Bool(is_html));
+        }
         if std::env::var_os("KODEKS_TRACE").is_some_and(|v| v == "1") {
             if let Err(e) = &result {
                 eprintln!("Form function {name} document {oid}: {e:?}");
@@ -715,47 +1007,37 @@ impl Runtime<'_> {
                 ],
             );
         }
-        let key = (tab.scope, tab.oid, tab.attr);
-        if let Some(v) = self.form_fields.borrow().get(&key) {
+        if let Some(v) = tab.field.borrow().as_ref() {
             return Ok(v.clone());
         }
-        let field = Rc::new(RefCell::new(RichText::default()));
+        let field = Rc::new(RefCell::new(RichText {
+            attr: tab.attr,
+            ..Default::default()
+        }));
         if tab.kind == "scripttext" {
             self.form_function(
-                tab.oid,
-                tab.scope,
+                &tab.form,
                 &tab.source,
                 vec![Value::RichField(field.clone())],
             )?;
         } else {
-            // Keep embedded lists as lists until HTML conversion. Flattening
-            // them here loses the writer's page size, ordering and navigation.
-            let mut lists = Some(Vec::new());
-            let html = self.render_parts(
-                tab.oid, tab.scope, &template(&tab.source, false)?, 0, None, &mut lists,
-            )?.0;
-            let mut rest = html.as_str();
-            for (index, list) in lists.unwrap().into_iter().enumerate() {
-                let marker = format!("<!--codex-form-list:{index}-->");
-                let (before, after) = rest.split_once(&marker).ok_or("Form list marker missing")?;
-                RichText::push(&field, Rc::new(RefCell::new(HashMap::from([
-                    ("\0html".into(), Value::String(before.into())),
-                ]))))?;
-                RichText::push(&field, Rc::new(RefCell::new(HashMap::from([
-                    ("List".into(), list),
-                ]))))?;
-                rest = after;
-            }
-            RichText::push(&field, Rc::new(RefCell::new(HashMap::from([
-                ("\0html".into(), Value::String(rest.into())),
-            ]))))?;
+            let (rendered, _) = self.render_parts(
+                &tab.form,
+                tab.oid,
+                tab.scope,
+                &template(&tab.source, false)?,
+                0,
+                None,
+            )?;
+            rendered.install(&field, tab.format, tab.newline)?;
         }
         let value = Value::RichField(field);
-        self.form_fields.borrow_mut().insert(key, value.clone());
+        *tab.field.borrow_mut() = Some(value.clone());
         Ok(value)
     }
     pub(super) fn rich_html(&mut self, field: &Value) -> Result<String, Fault> {
-        self.rich_html_with_writer(field, None)
+        let node = self.form_root(field)?;
+        self.form_plain(&node)
     }
     pub(super) fn form_field_is_empty(&mut self, field: &Value) -> Result<bool, Fault> {
         if let Value::RichField(text) = field {
@@ -771,87 +1053,34 @@ impl Runtime<'_> {
         }
         Ok(is_empty_html(&self.rich_html(field)?))
     }
-    fn rich_html_with_writer(&mut self, field: &Value, writer: Option<&Object>) -> Result<String, Fault> {
-        match field {
-            Value::RichField(text) => {
-                let parts = text.borrow().parts()?;
-                let mut out = String::new();
-                let mut list_index = 0;
-                for part in parts {
-                    let m = part.borrow().clone();
-                    if let Some(Value::String(html)) = m.get("\0html") {
-                        out.push_str(&html.borrow());
-                    } else if let Some(Value::List(list)) = m.get("List") {
-                        out.push_str(&self.form_list_html_at(&list.borrow(), writer, list_index)?);
-                        list_index += 1;
-                    } else if let Some(text @ (Value::TextStream(_) | Value::RichStream(_) | Value::ReadStream(_))) =
-                        m.get("Text")
-                    {
-                        let value = super::report_cells::formatted_text(
-                            &super::report_document::text_value(text)?,
-                            m.get("\0font_ranges"),
-                        )?;
-                        let tag = match m.get("Format").and_then(|v| v.number().ok()).unwrap_or(0.0)
-                            as u32
-                        {
-                            0x4002 => "H3",
-                            0x4000 => "B",
-                            _ => "P",
-                        };
-                        out.push_str(&format!("<{tag}>{value}</{tag}>"));
-                    }
-                }
-                if let Some((_, pattern)) =
-                    self.rich_context_marks.get(&(Rc::as_ptr(text) as usize))
-                {
-                    return Ok(super::context_mark::highlight(&out, pattern)?.0);
-                }
-                Ok(out)
-            }
-            Value::StoredField(f) => {
-                let bytes = crate::document::bytes(f.data())?;
-                if crate::document::has_rtf_header(bytes) {
-                    return Err("Literal RTF requires a renderer".into());
-                }
-                let html = crate::rich_text::html(f.data(), |i| {
-                    format!(
-                        "{}?_picture&nd={}&f={}&p={i}",
-                        self.path.trim_end_matches('/'),
-                        f.oid,
-                        f.data().id
-                    )
-                })?;
-                if let Some(pattern) = self.context_marks.get(&(f.scope, f.oid, f.index)) {
-                    return Ok(super::context_mark::highlight(&html, pattern)?.0);
-                }
-                Ok(html)
-            }
-            Value::Null => Ok(String::new()),
-            _ => Err("Expected a text field".into()),
+    fn form_abstract(&mut self, form: &Object) -> Result<Value, Fault> {
+        let (oid, scope, props, definition) = Self::target(form)?;
+        let (rendered, format) =
+            self.annotation_parts(oid, scope, Some((props, definition)), true)?;
+        let text = rendered.plain_html();
+        let (title, tail) = text.split_once("<BR>").unwrap_or((&text, ""));
+        let mut parts = Rendered::default();
+        if !title.is_empty() {
+            parts.push(Piece::Link(oid, title.into()));
         }
-    }
-    pub(super) fn annotation_html(&mut self, oid: u32, scope: u32) -> Result<String, Fault> {
-        self.annotation_html_options(oid, scope, true)
-    }
-    pub(super) fn abstract_html(&mut self, oid: u32, scope: u32) -> Result<String, Fault> {
-        let html = self.annotation_html_options(oid, scope, true)?;
-        // FormDoc.abstract is a formatted field, not the clickable SQL/list
-        // annotation. Native HTMLWriter emits linked field titles as text.
-        static LINKS: OnceLock<regex::Regex> = OnceLock::new();
-        Ok(LINKS
-            .get_or_init(|| regex::Regex::new(r"(?is)</?a\b[^>]*>").unwrap())
-            .replace_all(&html, "")
-            .into_owned())
+        if !tail.is_empty() {
+            parts.push(Piece::Html(format!("<BR>{tail}")));
+        }
+        let field = Rc::new(RefCell::new(RichText::default()));
+        parts.install(&field, format, false)?;
+        self.format_object("Abstract", vec![Value::RichField(field)])
     }
     pub(super) fn sql_annotation_html(&mut self, oid: u32, scope: u32) -> Result<String, Fault> {
-        self.annotation_html_options(oid, scope, false)
+        self.annotation_parts(oid, scope, None, false)
+            .map(|(r, _)| r.annotation(self.path.trim_end_matches('/')))
     }
-    fn annotation_html_options(
+    fn annotation_parts(
         &mut self,
         oid: u32,
         scope: u32,
+        definition: Option<(Object, u32)>,
         omit_empty: bool,
-    ) -> Result<String, Fault> {
+    ) -> Result<(Rendered, u16), Fault> {
         if self.include_depth >= 24 {
             return Err("List annotation nesting limit".into());
         }
@@ -862,83 +1091,54 @@ impl Runtime<'_> {
         } else {
             0
         };
-        // Nested ANNOTATION must not overwrite the enclosing form function's
-        // output mode (showLetters calls annotation functions through SQL).
-        let html_modes = self
-            .scopes
-            .iter()
-            .filter_map(|env| {
-                let value = env.borrow().get("_is_html").cloned()?;
-                Some((env.clone(), value))
-            })
-            .collect::<Vec<_>>();
+        // An abstract uses its own program. It must not initialize the holder,
+        // modify another form's visibility or retain per-row function cycles.
         let result = (|| {
-            let Some(form) = self.try_make_form(vec![self.document(oid, scope)])? else {
-                let r = self.read_document(oid, scope)?;
-                return Ok(r
-                    .string(1)
-                    .map(crate::db::decode)
-                    .map(|name| crate::monitor::escape(&name))
-                    .unwrap_or_default());
+            let (owner, id) = if let Some((props, id)) = definition {
+                (Value::Document(oid, scope, props), Some(id))
+            } else {
+                (self.document(oid, scope), None)
             };
-            let definition = self.member(form, "\0definition".into())?.number()? as u32;
-            let record = self.read_document(definition, scope)?;
-            if let Some(f) = record.fields.iter().find(|f| f.id == 5 && f.wire_type == 4) {
-                let source = crate::db::decode(crate::document::bytes(f)?);
-                return self
-                    .render_parts(oid, scope, &template(&source, !omit_empty)?, 0, None, &mut None)
-                    .map(|p| p.0);
+            let mut args = vec![owner];
+            if let Some(id) = id {
+                args.push(Value::Null);
+                args.push(self.document(id, scope));
             }
-            Ok(String::new())
+            let Some(form) = self.try_make_form(args)? else {
+                let r = self.read_document(oid, scope)?;
+                let title = r.string(1).map(crate::db::decode).unwrap_or_default();
+                return Ok((Rendered::html(crate::monitor::escape(&title)), 0));
+            };
+            let (_, _, _, id) = Self::target(&form)?;
+            let record = self.read_document(id, scope)?;
+            let Some(f) = record.fields.iter().find(|f| f.id == 5 && f.wire_type == 4) else {
+                return Ok((Rendered::default(), 0));
+            };
+            let source = crate::db::decode(crate::document::bytes(f)?);
+            let (format, source) = if omit_empty {
+                format_dom::marked_template(
+                    &source,
+                    &format_dom::paragraph_offsets(f)?,
+                    0,
+                    source.len(),
+                )?
+            } else {
+                (0, source)
+            };
+            let parts = template(&source, !omit_empty)?;
+            let output = (|| {
+                if needs_script(&parts) {
+                    self.form_program(&form, &record, id)?;
+                }
+                let (r, _) = self.render_parts(&form, oid, scope, &parts, 0, None)?;
+                Ok((r, format))
+            })();
+            form.borrow_mut().clear();
+            output
         })();
-        for (env, value) in html_modes {
-            env.borrow_mut().insert("_is_html".into(), value);
-        }
         self.form_annotation_depth = outer_annotation_depth;
         self.include_depth -= 1;
         result
-    }
-    pub(super) fn list_html(&mut self, list: &super::record_list::RecordList) -> Result<String, Fault> {
-        let ids = self.list_ids(list)?;
-        if ids.is_empty() {
-            return Ok(String::new());
-        }
-        let count = ids.len();
-        let noun = if (11..=14).contains(&(count % 100)) {
-            "объектов"
-        } else {
-            match count % 10 {
-                1 => "объект",
-                2..=4 => "объекта",
-                _ => "объектов",
-            }
-        };
-        let mut out = format!("<B>{count} {noun}</B><UL>");
-        for oid in ids {
-            let annotation = self.annotation_html(oid, list.scope)?;
-            let record = self.read_document(oid, list.scope)?;
-            let title = record
-                .string(1)
-                .map(crate::db::decode)
-                .unwrap_or_else(|| oid.to_string());
-            static LINKS: OnceLock<regex::Regex> = OnceLock::new();
-            let no_links = LINKS
-                .get_or_init(|| regex::Regex::new(r"(?is)</?a\b[^>]*>").unwrap())
-                .replace_all(&annotation, "")
-                .into_owned();
-            let (heading, body) = if no_links.trim().is_empty() {
-                (crate::monitor::escape(&title), String::new())
-            } else {
-                let (head, body) = no_links.split_once("<BR>").unwrap_or((&no_links, ""));
-                (head.to_owned(), body.to_owned())
-            };
-            out.push_str(&format!(
-                "<LI><A HREF=\"{}?d&amp;nd={oid}\" TARGET=\"_top\">{heading}</A><BR>{body}</LI>",
-                crate::monitor::escape(self.path.trim_end_matches('/')),
-            ));
-        }
-        out.push_str("</UL>");
-        Ok(out)
     }
     fn field_html_at(
         &self,
@@ -946,11 +1146,12 @@ impl Runtime<'_> {
         scope: u32,
         attr: u16,
         occurrence: Option<usize>,
-    ) -> Result<(String, bool), Fault> {
+    ) -> Result<(Rendered, bool), Fault> {
         let record = self.read_document(oid, scope)?;
-        let mut result = Vec::new();
+        let mut result = Rendered::default();
+        let mut present = false;
         if attr == 32766 {
-            return Ok((oid.to_string(), true));
+            return Ok((Rendered::html(oid.to_string()), true));
         }
         for (index, f) in record.fields.iter().filter(|f| f.id == attr).enumerate() {
             if occurrence.is_some_and(|n| n != index) {
@@ -958,7 +1159,10 @@ impl Runtime<'_> {
             }
             use crate::db::fields::Value as F;
             let html = match &f.value {
-                F::String(b) => crate::monitor::escape(&crate::db::decode(b)),
+                F::String(b) => {
+                    let text = crate::db::decode(b);
+                    crate::rich_text::fragment(&text).replace('\'', "&#39;")
+                }
                 F::Date(d) => format!(
                     "{:02}.{:02}.{:04}",
                     d[3],
@@ -985,11 +1189,15 @@ impl Runtime<'_> {
                         .string(1)
                         .map(crate::db::decode)
                         .unwrap_or_else(|| link.to_string());
-                    format!(
-                        "<A HREF=\"{}?d&amp;nd={link}\" TARGET=\"_top\">{}</A>",
-                        crate::monitor::escape(self.path.trim_end_matches('/')),
-                        crate::monitor::escape(&title)
-                    )
+                    if present {
+                        result.push(Piece::Html(", ".into()));
+                    }
+                    result.push(Piece::Link(
+                        *link,
+                        crate::rich_text::fragment(&title).replace('\'', "&#39;"),
+                    ));
+                    present = true;
+                    continue;
                 }
                 _ => {
                     return Err(format!(
@@ -1001,44 +1209,47 @@ impl Runtime<'_> {
             };
             // Native cards show present empty fields, annotations omit them.
             if !html.is_empty() || self.form_annotation_depth == 0 {
-                result.push(html);
+                if present {
+                    result.push(Piece::Html(", ".into()));
+                }
+                result.push(Piece::Html(html));
+                present = true;
             }
         }
-        let present = !result.is_empty();
-        Ok((result.join(", "), present))
+        Ok((result, present))
     }
     fn render_parts(
         &mut self,
+        form: &Object,
         oid: u32,
         scope: u32,
         parts: &[Part],
         depth: usize,
         occurrence: Option<usize>,
-        lists: &mut Option<Vec<Value>>,
-    ) -> Result<(String, bool), Fault> {
+    ) -> Result<(Rendered, bool), Fault> {
         if depth > 32 {
             return Err("Form rendering nesting limit".into());
         }
-        let mut out = String::new();
+        let mut out = Rendered::default();
         let mut present = false;
         for (index, part) in parts.iter().enumerate() {
             let (html, has_value) = match part {
-                Part::Text(s) => (crate::rich_text::fragment(s), false),
+                Part::Font(flags) => (Rendered::one(Piece::Font(*flags)), false),
+                Part::Paragraph(format) => (Rendered::one(Piece::Paragraph(*format)), false),
+                Part::Text(s) => (Rendered::html(crate::rich_text::fragment(s)), false),
                 Part::Field(name) => {
                     if let Ok(attr) = name.parse::<u16>() {
                         self.field_html_at(oid, scope, attr, occurrence)?
                     } else {
-                        let lookup = self
-                            .doc_object(oid, scope)
-                            .borrow()
-                            .get(name)
-                            .cloned()
-                            .unwrap_or(self.get(name)?);
+                        let lookup = match form.borrow().get(name).cloned() {
+                            Some(value) => value,
+                            None => self.get(name)?,
+                        };
                         let value = if matches!(lookup, Value::Function(_)) {
                             // Native form substitutions leave a failed script field empty.
                             // A missing case link in FilesToDoc must not hide the card;
                             // execution limits and other runtime faults still propagate.
-                            match self.form_function(oid, scope, name, vec![]) {
+                            match self.form_function(form, name, vec![]) {
                                 Ok(v) => v,
                                 Err(Fault::Script(_)) => Value::Null,
                                 Err(e) => return Err(e),
@@ -1052,20 +1263,16 @@ impl Runtime<'_> {
                             value.text()
                         };
 
-                        let html = match &lookup {
-                            Value::Function(f) => f
-                                .env
-                                .iter()
-                                .rev()
-                                .find_map(|o| o.borrow().get("_is_html").map(Value::truth))
-                                .unwrap_or(false),
-                            _ => false,
-                        };
+                        let html = matches!(lookup, Value::Function(_))
+                            && form.borrow().get("_is_html").is_some_and(Value::truth);
                         (
-                            if html {
-                                text.clone()
+                            if (html
+                                || matches!(value, Value::StoredField(_) | Value::WritableField(_)))
+                                && !text.is_empty()
+                            {
+                                Rendered::one(Piece::Raw(text.clone()))
                             } else {
-                                crate::rich_text::fragment(&text)
+                                Rendered::html(crate::rich_text::fragment(&text))
                             },
                             !text.is_empty(),
                         )
@@ -1073,8 +1280,8 @@ impl Runtime<'_> {
                 }
                 Part::Optional(children) => {
                     let (html, has) =
-                        self.render_parts(oid, scope, children, depth + 1, occurrence, lists)?;
-                    (if has { html } else { String::new() }, has)
+                        self.render_parts(form, oid, scope, children, depth + 1, occurrence)?;
+                    (if has { html } else { Rendered::default() }, has)
                 }
                 Part::List(attr) => {
                     let record = self.read_document(oid, scope)?;
@@ -1101,7 +1308,13 @@ impl Runtime<'_> {
                         query_all: false,
                         ids: super::record_list::ListIds::new(Some(ids)),
                     };
-                    (self.capture_form_list(Value::List(Rc::new(super::super::shared_cell::LocalCell::new(list))), lists)?, has)
+                    (
+                        Rendered::list(
+                            Value::List(Rc::new(super::super::shared_cell::LocalCell::new(list))),
+                            has,
+                        ),
+                        has,
+                    )
                 }
                 Part::AutoList(area_id, attr, sort) => {
                     let ids = {
@@ -1136,10 +1349,16 @@ impl Runtime<'_> {
                         query_all: false,
                         ids: super::record_list::ListIds::new(Some(ids)),
                     };
-                    (self.capture_form_list(Value::List(Rc::new(super::super::shared_cell::LocalCell::new(list))), lists)?, has)
+                    (
+                        Rendered::list(
+                            Value::List(Rc::new(super::super::shared_cell::LocalCell::new(list))),
+                            has,
+                        ),
+                        has,
+                    )
                 }
                 Part::ScriptList(name, sort) => {
-                    let value = self.form_function(oid, scope, name, vec![])?;
+                    let value = self.form_function(form, name, vec![])?;
                     match value {
                         Value::List(l) => {
                             if let Some(attr) = sort {
@@ -1147,10 +1366,10 @@ impl Runtime<'_> {
                                 l.borrow_mut().order = Some(vec![*attr]);
                             }
                             let has = self.list_len(&l.borrow())? != 0;
-                            let html = self.capture_form_list(Value::List(l), lists)?;
+                            let html = Rendered::list(Value::List(l), has);
                             (html, has)
                         }
-                        Value::Null => (String::new(), false),
+                        Value::Null => (Rendered::one(Piece::Break), false),
                         _ => return Err("listscript must return List".into()),
                     }
                 }
@@ -1163,24 +1382,27 @@ impl Runtime<'_> {
                         .count();
                     for n in 0..count {
                         let (html, has) = self.field_html_at(oid, scope, *attr, Some(n))?;
-                        out.push_str(&html);
+                        out.extend(html)?;
                         present |= has;
-                        let (html, has) =
-                            self.render_parts(oid, scope, &parts[index + 1..], depth + 1, Some(n), lists)?;
-                        out.push_str(&html);
+                        let (html, has) = self.render_parts(
+                            form,
+                            oid,
+                            scope,
+                            &parts[index + 1..],
+                            depth + 1,
+                            Some(n),
+                        )?;
+                        out.extend(html)?;
                         present |= has;
                         if n + 1 < count {
-                            out.push_str("<BR>\n");
+                            out.push(Piece::Html("<BR>\n".into()));
                         }
                     }
                     return Ok((out, present));
                 }
             };
-            out.push_str(&html);
+            out.extend(html)?;
             present |= has_value;
-            if out.len() > 4 * 1024 * 1024 {
-                return Err("Form output limit".into());
-            }
         }
         Ok((out, present))
     }

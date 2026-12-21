@@ -81,6 +81,15 @@ pub struct SharedScope {
     pub mounts: Vec<SharedMount>,
 }
 pub type ScopeHandle = std::sync::Arc<std::sync::Mutex<SharedScope>>;
+/// The primary DataBase after the catalog's startup has finished. This
+/// carries mount descriptors, never a cursor, reader or transaction.
+pub struct CatalogMounts {
+    pub root: std::path::PathBuf,
+    pub mounts: Vec<SharedMount>,
+    pub counters: MountCounters,
+    pub next_mount: u32,
+    pub schema: Option<std::sync::Arc<Schema>>,
+}
 /// Shared, immutable SQL membership with demand-driven ordering. Positions
 /// belong to ResultSet handles, so cloned handles can seek independently.
 #[derive(Clone, Debug)]
@@ -106,13 +115,15 @@ impl From<String> for DeleteError {
     }
 }
 pub trait DatabaseHost {
+    fn catalog_mounts(&self) -> Option<CatalogMounts>;
+    fn restore_catalog(&mut self, catalog: &CatalogMounts) -> Result<(), String>;
     fn export_scope(&self, _scope: u32) -> Option<ScopeHandle> { None }
     fn import_scope(&mut self, _scope: &ScopeHandle) -> Result<(), String> {
         Err("Shared DataBase context is not configured".into())
     }
     /// Ordered reverse-reference closure for a read-only deletion preview.
     /// None preserves the stored KS implementation on unsupported hosts.
-    fn deletion_preview(&self, _scope: u32, _oid: u32, _cascade: bool, _all: bool) -> Result<Option<Vec<u32>>, String> {
+    fn reverse_link_closure(&self, _scope: u32, _oid: u32, _cascade: bool, _all: bool) -> Result<Option<Vec<u32>>, String> {
         Ok(None)
     }
     fn kod_target_path(&self, _scope: u32, _volume: u32) -> Result<std::path::PathBuf, String> {
@@ -218,6 +229,10 @@ pub trait DatabaseHost {
         Ok(std::sync::Arc::new(self.schema(scope)?))
     }
     fn read(&self, scope: u32, oid: u32) -> Result<Option<Record>, String>;
+    fn read_versioned(&self, scope: u32, oid: u32) -> Result<Option<(Record, Option<u16>)>, String> {
+        let Some(record) = self.read(scope, oid)? else { return Ok(None); };
+        Ok(Some((record, self.document_revision(scope, oid)?)))
+    }
     /// Optional native DB40 frame including original compressed fields.
     /// Only available for an unchanged version in the caller's current view.
     fn encoded_record(&self, _scope: u32, _oid: u32, _record: &Record)
@@ -251,27 +266,10 @@ pub trait DatabaseHost {
     ) -> Result<crate::db::free_text::ResultData, String> {
         Ok(Default::default())
     }
-    /// Full list cursors retain identities and decode just their current row.
-    /// Callers opt in only for read-only scans that do not require frozen cells.
+    /// A statement captures result positions. Values belong to the document
+    /// at a cursor position, not to the execution of the statement.
     fn select_cursor(&self, scope: u32, sql: &str) -> Result<super::host::QueryData, String> {
-        if super::sql_join::parse(sql)?.is_some() {
-            return self.select(scope, sql);
-        }
-        let q = super::sql::parse(sql)?;
-        if !q.projection.has_fields() {
-            return self.select(scope, sql);
-        }
-        let schema = self.shared_schema(scope)?;
-        let area = schema
-            .area(&q.area)
-            .ok_or_else(|| format!("Unknown SQL area {}", q.area))?;
-        q.fields(area)?;
-        Ok(super::host::QueryData {
-            area: Some(area.id),
-            oids: self.query(scope, sql)?,
-            cells: Vec::new(),
-            fulltext: self.fulltext_result(scope, sql)?,
-        })
+        self.select_data(scope, sql, true)
     }
     /// Projection-only reads may omit stream bodies when no projected field
     /// needs them. The partial record must never escape into Document access.
@@ -285,11 +283,20 @@ pub trait DatabaseHost {
         area: u16,
         fields: &[Option<(u16, u16)>],
     ) -> Result<Vec<super::host::ColumnValues>, String> {
-        use super::host::ColumnValues;
         crate::execution::check()?;
         let record = self
             .read_projection(scope, oid, fields)?
-            .ok_or_else(|| format!("SQL result OID {oid} missing from DataBase({scope})"))?;
+            .ok_or_else(|| super::host::api_error(603, ""))?;
+        self.project_record(oid, area, fields, &record)
+    }
+    fn project_record(
+        &self,
+        oid: u32,
+        area: u16,
+        fields: &[Option<(u16, u16)>],
+        record: &Record,
+    ) -> Result<Vec<super::host::ColumnValues>, String> {
+        use super::host::ColumnValues;
         if record.area != area {
             return Err(format!("SQL result area mismatch for OID {oid}"));
         }
@@ -407,7 +414,15 @@ pub trait DatabaseHost {
         Ok(row)
     }
     fn select(&self, scope: u32, sql: &str) -> Result<super::host::QueryData, String> {
-        if let Some(data) = self.select_indexed(scope, sql)? {
+        self.select_data(scope, sql, false)
+    }
+    fn select_data(&self, scope: u32, sql: &str, cursor: bool) -> Result<super::host::QueryData, String> {
+        if let Some(mut data) = self.select_indexed(scope, sql)? {
+            // The numeric index yields both order and digits. A read view
+            // pins that index. For a live cursor only the order is frozen.
+            if cursor && !(scope == 0 && crate::db::writer::report::active()) {
+                data.cells = Vec::new();
+            }
             return Ok(data);
         }
         if std::env::var_os("KODEKS_TRACE_SQL_REQUEST").is_some_and(|v| v == "1") {
@@ -442,12 +457,18 @@ pub trait DatabaseHost {
                 fields.len()
             );
         }
+        if cursor {
+            return Ok(super::host::QueryData {
+                area: Some(area.id),
+                oids,
+                cells: Vec::new(),
+                fulltext: self.fulltext_result(scope, sql)?,
+            });
+        }
         if oids.len() > super::sql::MAX_SQL_ROWS {
             return Err("SQL row limit".into());
         }
-        // A complete postal-range list exceeds the old 4 MiB aggregate cap.
-        // Preserve every projected row; allocation failures and cancellation
-        // remain explicit errors rather than silently truncating the result.
+        // Internal consumers (e.g. a join) request materialized columns.
         let mut cells = Vec::new();
         cells
             .try_reserve(oids.len())

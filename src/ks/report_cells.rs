@@ -1,33 +1,7 @@
-//! Font ranges of transient text objects, and registry filter-only detection.
+//! Font ranges of transient text objects.
 use super::*;
 
 impl Runtime<'_> {
-    pub(super) fn registry_is_filter_only(&self, owner: &Value) -> Result<bool, Fault> {
-        let Value::Document(oid, scope, _) = self.member(owner.clone(), "dRegistry".into())? else {
-            return Ok(false);
-        };
-        // These vendor leaf records exist only to expose date controls in the
-        // parent form. Their generation query ignores the date and selects the
-        // whole document area, although they have no heading, columns or child
-        // reports. Check the record shape so later edited definitions still run.
-        if !matches!(oid, 705000905 | 705000963) {
-            return Ok(false);
-        }
-        let record = self.read_document(oid, scope)?;
-        if record.area != 6350 || record.fields.iter().any(|f| matches!(f.id, 10 | 12 | 13)) {
-            return Ok(false);
-        }
-        for field in record.fields.iter().filter(|f| matches!(f.id, 4 | 9)) {
-            if field.wire_type == 4 {
-                if !crate::document::bytes(field)?.is_empty() {
-                    return Ok(false);
-                }
-            } else {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
     pub(super) fn report_set_font_attributes(&self,receiver:Option<Value>,values:&[Value])->Result<Value,Fault> {
         let object=match &receiver {Some(Value::Object(o))=>Some(o.clone()),_=>None};
         let change=shared_graph::Mutation::begin(object.as_ref(),None)?;

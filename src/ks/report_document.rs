@@ -23,6 +23,11 @@ pub(super) fn collection(kind: &str, values: Vec<Value>) -> Value {
         ("\0enumerate_numeric".into(), Value::Bool(true)),
         ("length".into(), Value::numeric(values.len() as f64)),
     ]);
+    if kind=="parts"{
+        for name in ["Width","BorderLeft","BorderTop","BorderRight","BorderBottom"]{
+            m.insert(name.into(),Value::integer(0));
+        }
+    }
     m.extend(
         values
             .into_iter()
@@ -30,6 +35,132 @@ pub(super) fn collection(kind: &str, values: Vec<Value>) -> Value {
             .map(|(i, v)| (i.to_string(), v)),
     );
     object(m)
+}
+// A large table can end with an arbitrarily long run of zero-cell rows.
+// Keep their shared style, construct an independent row on indexed access,
+// and preserve ordinals, length, insertion and removal for later KS.
+pub(super) fn ensure_row(obj: &Object, key: &str) -> Result<(), Fault> {
+    let Ok(index) = key.parse::<u32>() else {
+        return Ok(());
+    };
+    let rows = obj.borrow();
+    if rows.contains_key(key)
+        || index.to_string() != key
+        || index as f64
+            >= rows
+                .get("length")
+                .map(Value::number)
+                .transpose()?
+                .unwrap_or_default()
+    {
+        return Ok(());
+    }
+    let Some(Value::Object(style)) = rows.get("\0empty_rows") else {
+        return Ok(());
+    };
+    let row = collection("cells", Vec::new());
+    map(&row)?.borrow_mut().extend(style.borrow().clone());
+    drop(rows);
+    obj.borrow_mut().insert(key.to_owned(), row);
+    Ok(())
+}
+fn shift(m: &mut HashMap<String, Value>, start: usize, amount: usize, insert: bool) {
+    if insert {
+        let len = m.get("length").and_then(|v| v.number().ok()).unwrap_or(0.) as usize;
+        if start == len {
+            return;
+        }
+    }
+    // Iterate stored keys, never a potentially very large implicit empty run.
+    let mut positions = m
+        .keys()
+        .filter_map(|k| k.parse::<usize>().ok())
+        .filter(|&i| i >= start)
+        .collect::<Vec<_>>();
+    positions.sort_unstable();
+    if insert {
+        positions.reverse();
+    }
+    for index in positions {
+        if let Some(value) = m.remove(&index.to_string()) {
+            if insert || index >= start + amount {
+                let at = if insert {
+                    index + amount
+                } else {
+                    index - amount
+                };
+                m.insert(at.to_string(), value);
+            }
+        }
+    }
+}
+fn argument_index(value: &Value) -> Result<usize, Fault> {
+    match value {
+        Value::Number(Number::Integer(n)) => Ok(*n as u32 as usize),
+        _ => Err(Fault::api(7002, "")),
+    }
+}
+fn modify_table(m: &Object, method: &str, args: &[Value]) -> Result<Value, Fault> {
+    let len = number(m, "length", 0.)? as usize;
+    let rows = m
+        .borrow()
+        .get("\0report_collection")
+        .is_some_and(|v| v.text() == "rows");
+    if method == "Remove" {
+        let i = argument_index(args.first().ok_or_else(|| Fault::api(7020, ""))?)?;
+        if i >= len {
+            return Ok(Value::Bool(false));
+        }
+        let count = args
+            .get(1)
+            .map(argument_index)
+            .transpose()?
+            .unwrap_or(1)
+            .min(len - i);
+        if count == 0 {
+            return Ok(Value::Bool(true));
+        }
+        if rows {
+            let key = (i + count - 1).to_string();
+            ensure_row(m, &key)?;
+            let row = map(m.borrow().get(&key).ok_or_else(|| Fault::api(604, ""))?)?;
+            if number(&row, "length", 0.)? == 0. {
+                return Err(Fault::api(604, ""));
+            }
+        }
+        let mut data = m.borrow_mut();
+        shift(&mut data, i, count, false);
+        data.insert("length".into(), Value::integer((len - count) as i64));
+        return Ok(Value::Bool(true));
+    }
+    let value = if rows {
+        let cells = args.first().map(argument_index).transpose()?.unwrap_or(0);
+        if cells > 4096 {
+            return Err(Fault::api(604, ""));
+        }
+        let value = collection(
+            "cells",
+            (0..cells).map(|_| collection("parts", vec![])).collect(),
+        );
+        let row = map(&value)?;
+        for name in ["Margin", "Gap"] {
+            row.borrow_mut().insert(name.into(), Value::integer(0));
+        }
+        value
+    } else {
+        collection("parts", vec![])
+    };
+    let pos = args
+        .get(usize::from(rows))
+        .map(argument_index)
+        .transpose()?
+        .unwrap_or(len)
+        .min(len);
+    let mut data = m.borrow_mut();
+    shift(&mut data, pos, 1, true);
+    data.insert(pos.to_string(), value.clone());
+    data.insert("length".into(), Value::integer((len + 1) as i64));
+    Ok(value)
 }
 pub(super) fn elements(value: &Value) -> Result<Vec<Value>, Fault> {
     if let Value::RichField(f) = value {
@@ -43,6 +174,13 @@ pub(super) fn elements(value: &Value) -> Result<Vec<Value>, Fault> {
     }
     let m = map(value)?;
     let m = m.borrow();
+    if m.contains_key("\0empty_rows"){
+        // All consumers here traverse concrete row content only (text,
+        // styles, copying or RTF). Empty virtual rows have no such content.
+        let mut entries=m.iter().filter_map(|(k,v)|k.parse::<usize>().ok().map(|i|(i,v.clone()))).collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|e|e.0);
+        return Ok(entries.into_iter().map(|(_,v)|v).collect())
+    }
     let n = m
         .get("length")
         .map(Value::number)
@@ -156,7 +294,10 @@ fn clone_part(value: &Value, depth: usize) -> Result<Value, Fault> {
         }
         7 => {
             let mut rows = Vec::new();
-            for row in elements(source.get("Rows").ok_or("Report rows missing")?)? {
+            let original_rows=source.get("Rows").ok_or("Report rows missing")?;
+            let row_obj=map(original_rows)?;
+            let virtual_rows=row_obj.borrow().get("\0empty_rows").cloned();
+            for row in elements(original_rows)? {
                 let mut cells = Vec::new();
                 for cell in elements(&row)? {
                     let parts = elements(&cell)?
@@ -188,9 +329,23 @@ fn clone_part(value: &Value, depth: usize) -> Result<Value, Fault> {
                 }
                 rows.push(copied);
             }
+            let copy=if let Some(style)=virtual_rows{
+                let original=row_obj.borrow();
+                let mut keys=original.keys().filter_map(|k|k.parse::<usize>().ok()).collect::<Vec<_>>();
+                keys.sort_unstable();
+                let t=collection("rows",vec![]);
+                let obj=map(&t)?;
+                let mut items=obj.borrow_mut();
+                for (i,row)in keys.into_iter().zip(rows){items.insert(i.to_string(),row);}
+                items.insert("\0empty_rows".into(),style);
+                items.insert("length".into(),original["length"].clone());
+                drop(items);
+                t
+            }else{collection("rows",rows)};
             Ok(object(HashMap::from([
                 ("Type".into(), Value::numeric(7.0)),
-                ("Rows".into(), collection("rows", rows)),
+                ("\0table_object".into(),Value::Bool(true)),
+                ("Rows".into(), copy),
                 (
                     "Format".into(),
                     source.get("Format").cloned().unwrap_or(Value::numeric(0.0)),
@@ -375,7 +530,10 @@ impl Runtime<'_> {
             }
             let scalar = props.borrow().get("\0scalar_draft").cloned();
             if let Some(Value::EditDocument(draft)) = scalar { return self.edit_call(draft, method, args); }
-            if method == "Next" { return Ok(Value::Null); }
+            if method == "Next" {
+                document_fields::next_arg(args)?;
+                return Ok(Value::Null);
+            }
         }
         if method == "TestRead" {
             let mut draft = document_write::Draft::new(0, None);
@@ -568,6 +726,8 @@ impl Runtime<'_> {
                     ("InsertText", []) => text_object(),
                     ("InsertTable", []) => object(HashMap::from([
                         ("Type".into(), Value::numeric(7.0)),
+                        ("\0table_object".into(),Value::Bool(true)),
+                        ("Format".into(),Value::integer(0)),
                         ("Rows".into(), collection("rows", vec![])),
                     ])),
                     ("Insert", [source]) => clone_part(source, 0)?,
@@ -578,61 +738,7 @@ impl Runtime<'_> {
             }
             "TextLength" =>
                 Ok(Value::numeric(text_length(&target, 0)? as f64)),
-            "Add" | "Remove" => {
-                let m = map(&target)?;
-                let len = number(&m, "length", 0.0)? as usize;
-                let index = |value: &Value| -> Result<usize, Fault> {
-                    let n = value.number()?;
-                    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
-                        return Err("Invalid report row index".into());
-                    }
-                    Ok(n as usize)
-                };
-                let result = if method == "Remove" {
-                    let [i] = args else {
-                        return Err("Rows.Remove expects an index".into());
-                    };
-                    let i = index(i)?;
-                    if i >= len {
-                        return Err("Report row outside table".into());
-                    }
-                    let mut m = m.borrow_mut();
-                    for at in i..len - 1 {
-                        let value = m
-                            .remove(&(at + 1).to_string())
-                            .ok_or("Missing report row")?;
-                        m.insert(at.to_string(), value);
-                    }
-                    m.remove(&(len - 1).to_string());
-                    m.insert("length".into(), Value::numeric((len - 1) as f64));
-                    Value::Null
-                } else {
-                    if args.is_empty() || args.len() > 2 {
-                        return Err("Rows.Add expects cells[, index]".into());
-                    }
-                    let n = index(&args[0])?;
-                    if n > 4096 {
-                        return Err("Report column count limit".into());
-                    }
-                    let pos = args.get(1).map(index).transpose()?.unwrap_or(len);
-                    if pos > len {
-                        return Err("Report insertion outside table".into());
-                    }
-                    let row = collection(
-                        "cells",
-                        (0..n).map(|_| collection("parts", vec![])).collect(),
-                    );
-                    let mut m = m.borrow_mut();
-                    for at in (pos..len).rev() {
-                        let value = m.remove(&at.to_string()).ok_or("Missing report row")?;
-                        m.insert((at + 1).to_string(), value);
-                    }
-                    m.insert(pos.to_string(), row.clone());
-                    m.insert("length".into(), Value::numeric((len + 1) as f64));
-                    row
-                };
-                Ok(result)
-            }
+            "Add" | "Remove" => modify_table(&map(&target)?,method,args),
             _ => Err("Unsupported report collection method".into()),
         }
     }

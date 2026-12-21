@@ -14,20 +14,20 @@ pub(super) enum Cell<'p> {
     Enumerator(Enumeration),
 }
 impl Cell<'_> {
-    pub(super) fn into_value(self, runtime: &Runtime<'_>) -> Result<Value, Fault> {
+    pub(super) fn into_value(self, runtime: &mut Runtime<'_>) -> Result<Value, Fault> {
         match self {
             Self::Value(v) => Ok(v),
             Self::Enumerator(_) => Err("compiled iterator used as a value".into()),
             Self::Name(n) => runtime.get(n),
-            Self::Member(v, k, _) => runtime.member(v, k),
+            Self::Member(v, k, _) => runtime.read_member(v, k),
         }
     }
-    pub(super) fn value(&self, runtime: &Runtime<'_>) -> Result<Value, Fault> {
+    pub(super) fn value(&self, runtime: &mut Runtime<'_>) -> Result<Value, Fault> {
         match self {
             Self::Value(v) => Ok(v.clone()),
             Self::Enumerator(_) => Err("compiled iterator used as a value".into()),
             Self::Name(n) => runtime.get(n),
-            Self::Member(v, k, _) => runtime.member(v.clone(), k.clone()),
+            Self::Member(v, k, _) => runtime.read_member(v.clone(), k.clone()),
         }
     }
     pub(super) fn set(&self, runtime: &mut Runtime<'_>, value: Value, declare: bool) -> Result<(), Fault> {
@@ -168,12 +168,19 @@ impl Runtime<'_> {
     pub(super) fn compiled_call(&mut self, target: Cell<'_>, args: Vec<Value>, construct: bool) -> Result<Value, Fault> {
         let label = target.label();
         if construct {
+            let mut args = args;
+            let count = args.len();
             let name = match &target {
                 Cell::Name(n) => (*n).to_owned(),
-                _ => return Err("compiled constructor must be named".into()),
+                // A constructor obtained from a property is already bound
+                // to a value. Keep that identity even if its name is hidden.
+                _ => {
+                    args.push(target.into_value(self)?);
+                    format!("\0compiled{count}")
+                }
             };
             let arg = |i| Box::new(Expr::Name(format!("\0compiled{i}")));
-            let expressions = (0..args.len()).map(|j| *arg(j)).collect();
+            let expressions = (0..count).map(|j| *arg(j)).collect();
             self.compiled_expression(
                 args,
                 Expr::Unary(
@@ -232,6 +239,9 @@ impl Runtime<'_> {
     fn compiled_inner(&mut self, program: &Arc<Program>, entry: usize) -> Result<Flow, Fault> {
         let mut stack: Vec<Cell<'_>> = Vec::new();
         let mut pc = entry;
+        // A read snapshot fixes the identities and schema across all selects.
+        // Consider only calls whose destination is consumed as an array.
+        let read_view = crate::db::writer::report::active();
         let mut compound = false;
         let mut handlers: Vec<Handler> = Vec::new();
         let mut with_regions: Vec<(usize, usize, usize)> = Vec::new();
@@ -378,12 +388,29 @@ impl Runtime<'_> {
                             Completion::FinallyJump(target)
                         } else { Completion::Jump(target) }));
                     }
+                    0x24 if !compound && stack.is_empty() && handlers.is_empty() && self.with_objects.is_empty() => {
+                        if let Some(target) = self.fold_cursor(program, pc - 1) {
+                            return Ok(Some(Completion::Jump(target)));
+                        }
+                    }
                     0x24 | 0x28 | 0x37 => {}
                     0x25 => push = Some(Value::Null),
                     0x26 => push = Some(Value::Bool(i.number != 0)),
                     0x27 => return Ok(Some(Completion::Flow(Flow::Return(pop(&mut stack)?.into_value(self)?)))),
                     0x2a | 0x30 => {
-                        self.compiled_stack_call(&mut stack, i.number, i.op == 0x30)?;
+                        if i.op == 0x2a && (2..=32).contains(&i.number)
+                            && stack.len() == i.number as usize + 1
+                            && !compound && handlers.is_empty()
+                            && read_view
+                            && matches!(stack.first(),Some(Cell::Name(_)))
+                            && program.instructions.get(pc+3).is_some_and(|op| op.op==2 && op.text=="length")
+                            && program.instructions.get(pc).is_some_and(|op| op.op==0xb)
+                            && self.fold_reference_join(program,pc,&stack)? {
+                            stack.clear();
+                            stack.push(Cell::Value(Value::Null));
+                        } else {
+                            self.compiled_stack_call(&mut stack, i.number, i.op == 0x30)?;
+                        }
                     }
                     0x2b => {
                         let b = pop(&mut stack)?;
@@ -445,13 +472,12 @@ impl Runtime<'_> {
                         push = Some(Value::Null);
                     }
                     0x39 => {
-                        let mut value = pop(&mut stack)?.into_value(self)?;
+                        let value = pop(&mut stack)?.into_value(self)?;
                         let mut origin = pc - 1;
                         if matches!(value, Value::Null) {
-                            if let Some(caught) = self.caught.last() { value = caught.clone(); }
                             if let Some(at) = handlers.iter().rev().find_map(|h| h.caught_origin) { origin = at; }
                         }
-                        return Ok(Some(Completion::Throw(value, origin)));
+                        return Ok(Some(Completion::Throw(self.throw_value(value)?, origin)));
                     }
                     0x55 | 0x5c => {
                         let (params, body) = program.function_body(pc, true)?;
@@ -500,6 +526,9 @@ impl Runtime<'_> {
                         return Ok(Some(Completion::Jump(handler.end)));
                     }
                     0x35 => {
+                        if !compound && handlers.is_empty() && self.with_objects.is_empty() {
+                            self.fold_html_rows(program,pc-1,&mut stack);
+                        }
                         push = Some(self.compiled_enumerate(&mut stack)?);
                     }
                     _ => {

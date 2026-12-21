@@ -15,6 +15,16 @@ pub(crate) fn channel() -> (Sender, mpsc::Receiver<Event>) {
     mpsc::channel(8)
 }
 
+/// Same default as a buffered KS page. Only stream the two supported
+/// HTML media types; binary and other encodings require a buffered reply.
+pub(crate) fn compatible(code: u16, headers: &[(String, String)]) -> bool {
+    code == 200 && headers.iter().all(|(name, value)| {
+        !name.eq_ignore_ascii_case("Content-Type")
+            || value.eq_ignore_ascii_case("text/html")
+            || value.eq_ignore_ascii_case("text/html; charset=windows-1251")
+    })
+}
+
 pub(crate) struct Producer {
     sender: Sender,
     headers: Option<Vec<(String, String)>>,
@@ -52,12 +62,7 @@ impl Producer {
                 return Err("HTTP headers changed after report output started".into());
             }
         } else {
-            if code != 200
-                || headers.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("Content-Type")
-                        && !v.eq_ignore_ascii_case("text/html; charset=windows-1251")
-                })
-            {
+            if !compatible(code, &headers) {
                 return Err("Incremental report requires HTTP 200 and Windows-1251 HTML".into());
             }
             if text.is_empty() {
@@ -141,7 +146,9 @@ pub(crate) async fn wait(
                     if started { return Err(std::io::Error::other("duplicate report headers")); }
                     let protocol=if http11 {"HTTP/1.1"} else {"HTTP/1.0"};
                     let connection=if keep_alive {"keep-alive"} else {"close"};
-                    let mut header=format!("{protocol} 200 OK\r\nContent-Type: text/html; charset=windows-1251\r\nConnection: {connection}\r\nX-Content-Type-Options: nosniff\r\n");
+                    let mime = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("Content-Type"))
+                        .map_or("text/html", |(_, value)| value.as_str());
+                    let mut header=format!("{protocol} 200 OK\r\nContent-Type: {mime}\r\nConnection: {connection}\r\nX-Content-Type-Options: nosniff\r\n");
                     if http11 { header.push_str("Transfer-Encoding: chunked\r\n"); }
                     if keep_alive { header.push_str(&format!("Keep-Alive: timeout={}\r\n",settings.keep_alive_seconds)); }
                     for (k,v) in headers {

@@ -48,7 +48,11 @@ impl Reachable {
                 | Value::Arguments(o)
                 | Value::ArrayMethod(o, _)
                 | Value::ReadOnlyObject(o)
+                | Value::Paths(o)
                 | Value::Application(o) => self.object(&o),
+                Value::Mail(handle) => {
+                    if let Some(headers) = handle.headers() { self.object(&headers); }
+                }
                 Value::Function(f) => {
                     self.object(&f.properties);
                     for o in f.env.iter() {
@@ -70,8 +74,11 @@ impl Reachable {
                 }
                 Value::WritableField(f) => self.scope(f.doc.borrow().scope, runtime),
                 Value::List(l) | Value::ListMethod(l, _) => self.scope(l.borrow().scope, runtime),
-                Value::FormTab(t) | Value::FormTabMethod(t) => self.scope(t.scope, runtime),
+                Value::FormTab(t) | Value::FormTabMethod(t) => { self.scope(t.scope, runtime); self.object(&t.form); }
                 Value::Host(h) | Value::HostMethod(h, _) => {
+                    if let Some(p) = runtime.row_documents.live(&h) {
+                        self.object(p);
+                    }
                     if let Some(s) = h.database_scope() {
                         self.scope(s, runtime);
                     }
@@ -91,6 +98,7 @@ impl Reachable {
                 | Value::Number(_)
                 | Value::Scalar(_)
                 | Value::ObjectOrder(_)
+                | Value::NodeParent(_)
                 | Value::Decimal(_)
                 | Value::DecimalMethod(_, _)
                 | Value::String(_)
@@ -133,6 +141,7 @@ impl Reachable {
                 | Value::ReadStreamMethod(_, _)
                 | Value::Date(_)
                 | Value::Definition(_)
+                | Value::RecordImage(_)
                 | Value::DateMethod(_, _) => {}
             }
         }
@@ -154,12 +163,13 @@ impl Runtime<'_> {
         }
         live.pending.extend(self.with_objects.iter().cloned());
         live.object(&self.http_output);
-        for (function, arguments) in &self.call_arguments {
-            live.pending.push(Value::Function(function.clone()));
-            live.arguments(arguments);
+        for frame in &self.calls {
+            live.pending.push(Value::Function(frame.function.clone()));
+            live.arguments(&frame.arguments);
         }
         live.pending.extend(self.caught.iter().cloned());
         live.drain(self);
+        self.row_documents.prune();
         // Document properties may reference the same document, another handle
         // or a closure. Break unreachable cycles only after request roots have
         // been restored; retained directory/library objects must stay intact.

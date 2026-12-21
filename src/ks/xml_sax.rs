@@ -50,9 +50,6 @@ fn name(rest: &mut &str) -> Result<String, String> {
     *rest = &rest[end..];
     Ok(n)
 }
-pub(crate) fn events(source: &str) -> Result<Vec<Event>, String> {
-    events_bounded(source, 4 * 1024 * 1024)
-}
 pub(crate) fn events_bounded(source: &str, bytes: usize) -> Result<Vec<Event>, String> {
     parse_events(source, bytes, false)
 }

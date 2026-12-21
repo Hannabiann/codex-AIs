@@ -7,7 +7,6 @@ const VALUE_LIMIT: usize = 4096;
 #[derive(Default)]
 pub(super) struct State {
     pub location: Option<parser::SourceSpan>,
-    pub frames: Vec<Frame>,
     pub fault: Option<Rc<String>>,
     pub caught: Vec<Option<Rc<String>>>,
     // The nearest source-level catch decides whether the original exception
@@ -20,15 +19,9 @@ pub(super) struct State {
     sources: HashMap<(usize, usize, usize, usize), (Arc<parser::Source>, Rc<String>)>,
     source_bytes: usize,
 }
-pub(super) struct Frame {
-    label: String,
-    function: Rc<Function>,
-    locals: Object,
-    callsite: Option<parser::SourceSpan>,
-}
-fn secret(name: &str) -> bool {
+pub(super) fn secret(name: &str) -> bool {
     let n = name.to_lowercase();
-    ["password", "passwd", "парол", "authorization", "cookie", "secret", "token", "privatekey", "private_key"]
+    ["password", "passwd", "passmail", "s_pass", "_pwd", "парол", "authorization", "cookie", "secret", "token", "privatekey", "private_key", "api-key", "api_key", "session_key"]
         .iter().any(|s| n.contains(s)) || matches!(n.as_str(), "pwd" | "auth" | "accesskey" | "access_key")
 }
 fn short(s: &str, max: usize) -> String {
@@ -70,7 +63,7 @@ pub(super) fn discards_exception(handler: &Stmt) -> bool {
     }
 }
 fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'static str, String) {
-    if secret(name) { return ("redacted", "[hidden]".into()); }
+    if name == "INPUT" || secret(name) { return ("redacted", "[hidden]".into()); }
     match v {
         Value::Null => ("NULL", "NULL".into()),
         Value::Bool(v) => ("boolean", v.to_string()),
@@ -79,11 +72,11 @@ fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'stati
         Value::Decimal(v) => ("LongDouble", v.text()),
         Value::String(s) => {
             let s = s.borrow();
-            ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
+            ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") || s.contains(" --user ") || s.contains(" --socks4 ") {
                 "[hidden]".into()
             } else { atom(&s) })
         },
-        Value::ScriptException(s) | Value::ApiException(_, s) => ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") {
+        Value::ScriptException(s) | Value::ApiException(_, s) => ("String", if s.starts_with("Basic ") || s.starts_with("Bearer ") || s.contains(" --user ") || s.contains(" --socks4 ") {
             "[hidden]".into()
         } else { atom(s) }),
         Value::Document(oid, scope, _) => ("Document", format!("OID={oid}, context={scope}")),
@@ -119,6 +112,7 @@ fn value(v: &Value, name: &str, depth: usize, seen: &mut Vec<usize>) -> (&'stati
         Value::ReadStream(_) | Value::TextStream(_) | Value::RichStream(_) | Value::HttpOutput => ("Stream", "[contents omitted]".into()),
         Value::List(_) => ("RecordList", "[lazy DB contents not read]".into()),
         Value::Host(_) | Value::HostMethod(_, _) => ("Host object", "[host state not evaluated]".into()),
+        Value::Mail(handle) => (handle.name(), "[mail data omitted]".into()),
         Value::HashedData(_) | Value::HashedDataMethod(_, _) => ("SynchronousOLEobject", "CAdESCOM.HashedData [input omitted]".into()),
         Value::Unavailable(s) => ("Unavailable", atom(s)),
         _ => ("KS object", "[opaque handle]".into()),
@@ -174,17 +168,15 @@ fn source(out: &mut String, span: &parser::SourceSpan) {
 }
 impl Runtime<'_> {
     pub(super) fn diagnostic_needed(&self, fault: &Fault) -> bool {
+        if self.authenticating { return false; }
         match fault {
             Fault::Return(..) => false,
             Fault::Host(_) => true,
             Fault::Script(_) => !self.diagnostics.discard_script_fault.last().copied().unwrap_or(false),
         }
     }
-    pub(super) fn diagnostic_enter(&mut self, label: &str, function: &Rc<Function>) {
-        self.diagnostics.frames.push(Frame { label: label.into(), function: function.clone(),
-            locals: self.scopes.last().unwrap().clone(), callsite: self.diagnostics.location.clone() });
-    }
     pub(super) fn diagnostic_capture(&mut self) {
+        if self.authenticating { return; }
         if self.diagnostics.fault.is_some() { return; }
         let started = self.profile_functions.then(std::time::Instant::now);
 
@@ -204,14 +196,14 @@ impl Runtime<'_> {
         }
         else { out.push_str("\nSource: no source position available (native/compiled operation)\n"); }
         out.push_str("\nStack call function (entry → failure):\n");
-        for (i, frame) in self.diagnostics.frames.iter().enumerate() {
+        for (i, frame) in self.calls.iter().enumerate() {
             if out.len() >= REPORT_LIMIT { break; }
             let _ = writeln!(out, "\n#{} Function: {} / {}({})", i+1, atom(&frame.label),
                 function_name(&frame.function), frame.function.params.iter().map(|s| atom(s)).collect::<Vec<_>>().join(", "));
             if let Some(callsite) = &frame.callsite { let _ = writeln!(out, "Called at: {}", location(callsite)); }
-            if let Some((_, arguments)) = self.call_arguments.get(i) {
+            {
                 out.push_str("Arguments (scalar values at call; objects show their current state):\nName\tType\tValue\n");
-                let arguments = arguments.object();
+                let arguments = frame.arguments.object();
                 if let Ok(args) = arguments.try_borrow() {
                     let len = match args.get("length") { Some(Value::Number(n)) => n.as_f64() as usize, _ => 0 };
                     for n in 0..len.min(4096) {
@@ -226,7 +218,7 @@ impl Runtime<'_> {
             }
             table(&mut out, "Local variables and constants", &frame.locals);
         }
-        let mut seen = self.diagnostics.frames.iter().map(|f| Rc::as_ptr(&f.locals) as usize).collect::<std::collections::HashSet<_>>();
+        let mut seen = self.calls.iter().map(|f| Rc::as_ptr(&f.locals) as usize).collect::<std::collections::HashSet<_>>();
         if let Some(global) = self.scopes.first() {
             table(&mut out, "Global variables and constants", global);
             seen.insert(Rc::as_ptr(global) as usize);
@@ -247,7 +239,7 @@ impl Runtime<'_> {
             let (kind, text) = value(context, "with", 0, &mut vec![]);
             let _ = writeln!(out, "With context {i}\t{kind}\t{text}");
         }
-        for frame in &self.diagnostics.frames {
+        for frame in &self.calls {
             for (i, scope) in frame.function.env.iter().enumerate() {
                 if out.len() >= REPORT_LIMIT { break; }
                 if seen.insert(Rc::as_ptr(scope) as usize) {
@@ -257,7 +249,7 @@ impl Runtime<'_> {
         }
         if let Some(started) = started {
             let elapsed = started.elapsed().as_micros();
-            let function = self.diagnostics.frames.last().map(|f| f.label.as_str()).unwrap_or("<global>");
+            let function = self.calls.last().map(|f| f.label.as_str()).unwrap_or("<global>");
             let site = self.diagnostics.location.as_ref().map_or_else(|| function.to_owned(),
                 |span| format!("{}:{} / {function}", span.source.name, span.start));
             let key = if self.diagnostics.profile.len() < 64 || self.diagnostics.profile.contains_key(&site) {

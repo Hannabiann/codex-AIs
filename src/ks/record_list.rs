@@ -65,7 +65,7 @@ pub(super) fn position(value: Option<&Value>) -> Result<Option<usize>, Fault> {
 
 /// Ordered List contents with a lazy membership index. Append must not copy
 /// and rehash the entire list for each document in a report loop.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct ListIds {
     values: RefCell<Option<Vec<u32>>>,
     // An executed whole-area cursor counts as accessing the list even if
@@ -207,7 +207,7 @@ enum ConditionDetail {
     MissingBound,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct RecordList {
     pub scope: u32,
     pub area: u16,

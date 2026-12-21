@@ -72,8 +72,17 @@ impl Runtime<'_> {
             "DeleteValue" => Change::DeleteValue(id, argument(args, 0)?),
             _ => return Err(Fault::api(7010, "Unknown registry operation")),
         };
+        self.apply_registry_change(|tx| change.apply(tx))
+    }
+
+    /// Reuse the request's transaction or private report overlay. The
+    /// closure must be replayable and may modify only this DB4 transaction.
+    pub(super) fn apply_registry_change(
+        &mut self,
+        apply: impl Fn(&mut Transaction) -> Result<(), String>,
+    ) -> Result<Value, Fault> {
         if let Some(edit) = self.settings_edit.as_mut() {
-            change.apply(&mut edit.transaction).map_err(|e| Fault::api(7002, e))?;
+            apply(&mut edit.transaction).map_err(|e| Fault::api(7002, e))?;
             self.registry = Some(edit.transaction.registry.clone());
             return Ok(Value::Null);
         }
@@ -90,7 +99,7 @@ impl Runtime<'_> {
                 self.registry_overlay = Some((reg.clone(), Transaction::open(&file, root)?));
             }
             let (_, tx) = self.registry_overlay.as_mut().unwrap();
-            change.apply(tx).map_err(|e| Fault::api(7002, e))?;
+            apply(tx).map_err(|e| Fault::api(7002, e))?;
             self.registry = Some(tx.registry.clone());
             return Ok(Value::Null);
         }
@@ -100,7 +109,7 @@ impl Runtime<'_> {
         loop {
             crate::execution::check()?;
             let mut tx = Transaction::open(&file, root)?;
-            change.apply(&mut tx).map_err(|e| Fault::api(7002, e))?;
+            apply(&mut tx).map_err(|e| Fault::api(7002, e))?;
             let next = tx.registry.clone();
             match tx.commit() {
                 Ok(revision) => {

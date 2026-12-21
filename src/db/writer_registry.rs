@@ -319,7 +319,15 @@ impl Transaction {
         kind: &str,
         value: Option<&str>,
     ) -> Result<(), String> {
-        self.set(parent, name, kind, value)?;
+        if let Some(bits) = value.filter(|s| {
+            parent != self.registry.root && kind == "REG_DWORD" && s.parse::<u32>().is_ok()
+        }) {
+            // Directory.SaveState stores the low 32 bits, including negative
+            // script integers. Do not change the root counters' range checks.
+            self.set_native(parent, name, kind, bits)?;
+        } else {
+            self.set(parent, name, kind, value)?;
+        }
         if let Some(entry) = self.registry.query(parent, name)? {
             self.unindexed_titles.insert(entry.oid);
             // Some native configurations retain several active records for a

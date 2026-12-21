@@ -22,6 +22,8 @@ enum Kind {
 enum Stored {
     ObjectOrder(Arc<object_slots::Order>),
     Null,
+    ApiException(u32, String),
+    ScriptException(String),
     Bool(bool),
     Number(Number),
     Scalar(Arc<boxed_scalar::Scalar>),
@@ -42,16 +44,17 @@ enum Stored {
     RegistryMethod(u32, String),
     Definition(Arc<schema_view::View>),
     WriteFile(Arc<file_access::WriteFile>),
-    Database(u32, Option<super::super::database::ScopeHandle>),
+    Database(u32, Option<super::super::database::ScopeHandle>, Option<Arc<()>>),
     Volume(u32, super::super::database::Volume, Option<super::super::database::ScopeHandle>),
     Document(u32, u32, Id, Option<super::super::database::ScopeHandle>),
     Field(Arc<document_fields::Field>, Option<super::super::database::ScopeHandle>),
+    RecordImage(Arc<crate::db::fields::Record>),
     Draft(SharedDraft),
     WritableField(Arc<()>, Arc<()>, SharedDraft, usize),
     Temporary(Id, Arc<super::super::shared_cell::Cell<TempState>>),
     TextBuffer(u8, Arc<super::super::shared_cell::Cell<String>>),
     InputStream(Id, Arc<()>, Arc<super::super::shared_cell::Cell<StreamData>>, Option<Arc<super::super::shared_cell::Cell<TextCursor>>>),
-    ReadFile(Id, std::path::PathBuf),
+    ReadFile(Id, std::path::PathBuf, String),
     RichText(Id, bool),
     List(Arc<super::super::shared_cell::Cell<record_list::RecordList>>, Option<super::super::database::ScopeHandle>),
     Css(Arc<super::super::shared_cell::Cell<Vec<String>>>),
@@ -66,7 +69,7 @@ struct SharedDraft {
 impl Stored {
     fn object_id(&self)->Option<Id> {
         match self {
-            Self::Object(id, _) | Self::Function(id) | Self::Document(_, _, id, _) | Self::Temporary(id, _) | Self::InputStream(id, _, _, _) | Self::ReadFile(id, _) | Self::RichText(id, _) => Some(*id),
+            Self::Object(id, _) | Self::Function(id) | Self::Document(_, _, id, _) | Self::Temporary(id, _) | Self::InputStream(id, _, _, _) | Self::ReadFile(id, ..) | Self::RichText(id, _) => Some(*id),
             Self::Draft(d) | Self::WritableField(_, _, d, _) => Some(d.properties),
             _ => None,
         }
@@ -80,7 +83,6 @@ struct Code {
     properties: Id,
     environments: Vec<Id>,
     local_assignments: bool,
-    portable: Option<super::super::portable_binding::Binding>,
 }
 #[derive(Clone)]
 enum Node {
@@ -92,8 +94,15 @@ struct Arena {
     next: Id,
     nodes: HashMap<Id, Node>,
     directory: HashMap<String, Option<Stored>>,
+    // Only KS changes to host objects, not request-local Application.Paths,
+    // credentials or the HTTP connection. Late executors rebuild their own
+    // host wrappers, then attach these properties to the same object graph.
+    startup: [HashMap<String, Option<Stored>>; 2],
     globals: HashMap<String, Option<Stored>>,
     deleted_globals: std::collections::HashSet<String>,
+    // A POST may delegate a limited exchange permission to one queue object.
+    // Keep this capability out of enumerable and serializable KS properties.
+    exchange_grants: HashMap<Id, (&'static str, i64, i64)>,
     revisions: HashMap<Id, u64>,
     pins: HashMap<u64, std::collections::HashSet<Id>>,
 }
@@ -118,6 +127,9 @@ impl Arena {
         for value in self.directory.values().flatten() {
             references(value, &mut pending);
         }
+        for value in self.startup.iter().flat_map(|m| m.values()).flatten() {
+            references(value, &mut pending);
+        }
         for value in self.globals.values().flatten() {
             references(value, &mut pending);
         }
@@ -140,6 +152,7 @@ impl Arena {
             }
         }
         self.nodes.retain(|id, _| live.contains(id));
+        self.exchange_grants.retain(|id, _| live.contains(id));
         self.revisions.retain(|id, _| *id == 0 || live.contains(id));
     }
 }
@@ -178,6 +191,10 @@ impl Graph {
 #[derive(Default)]
 struct Mirrors {
     databases: HashMap<u32, WeakObject>,
+    // One scope has a canonical DataBase and may have many independently
+    // observable wrappers (Application.DataBase, Document.Base).
+    wrappers: HashMap<usize, (WeakObject, Arc<()>)>,
+    wrapper_ids: HashMap<usize, WeakObject>,
     scopes: HashMap<u32, std::sync::Weak<Mutex<super::super::database::SharedScope>>>,
     active_scopes: HashMap<u32, super::super::database::ScopeHandle>,
     objects: HashMap<Id, WeakObject>,
@@ -202,6 +219,61 @@ pub(super) struct Local {
     root: WeakObject,
     directory: WeakObject,
     mirrors: RefCell<Mirrors>,
+    // An authenticated settings form owns a private view until the DB4
+    // transaction succeeds. Ordinary requests continue to use the live arena.
+    edit: RefCell<Option<Box<SettingsView>>>,
+}
+
+#[derive(Default)]
+struct SettingsView {
+    keys: std::collections::HashSet<String>,
+    globals: HashMap<String, Option<Value>>,
+    read_text: HashMap<String, Value>,
+    strings: DetachedText,
+}
+#[derive(Default)]
+pub(super) struct DetachedText(Vec<(super::super::ks_string::Text, super::super::ks_string::Text)>);
+impl DetachedText {
+    pub(super) fn detach(&mut self, value: &mut Value) {
+        let Value::String(text) = value else { return; };
+        // VirtualText.read(String) can overwrite a string by reference
+        // without any property assignment. Keep aliases together locally.
+        if let Some((_, copy)) = self.0.iter().find(|(old, _)| old.same(text)) {
+            *text = copy.clone();
+        } else {
+            let copy = super::super::ks_string::Text::from(text.to_string());
+            self.0.push((text.clone(), copy.clone()));
+            *text = copy;
+        }
+    }
+}
+pub(super) struct Publication {
+    graph: Arc<Graph>,
+    directory: HashMap<String, Option<Stored>>,
+    globals: HashMap<String, Option<Option<Stored>>>,
+}
+impl Publication {
+    pub(super) fn publish(self) {
+        // Conversion is finished before committing config.db4. Publication
+        // only swaps the staged entries and preserves unrelated queue jobs.
+        let mut arena = self.graph.arena.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.directory.is_empty() {
+            arena.directory.extend(self.directory);
+            arena.changed(0);
+        }
+        for (key, update) in self.globals {
+            match update {
+                Some(value) => {
+                    arena.deleted_globals.remove(&key);
+                    arena.globals.insert(key, value);
+                }
+                None => {
+                    arena.globals.remove(&key);
+                    arena.deleted_globals.insert(key);
+                }
+            }
+        }
+    }
 }
 #[derive(Clone)]
 struct Link {
@@ -223,6 +295,12 @@ fn link(object: &Object) -> Option<(Rc<Local>, Id)> {
     })
 }
 impl Local {
+    pub(super) fn remember_database(&self, id: u32, object: &Object) {
+        self.mirrors.borrow_mut().databases.insert(id, Rc::downgrade(object));
+    }
+    pub(super) fn known_database(&self, id: u32) -> Option<Object> {
+        self.mirrors.borrow().databases.get(&id).and_then(Weak::upgrade)
+    }
     fn export_draft(self:&Rc<Self>, d:&document_write::Edit)->Result<SharedDraft,Fault> {
         let state=d.export()?;
         let scope=state.borrow().scope;
@@ -262,6 +340,8 @@ impl Local {
         ) -> bool {
             match value {
                 Value::Null
+                | Value::ApiException(..)
+                | Value::ScriptException(_)
                 | Value::Bool(_)
                 | Value::Number(_)
                 | Value::Scalar(_)
@@ -278,6 +358,10 @@ impl Local {
                 Value::Xml(_) | Value::HashedData(_) | Value::FilePath(_) | Value::Mutex(_) | Value::LogFile(_) => true,
                 Value::TextField(_) | Value::TextStream(_) | Value::RichStream(_) | Value::StoredField(_) => true,
                 Value::List(v) => local.scope(v.borrow().scope).is_ok(),
+                Value::Volume(id, _) => local.scope(*id).is_ok(),
+                Value::Database(object) => Runtime::db_scope(object).is_ok_and(|id|
+                    local.scope(id).is_ok() && local.known_database(id).is_some()
+                        && object.borrow().keys().all(|k| matches!(k.as_str(), "\0scope" | "Struct"))),
                 Value::Css(_) | Value::CssRules(_, _) => true,
                 Value::ReadStream(s) => visit(local, &Value::Object(s.properties.clone()), seen),
                 Value::File(f) => visit(local, &Value::Object(f.properties.clone()), seen),
@@ -330,17 +414,121 @@ impl Local {
     pub(super) fn seed_globals(
         self: &Rc<Self>,
         values: &HashMap<String, Value>,
-    ) -> Result<(), Fault> {
+    ) -> Result<bool, Fault> {
+        let mut complete = true;
         for (name, value) in values {
-            if name == "this" || !self.portable(value) {
+            if name == "this" || (name == "Application" && matches!(value, Value::Application(_))) {
+                continue;
+            }
+            if !self.portable(value) {
+                complete = false;
                 continue;
             }
             let value = self.export(value)?;
             self.graph.lock()?.globals.insert(name.clone(), Some(value));
         }
+        Ok(complete)
+    }
+    pub(super) fn seed_host_properties(
+        self: &Rc<Self>,
+        defaults: &shared_state::Defaults,
+        hosts: &[Object; 2],
+    ) -> Result<bool, Fault> {
+        let mut changes = [HashMap::new(), HashMap::new()];
+        for (index, host) in hosts.iter().enumerate() {
+            let (previous, fields) = &defaults.0[index];
+            if !Rc::ptr_eq(previous, host) { return Ok(false); }
+            let current = host.borrow();
+            for (key, value) in current.iter() {
+                if fields.get(key).is_some_and(|old| identical(old, value)) { continue; }
+                if !self.portable(value) { return Ok(false); }
+                changes[index].insert(key.clone(), Some(value.clone()));
+            }
+            for key in fields.keys().filter(|k| !current.contains_key(*k)) {
+                changes[index].insert(key.clone(), None);
+            }
+        }
+        let mut properties = [HashMap::new(), HashMap::new()];
+        for (values, target) in changes.into_iter().zip(&mut properties) {
+            for (key, v) in values {
+                target.insert(key, v.as_ref().map(|v| self.export(v)).transpose()?);
+            }
+        }
+        self.graph.lock()?.startup = properties;
+        Ok(true)
+    }
+    pub(super) fn attach_startup(self: &Rc<Self>, root: &Object, hosts: &[Object; 2]) -> Result<(), Fault> {
+        // Never hold the arena mutex while importing a value. Its closures
+        // can resolve aliases recursively, including references to this.
+        let (names, properties) = {
+            let a = self.graph.lock()?;
+            (a.globals.keys().cloned().collect::<Vec<_>>(), a.startup.clone())
+        };
+        for name in names {
+            if let Some(v) = self.global(&name)? {
+                root.borrow_mut().insert(name, v);
+            }
+        }
+        for (host, values) in hosts.iter().zip(properties) {
+            for (key, value) in values {
+                if let Some(value) = value {
+                    let v = self.import(&value)?;
+                    host.borrow_mut().insert(key, v);
+                } else {
+                    host.borrow_mut().remove(&key);
+                }
+            }
+        }
         Ok(())
     }
+    pub(super) fn begin_settings(&self, strings: DetachedText) {
+        *self.edit.borrow_mut() = Some(Box::new(SettingsView { strings, ..Default::default() }));
+    }
+    pub(super) fn cancel_settings(&self) {
+        self.edit.borrow_mut().take();
+    }
+    pub(super) fn prepare_publication(self: &Rc<Self>, before: &HashMap<String, Value>) -> Result<Publication, Fault> {
+        let mut view = self.edit.borrow_mut().take().ok_or("Missing settings view")?;
+        let directory = self.directory.upgrade().ok_or("KS directory disposed")?;
+        let values = directory.borrow().clone();
+        // Include changes made by read(String), not just explicit assignments.
+        for (key, old) in before {
+            if let (Value::String(a), Some(Value::String(b))) = (old, values.get(key)) {
+                if a.to_string() != b.to_string() { view.keys.insert(key.clone()); }
+            }
+        }
+        let mut changed = HashMap::new();
+        for key in view.keys {
+            let item = values.get(&key).map(|value| self.export(value)).transpose()?;
+            changed.insert(key, item);
+        }
+        let mut globals = HashMap::new();
+        for (key, value) in view.read_text {
+            if let Value::String(text) = &value {
+                if view.strings.0.iter().any(|(a,b)| b.same(text) && a.to_string() != text.to_string()) {
+                    view.globals.entry(key).or_insert(Some(value));
+                }
+            }
+        }
+        for (key, value) in view.globals {
+            let stored = match value {
+                Some(value) if self.portable(&value) => Some(Some(self.export(&value)?)),
+                Some(_) => Some(None),
+                None => None,
+            };
+            globals.insert(key, stored);
+        }
+        Ok(Publication { graph: self.graph.clone(), directory: changed, globals })
+    }
     pub(super) fn global(self: &Rc<Self>, name: &str) -> Result<Option<Value>, Fault> {
+        if let Some(edit) = self.edit.borrow().as_ref() {
+            if let Some(value) = edit.globals.get(name) {
+                return Ok(Some(value.clone().unwrap_or(Value::Null)));
+            }
+            if let Some(value) = edit.read_text.get(name) {
+                return Ok(Some(value.clone()));
+            }
+        }
         let value = {
             let mut a = self.graph.lock()?;
             if a.deleted_globals.contains(name) {return Ok(Some(Value::Null));}
@@ -350,11 +538,20 @@ impl Local {
             }
             value
         };
-        value.as_ref().map(|v| self.import(v)).transpose()
+        let mut value = value.as_ref().map(|v| self.import(v)).transpose()?;
+        if let (Some(view), Some(v @ Value::String(_))) = (self.edit.borrow_mut().as_mut(), &mut value) {
+            view.strings.detach(v);
+            view.read_text.insert(name.into(), v.clone());
+        }
+        Ok(value)
     }
     pub(super) fn set_global(self: &Rc<Self>, name: &str, value: &Value) -> Result<bool, Fault> {
         if !self.graph.lock()?.globals.contains_key(name) {
             return Ok(false);
+        }
+        if let Some(edit) = self.edit.borrow_mut().as_mut() {
+            edit.globals.insert(name.into(), Some(value.clone()));
+            return Ok(true);
         }
         let value = if self.portable(value) {
             Some(self.export(value)?)
@@ -367,6 +564,12 @@ impl Local {
         Ok(true)
     }
     pub(super) fn delete_global(&self,name:&str)->Result<(),Fault> {
+        if let Some(edit) = self.edit.borrow_mut().as_mut() {
+            if self.graph.lock()?.globals.contains_key(name) {
+                edit.globals.insert(name.into(), None);
+            }
+            return Ok(());
+        }
         let mut a=self.graph.lock()?;
         if a.globals.remove(name).is_some(){a.deleted_globals.insert(name.into());}
         Ok(())
@@ -379,6 +582,7 @@ impl Local {
             root: Rc::downgrade(root),
             directory: Rc::downgrade(directory),
             mirrors: Default::default(),
+            edit: Default::default(),
         });
         local.register(0, directory);
         local
@@ -451,6 +655,8 @@ impl Local {
     fn export(self: &Rc<Self>, value: &Value) -> Result<Stored, Fault> {
         Ok(match value {
             Value::Null => Stored::Null,
+            Value::ApiException(code, message) => Stored::ApiException(*code, message.clone()),
+            Value::ScriptException(message) => Stored::ScriptException(message.clone()),
             Value::Bool(v) => Stored::Bool(*v),
             Value::Number(v) => Stored::Number(*v),
             Value::Scalar(v) => Stored::Scalar(v.clone()),
@@ -469,7 +675,7 @@ impl Local {
             Value::OleArray(o) => Stored::Object(self.export_object(o)?, Kind::OleArray),
             Value::ReadOnlyObject(o) => Stored::Object(self.export_object(o)?, Kind::ReadOnly),
             Value::ReadStream(s) => Stored::InputStream(self.export_object(&s.properties)?,s.identity.clone(),s.core.clone(),s.text_cursor.clone()),
-            Value::File(f) => Stored::ReadFile(self.export_object(&f.properties)?,f.path.clone()),
+            Value::File(f) => Stored::ReadFile(self.export_object(&f.properties)?, f.path.clone(), f.name.clone()),
             Value::RichField(f) => {
                 let (parts,report)={let mut f=f.borrow_mut();(f.share(),f.report)};
                 Stored::RichText(self.export_object(&parts)?,report)
@@ -493,11 +699,24 @@ impl Local {
             Value::LogFile(v) => Stored::WriteFile(v.clone()),
             Value::Database(o) => {
                 let scope = Runtime::db_scope(o)?;
-                self.mirrors.borrow_mut().databases.insert(scope, Rc::downgrade(o));
-                Stored::Database(scope, self.scope(scope)?)
+                let alias = if self.known_database(scope).is_some_and(|base| !Rc::ptr_eq(&base, o)) {
+                    let key = Rc::as_ptr(o) as usize;
+                    let mut mirrors = self.mirrors.borrow_mut();
+                    let id = mirrors.wrappers.get(&key)
+                        .filter(|(obj, _)| obj.upgrade().is_some_and(|obj| Rc::ptr_eq(&obj, o)))
+                        .map(|(_, id)| id.clone()).unwrap_or_else(|| Arc::new(()));
+                    mirrors.wrappers.insert(key, (Rc::downgrade(o), id.clone()));
+                    mirrors.wrapper_ids.insert(Arc::as_ptr(&id) as usize, Rc::downgrade(o));
+                    Some(id)
+                } else {
+                    self.remember_database(scope, o);
+                    None
+                };
+                Stored::Database(scope, self.scope(scope)?, alias)
             }
             Value::Volume(scope, v) => Stored::Volume(*scope, v.clone(), self.scope(*scope)?),
             Value::Document(oid, scope, properties) => Stored::Document(*oid, *scope, self.export_object(properties)?, self.scope(*scope)?),
+            Value::RecordImage(image) => Stored::RecordImage(image.clone()),
             Value::StoredField(field) => Stored::Field(field.clone(), self.scope(field.scope)?),
             Value::EditDocument(d) => Stored::Draft(self.export_draft(d)?),
             Value::WritableField(f) => Stored::WritableField(f.identity.clone(), f.epoch.clone(), self.export_draft(&f.doc)?, f.index),
@@ -561,7 +780,6 @@ impl Local {
                     properties: self.export_object(&f.properties)?,
                     environments,
                     local_assignments: f.local_assignments,
-                    portable: f.portable,
                 };
                 self.graph.lock()?.nodes.insert(id, Node::Code(code));
                 Stored::Function(id)
@@ -572,6 +790,8 @@ impl Local {
     fn import(self: &Rc<Self>, value: &Stored) -> Result<Value, Fault> {
         Ok(match value {
             Stored::Null => Value::Null,
+            Stored::ApiException(code, message) => Value::ApiException(*code, message.clone()),
+            Stored::ScriptException(message) => Value::ScriptException(message.clone()),
             Stored::Bool(v) => Value::Bool(*v),
             Stored::Number(v) => Value::Number(*v),
             Stored::Scalar(v) => Value::Scalar(v.clone()),
@@ -585,14 +805,24 @@ impl Local {
             Stored::ScriptMutex(v) => Value::Mutex(v.clone()),
             Stored::Definition(v) => Value::Definition(v.clone()),
             Stored::WriteFile(v) => Value::LogFile(v.clone()),
-            Stored::Database(scope, context) => {
+            Stored::Database(scope, context, alias) => {
                 if let Some(context) = context { self.remember_scope(context)?; }
-                let old = self.mirrors.borrow().databases.get(scope).and_then(Weak::upgrade);
-                let o = old.unwrap_or_else(|| Rc::new(RefCell::new(HashMap::from([
-                    ("\0scope".into(), Value::integer(*scope as i64)),
-                ]))));
-                self.mirrors.borrow_mut().databases.insert(*scope, Rc::downgrade(&o));
-                Value::Database(o)
+                let o = self.known_database(*scope).unwrap_or_else(|| {
+                    let Value::Database(o) = Runtime::database(None, *scope) else { unreachable!() };
+                    self.remember_database(*scope, &o);
+                    o
+                });
+                if let Some(id) = alias {
+                    let key = Arc::as_ptr(id) as usize;
+                    let mut mirrors = self.mirrors.borrow_mut();
+                    let alias = mirrors.wrapper_ids.get(&key).and_then(Weak::upgrade)
+                        .unwrap_or_else(|| Rc::new(RefCell::new(o.borrow().clone())));
+                    mirrors.wrapper_ids.insert(key, Rc::downgrade(&alias));
+                    mirrors.wrappers.insert(Rc::as_ptr(&alias) as usize, (Rc::downgrade(&alias), id.clone()));
+                    Value::Database(alias)
+                } else {
+                    Value::Database(o)
+                }
             }
             Stored::Volume(scope, v, context) => {
                 if let Some(context) = context { self.remember_scope(context)?; }
@@ -604,6 +834,7 @@ impl Local {
                 self.refresh(*id, &properties)?;
                 Value::Document(*oid, *scope, properties)
             }
+            Stored::RecordImage(image) => Value::RecordImage(image.clone()),
             Stored::Field(field, context) => {
                 if let Some(context) = context { self.remember_scope(context)?; }
                 Value::StoredField(field.clone())
@@ -623,10 +854,10 @@ impl Local {
                 self.refresh(*id,&properties)?;
                 Value::ReadStream(Rc::new(InputStream {properties,identity:identity.clone(),core:core.clone(),text_cursor:text_cursor.clone()}))
             }
-            Stored::ReadFile(id,path) => {
+            Stored::ReadFile(id,path,name) => {
                 let properties=self.object(*id)?;
                 self.refresh(*id,&properties)?;
-                Value::File(Rc::new(file_access::ReadFile {properties,path:path.clone()}))
+                Value::File(Rc::new(file_access::ReadFile {properties,path:path.clone(),name:name.clone()}))
             }
             Stored::RichText(id,report) => {
                 let parts=self.object(*id)?;
@@ -723,7 +954,6 @@ impl Local {
                     properties,
                     local_assignments: code.local_assignments,
                     activation_args: None,
-                    portable: code.portable,
                 });
                 self.mirrors
                     .borrow_mut()
@@ -748,6 +978,7 @@ impl Local {
         })
     }
     fn refresh(self: &Rc<Self>, id: Id, object: &Object) -> Result<(), Fault> {
+        if id == 0 && self.edit.borrow().is_some() { return Ok(()); }
         let revision = self.graph.lock()?.revisions.get(&id).copied().unwrap_or(0);
         if self.mirrors.borrow().seen.get(&id) == Some(&revision) {
             return Ok(());
@@ -805,6 +1036,7 @@ impl Local {
         result
     }
     pub(super) fn end_request(&self) {
+        self.cancel_settings();
         if let Some(directory) = self.directory.upgrade() {
             for (key, value) in std::mem::take(&mut self.mirrors.borrow_mut().directory_undo) {
                 if let Some(value) = value {
@@ -847,6 +1079,8 @@ impl Local {
         self.mirrors.borrow_mut().active_scopes.clear();
         self.mirrors.borrow_mut().scopes.retain(|_, s| s.strong_count() > 0);
         self.mirrors.borrow_mut().databases.retain(|_, s| s.strong_count() > 0);
+        self.mirrors.borrow_mut().wrappers.retain(|_, (o, _)| o.strong_count() > 0);
+        self.mirrors.borrow_mut().wrapper_ids.retain(|_, o| o.strong_count() > 0);
         if let Ok(mut a) = self.graph.lock() {
             let m = self.mirrors.borrow();
             a.pins.insert(
@@ -876,6 +1110,18 @@ impl Drop for Local {
 }
 // Shared maps can be replaced at the same length by another executor. Local
 // caches that depend on the contents must not treat a mirror as a local map.
+pub(super) fn grant_exchange(job: &Object, mode: &'static str, id: i64, creator: i64) -> Result<(), Fault> {
+    let (local, node) = link(job).ok_or("Queued job has no shared identity")?;
+    local.graph.lock()?.exchange_grants.insert(node, (mode, id, creator));
+    Ok(())
+}
+
+pub(super) fn take_exchange_grant(job: &Object) -> Result<Option<(&'static str, i64, i64)>, Fault> {
+    let Some((local, node)) = link(job) else { return Ok(None); };
+    let grant = local.graph.lock()?.exchange_grants.remove(&node);
+    Ok(grant)
+}
+
 pub(super) fn is_shared(object: &Object) -> bool {
     link(object).is_some()
 }
@@ -903,6 +1149,12 @@ impl Mutation {
         let Some((local, id)) = link(object) else {
             return Ok(Self { link: None, key: None });
         };
+        if id == 0 {
+            if let Some(edit) = local.edit.borrow_mut().as_mut() {
+                if let Some(k) = key { edit.keys.insert(k.into()); }
+                return Ok(Self { link: None, key: None });
+            }
+        }
         let lock = super::super::mutex::NamedMutex::new(&format!(
             "codex-KS-object:{}:{id}",
             local.graph.serial
@@ -1005,6 +1257,7 @@ fn identical(a: &Value, b: &Value) -> bool {
         (Value::ObjectOrder(a), Value::ObjectOrder(b)) => Arc::ptr_eq(a,b),
         (Value::String(a), Value::String(b)) => a.same(b),
         (Value::Object(a), Value::Object(b))
+        | (Value::Paths(a), Value::Paths(b))
         | (Value::Array(a), Value::Array(b))
         | (Value::OleArray(a), Value::OleArray(b))
         | (Value::ReadOnlyObject(a), Value::ReadOnlyObject(b))
@@ -1012,6 +1265,7 @@ fn identical(a: &Value, b: &Value) -> bool {
         | (Value::Application(a), Value::Application(b)) => Rc::ptr_eq(a, b),
         (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
         (Value::Native(a), Value::Native(b)) => a == b,
+        (Value::Unavailable(a), Value::Unavailable(b)) => a == b,
         (Value::Decimal(a), Value::Decimal(b)) => a == b,
         (Value::Signal(a), Value::Signal(b)) => Arc::ptr_eq(a, b),
         (Value::Date(a), Value::Date(b)) => Rc::ptr_eq(a, b),

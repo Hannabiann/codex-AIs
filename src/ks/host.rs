@@ -113,7 +113,14 @@ pub struct Rows {
     projection: Projection,
     expressions: bool,
     cells: Arc<Vec<Vec<ColumnValues>>>,
-    row_cache: Option<(usize, Vec<ColumnValues>)>,
+    // The current record is retained only when it can escape the cursor
+    // (OBJECT/Stream). Scalar projections can use a partial DB4 decoder.
+    row_cache: Option<Vec<ColumnValues>>,
+    record: Option<Arc<crate::db::fields::Record>>,
+    revision: Option<u16>,
+    // Changing position recreates the row's OBJECT, even for absolute(current).
+    generation: u64,
+    needs_record: bool,
     cursor_fields: Option<Vec<Option<(u16, u16)>>>,
     cursor_window: Option<(usize, usize)>,
     pub fulltext: Arc<crate::db::free_text::ResultData>,
@@ -130,6 +137,21 @@ impl Connection {
     }
 }
 impl Rows {
+    // An object-only cursor has no field conversions or expressions to evaluate
+    // on next(). Never force a lazy scan to see whether a shortcut would pay.
+    pub(super) fn materialized_tail(&self) -> Option<i64> {
+        if self.position != 1 || self.lazy.is_some() || self.prefix_miss || self.closed
+            || self.oids.len() < 10_000 || self.expressions || !self.cells.is_empty()
+            || !matches!(self.projection.0.as_slice(), [Column::Object] | [Column::Object,Column::Annotation]) { return None; }
+        let connection = self.connection.borrow();
+        if connection.closed || connection.mount_revision() != self.mount_revision { return None; }
+        Some(i64::try_from(self.oids.len()).ok()? - 2)
+    }
+    pub(super) fn consume_tail(&mut self, expected: i64) -> Option<()> {
+        if self.materialized_tail()? != expected { return None; }
+        self.seek(expected + 2);
+        Some(())
+    }
     /// Prefix lookup follows the object-name index, independently of the
     /// projection and output order. Return the selected object's position
     /// in this result set. Read only metadata, never full document streams.
@@ -193,15 +215,21 @@ impl Rows {
             cursor.rows.lock().map_err(|_| "SQL cursor lock poisoned")?.len()
         } else { Ok(self.oids.len()) }
     }
+    pub(super) fn generation(&self) -> u64 { self.generation }
+    fn seek(&mut self, position: i64) {
+        self.position = position;
+        self.prefix_miss = false;
+        self.row_cache = None;
+        self.record = None;
+        self.revision = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
     fn cell(&self, col: usize) -> Option<&ColumnValues> {
         self.cells
             .get(self.position as usize)
             .and_then(|row| row.get(col))
             .or_else(|| {
-                self.row_cache
-                    .as_ref()
-                    .filter(|(position, _)| *position == self.position as usize)
-                    .and_then(|(_, row)| row.get(col))
+                self.row_cache.as_ref().and_then(|row| row.get(col))
             })
     }
 }
@@ -219,10 +247,10 @@ pub enum ResultValue {
     BoxedBool(bool),
     UndefinedElement,
     Number(f64),
-    Object(u32, u32),
+    Object(u32, u32, Option<Arc<crate::db::fields::Record>>, Option<u16>, u64),
     Annotation(u32, u32),
-    FieldStream(u32, u32, u16, u16, bool),
-    FieldStreams(u32, u32, u16, u16),
+    FieldStream(u32, u32, u16, u16, bool, Option<Arc<crate::db::fields::Record>>),
+    FieldStreams(u32, u32, u16, u16, Option<Arc<crate::db::fields::Record>>),
     String(String),
     IntArray(Vec<i32>),
     StringArray(Vec<String>),
@@ -404,11 +432,11 @@ impl Handle {
             return Ok(());
         }
         let position = r.position as usize;
-        if r.row_cache.as_ref().is_some_and(|(p, _)| *p == position) {
+        if r.row_cache.is_some() {
             return Ok(());
         }
         let scope = connection.scope;
-        if !r
+        if r.oids.len() >= 64 && !r
             .cursor_window
             .is_some_and(|(start, end)| (start..end).contains(&position))
         {
@@ -432,15 +460,22 @@ impl Handle {
                     _ => Ok(None),
                 })
                 .collect::<Result<Vec<_>, String>>()?;
+            r.needs_record |= fields.iter().flatten().any(|(_, k)| matches!(k, 4 | 8 | 14));
             r.cursor_fields = Some(fields);
         }
-        let row = host.project_row(
-            scope,
-            r.oids[position],
-            area_id,
-            r.cursor_fields.as_ref().unwrap(),
-        )?;
-        r.row_cache = Some((position, row));
+        let oid = r.oids[position];
+        let fields = r.cursor_fields.as_ref().unwrap();
+        let row = if r.needs_record {
+            crate::execution::check()?;
+            let (record, version) = host.read_versioned(scope, oid)?.ok_or_else(|| api_error(603, ""))?;
+            let row = host.project_record(oid, area_id, fields, &record)?;
+            r.record = Some(Arc::new(record));
+            r.revision = version;
+            row
+        } else {
+            host.project_row(scope, oid, area_id, fields)?
+        };
+        r.row_cache = Some(row);
         Ok(())
     }
     pub(crate) fn call_with_database(
@@ -449,6 +484,7 @@ impl Handle {
         args: &[Arg<'_>],
         query: &dyn Fn(u32, &str) -> Result<QueryData, String>,
         database: Option<&dyn super::database::DatabaseHost>,
+        edited: Option<(u64, Arc<crate::db::fields::Record>)>,
     ) -> Result<ResultValue, String> {
         use ResultValue as V;
         match self {
@@ -556,6 +592,10 @@ impl Handle {
                             oids: Arc::new(oids),
                             cells: Arc::new(cells),
                             row_cache: None,
+                            record: None,
+                            revision: None,
+                            generation: 0,
+                            needs_record: projection.0.contains(&Column::Object),
                             cursor_fields: None,
                             cursor_window: None,
                             fulltext: Arc::new(fulltext),
@@ -616,6 +656,16 @@ impl Handle {
                 }
                 if let Some(database) = database.filter(|_| !identity_getter) {
                     Self::prepare_row(&mut r, method, database, &connection)?;
+                    if let Some((generation, record)) = edited {
+                        if generation == r.generation && r.cells.is_empty() {
+                            if let (Some(row), Some(area), Some(fields)) =
+                                (r.oid_at(r.position)?, r.area, &r.cursor_fields)
+                            {
+                                r.row_cache = Some(database.project_record(row, area, fields, &record)?);
+                                r.record = Some(record);
+                            }
+                        }
+                    }
                 }
                 if method == "close" && args.is_empty() {
                     // Native JDBCResult.close returns False and keeps this
@@ -646,7 +696,8 @@ impl Handle {
                             database.ok_or("SQL name search requires a database")?,
                             connection.scope, text,
                         )?;
-                        r.position = match found { Some(at) => at, None => r.len()? as i64 };
+                        let new_position = match found { Some(at) => at, None => r.len()? as i64 };
+                        r.seek(new_position);
                         r.prefix_miss = found.is_none();
                         Ok(V::Number(found.map_or(u32::MAX as f64, |at| at as f64)))
                     }
@@ -660,13 +711,12 @@ impl Handle {
                     // JDBCResult::beforeFirst.
                     // Rewind this result; do not rerun the query or close it.
                     "beforeFirst" if args.is_empty() => {
-                        r.position = -1;
-                        r.prefix_miss = false;
+                        r.seek(-1);
                         Ok(V::Null)
                     }
                     "afterLast" if args.is_empty() => {
-                        r.position = r.len()? as i64;
-                        r.prefix_miss = false;
+                        let end = r.len()? as i64;
+                        r.seek(end);
                         Ok(V::Null)
                     }
                     "absolute" | "next" | "prev" => {
@@ -691,8 +741,8 @@ impl Handle {
                         // Movement saturates at the two boundary positions.
                         // Repeated prev/next cannot move further into a gap.
                         let found = r.oid_at(p)?.is_some();
-                        r.position = if found { p } else if p < 0 { -1 } else { r.len()? as i64 };
-                        r.prefix_miss = false;
+                        let at = if found { p } else if p < 0 { -1 } else { r.len()? as i64 };
+                        r.seek(at);
                         Ok(V::Bool(found))
                     }
                     "getAsciiStream" | "getStream" | "_getStream" => {
@@ -704,14 +754,14 @@ impl Handle {
                         }
                         if let Some(ColumnValues::StreamRef { oid, field, kind, .. }) = r.cell(col) {
                             if method == "_getStream" {
-                                return Ok(V::FieldStreams(*oid, r.connection.borrow().scope, *field, *kind));
+                                return Ok(V::FieldStreams(*oid, connection.scope, *field, *kind, r.record.clone()));
                             }
                             return Ok(V::FieldStream(
                                 *oid,
                                 r.connection.borrow().scope,
                                 *field,
                                 *kind,
-                                method == "getAsciiStream",
+                                method == "getAsciiStream", r.record.clone(),
                             ));
                         }
                         if method != "getAsciiStream" || r.projection.0[col] != Column::Annotation {
@@ -859,7 +909,20 @@ impl Handle {
                                 Some(ColumnValues::IdentityOid(id)) => *id,
                                 _ => oid,
                             };
-                            return Ok(V::Object(oid, r.connection.borrow().scope));
+                            // For an OBJECT-only query, even next() needs
+                            // only the OID. Read on the first actual getter.
+                            // A report already has a pinned read view.
+                            if r.record.is_none() && r.cells.is_empty()
+                                && !(connection.scope == 0 && crate::db::writer::report::active())
+                            {
+                                if let Some(host) = database {
+                                    let (doc, version) = host.read_versioned(connection.scope, oid)?
+                                        .ok_or_else(|| api_error(603, ""))?;
+                                    r.record = Some(Arc::new(doc));
+                                    r.revision = version;
+                                }
+                            }
+                            return Ok(V::Object(oid, connection.scope, r.record.clone(), r.revision, r.generation));
                         }
                         if r.projection.0[col] == Column::FreeTextRank {
                             return Ok(V::Number(r.fulltext.ranks.get(&oid).copied().unwrap_or(0) as f64));

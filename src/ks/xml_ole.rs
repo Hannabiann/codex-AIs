@@ -584,6 +584,9 @@ impl Runtime<'_> {
         load_prepared(doc,source,prepared)
     }
     pub(super) fn xml_file_text(&self, name: &str) -> Result<String, Fault> {
+        if let Some(host) = &self.office {
+            return decode_file(host.xml_input(name)?).map_err(dom::error);
+        }
         fn read(file: &mut std::fs::File) -> Result<Vec<u8>, Fault> {
             use std::io::Read;
             let mut bytes = Vec::new();

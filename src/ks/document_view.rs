@@ -3,7 +3,7 @@
 //! Attr() and Next() keep their separate schema and link checks.
 use super::*;
 use crate::db::fields::Record;
-use document_write::{Edit, WritableField};
+use document_write::Edit;
 
 pub(super) fn view(owner: &Value) -> Value {
     Value::ReadOnlyObject(Rc::new(RefCell::new(HashMap::from([
@@ -199,8 +199,8 @@ impl Runtime<'_> {
         if let Some(d) = draft(doc) {
             return Ok(d.borrow().slots().count());
         }
-        if let Value::Document(oid, scope, _) = doc {
-            return Ok(self.read_document(*oid, *scope)?.fields.len());
+        if let Value::Document(oid, scope, props) = doc {
+            return Ok(self.handle_record(*oid, *scope, props)?.fields.len());
         }
         let p = doc
             .document_properties()
@@ -215,8 +215,8 @@ impl Runtime<'_> {
         };
         let mut edit = draft(&doc);
         if edit.is_none() {
-            if let Value::Document(oid, scope, _) = &doc {
-                let record = Arc::new(self.read_document(*oid, *scope)?);
+            if let Value::Document(oid, scope, props) = &doc {
+                let record = self.handle_record(*oid, *scope, props)?;
                 if n >= record.fields.len() {
                     return Ok(Value::Null);
                 }
@@ -225,7 +225,7 @@ impl Runtime<'_> {
                     let f = &record.fields[*i];
                     (f.wire_type, f.id)
                 });
-                return self.wrap_field(
+                let field = self.wrap_field(
                     document_fields::Field {
                         display: String::new(),
                         oid: *oid,
@@ -235,7 +235,8 @@ impl Runtime<'_> {
                         text_items: Default::default(),
                     },
                     false,
-                );
+                )?;
+                return Ok(self.field_of_handle(props.clone(), field));
             }
         }
         let mut slots = Vec::new();
@@ -267,12 +268,6 @@ impl Runtime<'_> {
             return report_document::field_handle(&field);
         }
         let doc = edit.ok_or_else(|| Fault::api(7002, ""))?;
-        let epoch = doc.borrow().epoch.clone();
-        Ok(Value::WritableField(Rc::new(WritableField {
-            identity: Arc::new(()),
-            epoch,
-            doc,
-            index,
-        })))
+        self.draft_slot(&doc, index, false)
     }
 }

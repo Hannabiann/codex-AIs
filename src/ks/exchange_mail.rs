@@ -2,9 +2,8 @@ use super::{
     wire::{self, Endpoint, Wire, MAX_FILE},
     Fault,
 };
-use mailparse::MailHeaderMap;
-const MARKER: &str = "SENDDOCSIDENTIFICATIONLABEL";
-#[derive(Clone)]
+pub(super) const MARKER: &str = "SENDDOCSIDENTIFICATIONLABEL";
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Settings {
     pub smtp: String,
     pub pop: String,
@@ -19,24 +18,18 @@ pub(super) fn address(s: &str) -> Result<&str, Fault> {
     }
     Ok(s)
 }
-pub(super) fn send(
-    settings: &Settings,
-    to: &str,
-    subject: &str,
-    name: &str,
-    bytes: &[u8],
-) -> Result<(), Fault> {
+pub(super) fn smtp_begin(settings: &Settings, recipients: &[&str]) -> Result<Wire, Fault> {
+    let mut stream = smtp_connect(settings, recipients)?;
+    smtp_envelope(&mut stream, settings, recipients)?;
+    Ok(stream)
+}
+fn smtp_connect(settings: &Settings, recipients: &[&str]) -> Result<Wire, Fault> {
     address(&settings.from)?;
-    address(to)?;
-    wire::clean(subject)?;
-    if !super::packet_name(name) {
-        return Err("Недопустимое имя почтового вложения".into());
+    if recipients.is_empty() {
+        return Err("SMTP: получатель не задан".into());
     }
-    if bytes.len().saturating_mul(4) / 3 + bytes.len() / 57 * 2 + 8192 > MAX_FILE {
-        return Err(
-            "Почтовое вложение слишком велико; включите разбиение 7z на части в настройках обмена"
-                .into(),
-        );
+    for to in recipients {
+        address(to)?;
     }
     let endpoint = Endpoint::parse(&settings.smtp, "smtp", 25, 465)?;
     let mut stream = Wire::connect(&endpoint)?;
@@ -92,35 +85,33 @@ pub(super) fn send(
             return Err("SMTP: сервер не поддерживает AUTH PLAIN/LOGIN".into());
         }
     }
-    stream.command(&format!("MAIL FROM:<{}>", settings.from))?;
+    Ok(stream)
+}
+pub(super) fn smtp_envelope(
+    stream: &mut Wire,
+    settings: &Settings,
+    recipients: &[&str],
+) -> Result<(), Fault> {
+    stream.command(&format!("MAIL FROM:<{}>", address(&settings.from)?))?;
     stream.expect(&[250])?;
-    stream.command(&format!("RCPT TO:<{to}>"))?;
-    stream.expect(&[250, 251])?;
+    for to in recipients {
+        stream.command(&format!("RCPT TO:<{}>", address(to)?))?;
+        stream.expect(&[250, 251])?;
+    }
     stream.command("DATA")?;
     stream.expect(&[354])?;
-    let boundary = format!(
-        "codex-ais-{}-{}",
-        std::process::id(),
-        super::SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
-    let date = crate::ks::date::Date::now()?.gmt_string()?;
-    stream.send(format!("Date: {date}\r\nMessage-ID: <{boundary}@codex-ais>\r\n").as_bytes())?;
-    stream.send(format!("From: {}\r\nTo: {to}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=us-ascii\r\n\r\nAIS court document exchange\r\n *** ID = {MARKER} ***\r\n--{boundary}\r\nContent-Type: application/octet-stream; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n",settings.from).as_bytes())?;
-    // Encode in complete 57-byte lines: no second full-sized copy of the packet.
-    for chunk in bytes.chunks(57 * 256) {
-        let encoded = super::super::base64::encode_bytes(chunk)?;
-        for line in encoded.as_bytes().chunks(76) {
-            stream.send(line)?;
-            stream.send(b"\r\n")?;
-        }
-    }
-    stream.send(format!("--{boundary}--\r\n.\r\n").as_bytes())?;
+    Ok(())
+}
+pub(super) fn smtp_accept(stream: &mut Wire) -> Result<(), Fault> {
+    stream.send(b".\r\n")?;
     stream.expect(&[250])?;
+    Ok(())
+}
+pub(super) fn smtp_quit(mut stream: Wire) {
     // A successful DATA response means delivery was accepted. A lost QUIT
     // reply must not turn that into an automatic duplicate transmission.
     let _ = stream.command("QUIT");
     let _ = stream.expect(&[221]);
-    Ok(())
 }
 pub(super) struct Pop {
     wire: Wire,
@@ -128,7 +119,7 @@ pub(super) struct Pop {
     acknowledged: bool,
 }
 impl Pop {
-    pub fn connect(settings: &Settings) -> Result<Self, Fault> {
+    pub fn login(settings: &Settings) -> Result<Self, Fault> {
         let endpoint = Endpoint::parse(&settings.pop, "pop3", 110, 995)?;
         let mut result = Self {
             wire: Wire::connect(&endpoint)?,
@@ -149,18 +140,22 @@ impl Pop {
             .wire
             .command(&format!("PASS {}", wire::clean(&settings.password)?))?;
         result.ok()?;
-        result.wire.command("STAT")?;
-        let stat = result.ok()?;
-        result.messages = stat
+        Ok(result)
+    }
+    pub fn refresh(&mut self) -> Result<(), Fault> {
+        self.wire.reset_idle();
+        self.wire.command("STAT")?;
+        let stat = self.ok()?;
+        self.messages = stat
             .split_whitespace()
             .nth(1)
             .ok_or("POP3: неверный STAT")?
             .parse()
             .map_err(|_| "POP3: неверное число писем")?;
-        if result.messages > 100000 {
+        if self.messages > 100000 {
             return Err("POP3: слишком много писем в ящике обмена".into());
         }
-        Ok(result)
+        Ok(())
     }
     fn ok(&mut self) -> Result<String, Fault> {
         let line = String::from_utf8_lossy(&self.wire.line()?).into_owned();
@@ -169,10 +164,27 @@ impl Pop {
         }
         Ok(line)
     }
-    pub fn receive(&mut self, index: usize) -> Result<Vec<u8>, Fault> {
+    pub fn receive_bounded(&mut self, index: usize, limit: usize) -> Result<Vec<u8>, Fault> {
         self.wire.reset_idle();
         self.wire.command(&format!("RETR {index}"))?;
         self.ok()?;
+        self.multiline(limit.min(MAX_FILE))
+    }
+    /// TOP is optional on POP3 servers. Do not download a whole mailbox
+    /// just to list its messages when this extension is unavailable.
+    pub fn headers(&mut self, index: usize) -> Result<Option<Vec<u8>>, Fault> {
+        self.wire.reset_idle();
+        self.wire.command(&format!("TOP {index} 0"))?;
+        let line = self.wire.line()?;
+        if line.starts_with(b"-ERR") {
+            return Ok(None);
+        }
+        if !line.starts_with(b"+OK") {
+            return Err("POP3: неверный ответ TOP".into());
+        }
+        self.multiline(1024 * 1024).map(Some)
+    }
+    fn multiline(&mut self, limit: usize) -> Result<Vec<u8>, Fault> {
         let mut data = Vec::new();
         loop {
             let line = self.wire.line()?;
@@ -184,8 +196,8 @@ impl Pop {
             } else {
                 &line
             };
-            if data.len().saturating_add(line.len()) > MAX_FILE {
-                return Err("POP3: письмо превышает 512 МиБ".into());
+            if data.len().saturating_add(line.len()) > limit {
+                return Err("POP3: превышен предел размера сообщения".into());
             }
             data.extend_from_slice(line);
         }
@@ -205,14 +217,19 @@ impl Pop {
         self.acknowledged = false;
         Ok(())
     }
+    // Drain the final acknowledgement so a TCP reset does not discard a
+    // pending QUIT. An unsuccessful session is dropped without calling this.
+    pub fn close_session(&mut self) {
+        if self.wire.begin_close().is_err() {
+            return;
+        }
+        if !self.acknowledged && self.wire.command("RSET").is_ok() {
+            let _ = self.ok();
+        }
+        let _ = self.quit();
+    }
 }
-pub(super) struct Message {
-    pub id: String,
-    pub index: usize,
-    pub count: usize,
-    pub files: Vec<(String, Vec<u8>)>,
-}
-pub(super) fn parse(bytes: &[u8]) -> Result<Option<Message>, Fault> {
+pub(super) fn parse_mime(bytes: &[u8]) -> Result<mailparse::ParsedMail<'_>, Fault> {
     // mailparse descends recursively; cap the number of MIME headers before
     // invoking it, so hostile nesting cannot exhaust the executor stack.
     if bytes
@@ -224,74 +241,5 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Option<Message>, Fault> {
     {
         return Err("Слишком много MIME-частей в письме обмена".into());
     }
-    let mail = mailparse::parse_mail(bytes).map_err(|e| format!("MIME: {e}"))?;
-    let subject = mail.headers.get_first_value("Subject").unwrap_or_default();
-    let mut marker = false;
-    let mut files = Vec::new();
-    fn parts(
-        mail: &mailparse::ParsedMail<'_>,
-        marker: &mut bool,
-        files: &mut Vec<(String, Vec<u8>)>,
-    ) -> Result<(), Fault> {
-        crate::execution::check()?;
-        if mail.subparts.is_empty() {
-            let disposition = mail.get_content_disposition();
-            let name = disposition
-                .params
-                .get("filename")
-                .or_else(|| mail.ctype.params.get("name"));
-            if let Some(name) = name {
-                if !super::packet_name(name) {
-                    return Err(
-                        "Письмо содержит вложение с недопустимым именем или расширением".into(),
-                    );
-                }
-                files.push((
-                    name.clone(),
-                    mail.get_body_raw()
-                        .map_err(|e| format!("MIME-вложение: {e}"))?,
-                ));
-            } else if mail.ctype.mimetype.starts_with("text/") {
-                *marker |= mail
-                    .get_body()
-                    .map_err(|e| format!("MIME-текст: {e}"))?
-                    .contains(MARKER);
-            }
-        } else {
-            for part in &mail.subparts {
-                parts(part, marker, files)?;
-            }
-        }
-        Ok(())
-    }
-    // Unrelated mail is never removed. Look for the marker before validating
-    // exchange-specific attachment names (other messages can contain anything).
-    fn labelled(mail: &mailparse::ParsedMail<'_>) -> bool {
-        (mail.ctype.mimetype.starts_with("text/")
-            && mail.get_body().is_ok_and(|s| s.contains(MARKER)))
-            || mail.subparts.iter().any(labelled)
-    }
-    if !labelled(&mail) {
-        return Ok(None);
-    }
-    parts(&mail, &mut marker, &mut files)?;
-    let values = subject.split('>').collect::<Vec<_>>();
-    if values.len() != 3 || values[0].is_empty() || values[0].len() > 200 {
-        return Err("Письмо обмена содержит неверный идентификатор/номер части".into());
-    }
-    let index = values[1]
-        .parse::<usize>()
-        .map_err(|_| "Неверный номер части письма")?;
-    let count = values[2]
-        .parse::<usize>()
-        .map_err(|_| "Неверное число частей письма")?;
-    if count == 0 || count > 10000 || index == 0 || index > count || files.is_empty() {
-        return Err("Неверный комплект вложений обмена".into());
-    }
-    Ok(Some(Message {
-        id: values[0].into(),
-        index,
-        count,
-        files,
-    }))
+    mailparse::parse_mail(bytes).map_err(|e| format!("MIME: {e}").into())
 }

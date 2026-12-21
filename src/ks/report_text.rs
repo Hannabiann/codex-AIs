@@ -15,8 +15,17 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8], scope: u32) -> R
     use crate::rich_text::Item;
     let mut map = HashMap::new();
     match item {
-        Item::Inline { text, .. } => return self::item(text, bytes, scope),
+        Item::Inline { text, pictures } => {
+            let result = self::item(text, bytes, scope)?;
+            if let Value::ReadOnlyObject(ref o) = result {
+                let images = pictures.iter().map(|(_, pic)|super::picture::object(pic))
+                    .collect::<Result<Vec<_>,_>>()?;
+                o.borrow_mut().insert("inline".into(),array(images));
+            }
+            return Ok(result);
+        }
         Item::ObjectList { area, ids } => {
+            map.insert("\0typename".into(), Value::String("ListObject".into()));
             map.insert("Type".into(), Value::integer(3));
             map.insert("Area".into(), Value::integer(*area as i64));
             map.insert("List".into(), Value::List(Rc::new(super::super::shared_cell::LocalCell::new(
@@ -140,20 +149,12 @@ pub(super) fn item(item: &crate::rich_text::Item, bytes: &[u8], scope: u32) -> R
             if at != children.len() {
                 return Err("report table has unassigned child objects".into());
             }
+            map.insert("\0typename".into(), Value::String("TableObject".into()));
             map.insert("Type".into(), Value::numeric(7.0));
             map.insert("Format".into(), Value::integer(*format as i64));
             map.insert("Rows".into(), array(out));
         }
-        Item::Picture { width, height, .. } => {
-            map.insert("Type".into(), Value::numeric(2.0));
-            map.insert(
-                "Image".into(),
-                object(HashMap::from([
-                    ("Width".into(), Value::numeric(*width as f64)),
-                    ("Height".into(), Value::numeric(*height as f64)),
-                ])),
-            );
-        }
+        Item::Picture { .. } => return super::picture::object(item),
     }
     Ok(object(map))
 }

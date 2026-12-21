@@ -77,6 +77,10 @@ pub(super) fn candidate_from_image(
     deletions: &[(u32, bool)],
     base: std::sync::Arc<Vec<u8>>,
 ) -> Result<Vec<u8>, String> {
+    if let Err(error) = user_index::check_logins(changes, deletions, &base) {
+        super::cascade::refuse(&error);
+        return Err(error);
+    }
     if base.len() >= 7 && u16at(&base, 5) == 0x612 {
         return user_index::legacy_candidate(path, changes, deletions, base);
     }

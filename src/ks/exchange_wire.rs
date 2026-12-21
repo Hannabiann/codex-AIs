@@ -142,6 +142,7 @@ pub(super) struct Wire {
     buffered: Vec<u8>,
     cursor: usize,
     progress: Instant,
+    close_deadline: Option<Instant>,
 }
 fn retry(e: &io::Error) -> bool {
     matches!(
@@ -180,6 +181,7 @@ impl Wire {
             buffered: Vec::new(),
             cursor: 0,
             progress: Instant::now(),
+            close_deadline: None,
         };
         if endpoint.tls {
             result.tls(&endpoint.host)?;
@@ -254,8 +256,28 @@ impl Wire {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+    /// Object finalization must not occupy an executor for an entire
+    /// idle timeout. Bound the entire exchange, including a slow peer.
+    pub fn begin_close(&mut self) -> Result<(), Fault> {
+        let socket = match self.stream.as_ref().ok_or("Соединение закрыто")? {
+            Transport::Plain(s) => s,
+            Transport::Tls(s) => &s.sock,
+        };
+        let timeout = Some(Duration::from_millis(100));
+        socket
+            .set_read_timeout(timeout)
+            .map_err(|e| e.to_string())?;
+        socket
+            .set_write_timeout(timeout)
+            .map_err(|e| e.to_string())?;
+        self.close_deadline = Some(Instant::now() + Duration::from_millis(350));
+        Ok(())
+    }
     fn check(&self) -> Result<(), Fault> {
         crate::execution::check()?;
+        if self.close_deadline.is_some_and(|t| Instant::now() >= t) {
+            return Err("Истекло время закрытия соединения".into());
+        }
         if self.progress.elapsed() > IDLE {
             return Err("Сервер обмена не передаёт данные более 60 секунд".into());
         }

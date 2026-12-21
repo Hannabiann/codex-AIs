@@ -4,8 +4,6 @@ pub(crate) mod compiler;
 pub mod parser;
 pub mod number;
 pub mod runtime;
-pub(crate) mod source_compat;
-pub(crate) mod portable_binding;
 
 pub mod host;
 pub(crate) mod shared_cell;

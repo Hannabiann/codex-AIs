@@ -25,15 +25,14 @@ pub struct Response {
 pub struct RequestContext {
     pub response_stream: Option<streaming::Sender>,
     pub target: String,
-    pub host: String,
-    pub cookie: String,
-    pub if_modified_since: String,
+    // The peer comes from accept(), never a client-controlled forwarding header.
+    pub client_ip: Option<std::net::Ipv4Addr>,
+    pub script_headers: Vec<(String, String)>,
     pub if_none_match: String,
     pub user: Option<crate::auth::User>,
     pub form: Vec<(String, String)>,
     pub uploads: Vec<crate::http_form::Upload>,
     pub monitor: Option<(Arc<crate::monitor::Monitor>, u64)>,
-    pub user_agent: String,
     pub method: String,
     pub protocol: String,
     // Transient legacy KS input; never added to monitor/history or diagnostics.
@@ -48,6 +47,26 @@ fn message(status: &'static str, body: impl Into<String>) -> Response {
         location: None,
         headers: Vec::new(),
     }
+}
+/// Default response of a virtual KS catalogue when no body was written.
+/// The padding is part of the legacy HTTP body (also used by old clients).
+pub(crate) fn empty_error_body(code: u16) -> Vec<u8> {
+    let title = match code {
+        400 => "Bad request",
+        401 => "Access denied",
+        403 => "Forbidden",
+        404 => "Object not found",
+        405 => "Method not allowed",
+        406 => "Not acceptable",
+        409 => "Conflict",
+        410 => "Gone",
+        500 => "Internal server error",
+        501 => "Not implemented",
+        502 => "Bad gateway",
+        503 => "Service unavailable",
+        _ => "",
+    };
+    format!("<HTML><HEAD></HEAD><BODY><H2>{title}{:2048}</H2><P></BODY></HTML>\r\n", "").into_bytes()
 }
 pub(crate) fn percent_decode(s: &str) -> Result<String, String> {
     let b = s.as_bytes();
@@ -219,30 +238,20 @@ fn physical_resource(engine: &Db4Engine, dir: &VirtualDir, path: &str) -> Result
     })
 }
 fn object_name(path: &str, query: &str, dir: &VirtualDir) -> Result<String, String> {
-    if let Some(action) = query.split('&').find(|s| !s.is_empty()) {
-        // GET forms submit their command as an empty named input (`find=`).
-        // A nonempty value is an ordinary parameter, not a script name.
-        let action = action.strip_suffix('=').unwrap_or(action);
-        if !action.is_empty() && !action.contains('=') {
-            return percent_decode(action);
-        }
-    }
-    let base = dir.path.trim_end_matches('/');
-    let suffix = path.get(base.len()..).unwrap_or("").trim_matches('/');
-    // Native W dispatches the stored Word script under a document filename.
-    if dir.path.trim_matches('/') == "20a"
-        && suffix
-            .strip_prefix("word/")
-            .and_then(|s| s.strip_suffix(".rtf"))
-            .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
-    {
-        return Ok("Word".into());
-    }
-    Ok(if suffix.is_empty() {
-        "default".into()
+    let tail = path.get(dir.path.trim_end_matches('/').len()..).unwrap_or("").trim_matches('/');
+    let selector = if tail.is_empty() {
+        query.split('&').find(|s| !s.is_empty()).unwrap_or("")
     } else {
-        suffix.into()
-    })
+        tail.split('/').next().unwrap_or("")
+    };
+    let name = selector.split('=').next().unwrap_or("");
+    Ok(if name.is_empty() { "default".into() } else { name.into() })
+}
+/// The stored resource may itself have a hierarchical name. A path that
+/// does not name such a resource is a script followed by path parameters.
+fn resource_path<'a>(path: &'a str, dir: &VirtualDir) -> Option<&'a str> {
+    let tail = path.get(dir.path.trim_end_matches('/').len()..)?.trim_matches('/');
+    (tail.contains('/') && !tail.contains('=')).then_some(tail)
 }
 /// No global name fallback: requests cannot accidentally execute a module from another volume.
 pub fn route(engine: &Db4Engine, target: &str) -> Response {
@@ -304,46 +313,12 @@ fn route_inner(
             params.insert(percent_decode(k)?, percent_decode(&v.replace('+', " "))?);
         }
     }
-    let name = object_name(&path, query, dir)?;
-    if matches!(name.as_str(), "_picture" | "m.gif") && params.contains_key("nd") {
-        let oid = params
-            .get("nd")
-            .ok_or("picture nd required")?
-            .parse()
-            .map_err(|_| "invalid picture nd")?;
-        let attr = params
-            .get("f")
-            .ok_or("picture f required")?
-            .parse()
-            .map_err(|_| "invalid picture f")?;
-        let index = params
-            .get("p")
-            .ok_or("picture p required")?
-            .parse::<usize>()
-            .map_err(|_| "invalid picture p")?;
-        let record = if let Some(reader) = &mut read_record {
-            reader(dir, oid)?
-        } else {
-            vm::read_with_startup(engine, dir, oid)?
-        };
-        let Some(record) = record else {
-            return Ok(message("404 Not Found", "Picture document not found"));
-        };
-        let field = crate::document::select(&record, attr, 4)?;
-        let items = crate::rich_text::items(field)?;
-        let Some(item) = crate::rich_text::item_at(&items, index) else {
-            return Ok(message("404 Not Found", "Picture index not found"));
-        };
-        let (mime, body) = crate::rich_text::picture(item)?;
-        return Ok(Response {
-            status: "200 OK",
-            mime,
-            body,
-            location: None,
-            headers: vec![],
-        });
-    }
-    if params.get("mode").map(String::as_str) == Some("4") && name == "default" {
+    let mut name = object_name(&path, query, dir)?;
+    let root = path.trim_end_matches('/').eq_ignore_ascii_case(dir.path.trim_end_matches('/'));
+    let first = query.split('&').find(|p| !p.is_empty()).unwrap_or("");
+    if params.get("mode").map(String::as_str) == Some("4")
+        && (name == "default" || root && first.contains('=') && matches!(name.as_str(), "mode" | "nd" | "na"))
+    {
         let oid = params
             .get("nd")
             .ok_or("nd is required")?
@@ -384,18 +359,46 @@ fn route_inner(
             engine.oid_for_dir(dir, oid)?
         }
     } else {
-        match engine.named(&dir.mapped_to, &name)? {
-            Some(r) => Some(r),
-            None => {
-                if let Some(reader) = &mut read_named {
-                    reader(dir, &name)?
-                } else {
-                    vm::named_with_startup(engine, dir, &name)?
-                }
+        let http = read_named.is_some();
+        let mut lookup = |key: &str| {
+            match engine.named(&dir.mapped_to, key)? {
+                Some(r) => Ok(Some(r)),
+                None => match &mut read_named {
+                    Some(reader) => reader(dir, key),
+                    None => vm::named_with_startup(engine, dir, key),
+                },
+            }
+        };
+        if let Some(resource) = resource_path(&path, dir) {
+            if engine.named(&dir.mapped_to, resource)?.is_some_and(|r| r.area == 900) {
+                name = resource.to_owned();
             }
         }
+        let mut selected = lookup(&name)?;
+        if http {
+            // An explicit HTTP entry is in the public catalogue. Module
+            // initializers and library routines are not HTTP entry points.
+            // Only a missing query selector can fall back to the directory's
+            // own default page. Preserve the URL supplied by the client.
+            selected = selected.filter(|r| r.area == 900
+                || root && name.eq_ignore_ascii_case("default") && r.area == 901);
+            if selected.is_none() && root && !name.eq_ignore_ascii_case("default") {
+                name = "default".to_owned();
+                selected = lookup(&name)?.filter(|r| matches!(r.area, 900 | 901));
+            }
+        }
+        selected
     };
     let Some(record) = record else {
+        if read_named.is_some() && !root && !params.contains_key("view") {
+            return Ok(Response {
+                status: "404 Not Found",
+                mime: "text/html",
+                body: empty_error_body(404),
+                location: None,
+                headers: Vec::new(),
+            });
+        }
         return Ok(message(
             "404 Not Found",
             format!(
@@ -439,7 +442,9 @@ fn route_inner(
                 {
                     "text/css; charset=windows-1251"
                 } else {
-                    "text/html; charset=windows-1251"
+                    // A KS script selects the charset in Output or in its HTML.
+                    // Do not override a document's META declaration.
+                    "text/html"
                 },
                 body: html,
                 location: None,
@@ -652,6 +657,45 @@ pub(crate) fn deletion_preview(request: &RequestContext) -> bool {
     }
     view.as_deref() == Some("1") && matches!(execute.as_deref(), None | Some("") | Some("0"))
 }
+
+impl RequestContext {
+    /// HTTP access policy for DB4 editors. KS retains all object-level
+    /// permissions, validation, duplicate checks and document writes.
+    pub(crate) fn editor_write_allowed(
+        &self,
+        path: &str,
+        command: &str,
+        query: &[(String, String)],
+    ) -> bool {
+        if self.user.is_none() || !matches!(path, "/20a" | "/20a/") {
+            return false;
+        }
+        let card = matches!(command, "statcard171" | "statcard111");
+        if self.method == "POST" {
+            return card || matches!(command, "ispravlenieForm" | "DeleteObject" | "mgmt");
+        }
+        // Only the creation link has write access via GET. An extra action
+        // or mode must not inherit the editor's normal POST permissions.
+        if !card
+            || self.method != "GET"
+            || query.len() != 2
+            || !self.body.is_empty()
+            || !self.form.is_empty()
+            || !self.uploads.is_empty()
+        {
+            return false;
+        }
+        // Both names must be present in the two decoded fields. Check before
+        // KS binds the parameters so duplicate names cannot mask each other.
+        query.iter().any(|(k, v)| k.eq_ignore_ascii_case("newstatcard") && v == "ok")
+            && query.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("prevdoc")
+                    && v.bytes().all(|b| b.is_ascii_digit())
+                    && v.parse::<u32>().is_ok_and(|oid| oid != 0)
+            })
+    }
+}
+
 /// The bankruptcy filter uses one POST for the report and a separate
 /// submit button for saving two shared defaults. Never promote the report
 /// or a mixed query/form request to a write transaction.
@@ -774,8 +818,7 @@ fn lane(target: &str, request: &RequestContext) -> Lane {
     if path != "/20a" && !path.starts_with("/20a/") {
         return Lane::Owner;
     }
-    // Use the execution router's action precedence and empty-query handling.
-    // A path looking like a UI form may select a different action in the query.
+    // Use the same path-before-query selector as the execution router.
     let dir = VirtualDir {
         path: "/20a".into(),
         ..Default::default()
@@ -1002,6 +1045,7 @@ fn lane(target: &str, request: &RequestContext) -> Lane {
                 | "hdoc"
                 | "doc"
                 | "Word"
+                | "word"
                 | "ispravlenieForm"
                 | "classifforispr"
                 | "gen_anshlag"
@@ -1170,34 +1214,57 @@ pub fn dispatch_http(
     .unwrap_or_else(|e| message("422 Unprocessable Content", e));
     if response.status == "200 OK" {
         if let Some((code, headers)) = metadata {
+            // The KS runtime has already decided whether streaming started
+            // or a successful request produced no content. Never leave bytes
+            // of a bodyless response on a persistent HTTP connection.
+            if matches!(code, 204 | 205 | 304) {
+                response.body.clear();
+            }
             response.status = match code {
-                // An empty KS form-save response keeps the current document
-                // open. A 200 with zero bytes replaces the form with a blank
-                // page. Preserve explicit downloads and non-save requests.
-                200 if response.body.is_empty()
-                    && (dir.mapped_to.eq_ignore_ascii_case("spdas.dbs")
-                        || (request.method == "POST"
-                            && request.uploads.is_empty()
-                            && request.form.iter().any(|(k, v)| k == "fser" && v == "1")
-                            && !headers
-                                .iter()
-                                .any(|(k, _)| k.eq_ignore_ascii_case("Content-Disposition")))) =>
-                {
-                    "204 No Content"
-                }
                 200 => "200 OK",
-                204 if response.body.is_empty() => "204 No Content",
+                201 => "201 Created",
+                202 => "202 Accepted",
+                203 => "203 Non-Authoritative Information",
+                204 => "204 No Content",
+                205 => "205 Reset Content",
+                206 => "206 Partial Content",
+                300 => "300 Multiple Choices",
                 301 => "301 Moved Permanently",
                 302 => "302 Found",
                 303 => "303 See Other",
                 304 => "304 Not Modified",
+                305 => "305 Use Proxy",
+                306 => "306 Unused",
+                307 => "307 Temporary Redirect",
+                308 => "308 Permanent Redirect",
                 400 => "400 Bad Request",
                 401 => "401 Unauthorized",
+                402 => "402 Payment Required",
                 403 => "403 Forbidden",
                 404 => "404 Not Found",
                 405 => "405 Method Not Allowed",
+                406 => "406 Not Acceptable",
+                407 => "407 Proxy Authentication Required",
+                408 => "408 Request Timeout",
                 409 => "409 Conflict",
+                410 => "410 Gone",
+                411 => "411 Length Required",
+                412 => "412 Precondition Failed",
+                413 => "413 Content Too Large",
+                414 => "414 URI Too Long",
+                415 => "415 Unsupported Media Type",
+                416 => "416 Range Not Satisfiable",
+                417 => "417 Expectation Failed",
+                418 => "418 I'm a teapot",
+                422 => "422 Unprocessable Content",
+                429 => "429 Too Many Requests",
                 500 => "500 Internal Server Error",
+                501 => "501 Not Implemented",
+                502 => "502 Bad Gateway",
+                503 => "503 Service Unavailable",
+                504 => "504 Gateway Timeout",
+                505 => "505 HTTP Version Not Supported",
+                506 => "506 Variant Also Negotiates",
                 _ => {
                     return message(
                         "501 Not Implemented",
@@ -1211,16 +1278,25 @@ pub fn dispatch_http(
     response
 }
 fn dispatch(engine: &Arc<Db4Engine>, sessions: &mut vm::Sessions, target: &str) -> Response {
-    route_inner(
+    let mut status = 200;
+    let response = route_inner(
         engine,
         target,
         &mut |dir, record, name| {
-            sessions.execute_scheduled(engine.clone(), dir, record, name, target)
+            let (code, body) = sessions.execute_scheduled(engine.clone(), dir, record, name, target)?;
+            status = code;
+            Ok(body)
         },
         None,
         None,
     )
-    .unwrap_or_else(|e| message("422 Unprocessable Content", e))
+    .unwrap_or_else(|e| message("422 Unprocessable Content", e));
+    match status {
+        200 => response,
+        401 => message("401 Unauthorized", "Timer access denied"),
+        403 => message("403 Forbidden", "Timer access denied"),
+        code => message("422 Unprocessable Content", format!("CheckUser stopped timer with status {code}")),
+    }
 }
 fn exchange_startup_needed(dir: &crate::db::VirtualDir) -> bool {
     dir.path.trim_end_matches('/') == "/20a"
@@ -1248,7 +1324,9 @@ fn start_dispatcher(
     let mut threads = Vec::with_capacity(worker_count);
     let (warm_tx, warm_rx) = tokio::sync::mpsc::channel(32);
     let mut warm_rx = Some(warm_rx);
-    let shared_catalogs = vm::SharedCatalogs::default();
+    let timers = crate::ks::scheduler::HttpTimers::default();
+    let mut shared_catalogs = vm::SharedCatalogs::default();
+    shared_catalogs.http_timers = Some(timers.clone());
     let layout = crate::pool_layout::Layout::new(worker_count, settings.interface_workers)
         .map_err(std::io::Error::other)?;
     let (workers, inboxes) = worker_channels(layout, settings.queue + 1);
@@ -1273,7 +1351,12 @@ fn start_dispatcher(
         };
         let mut warming = if index == 0 { warm_rx.take() } else { None };
         let shared_catalogs = shared_catalogs.clone();
-        let worker = std::thread::Builder::new()
+        let worker = std::thread::Builder::new();
+        // In unoptimized builds the KS expression dispatcher has large native
+        // frames, including the catalog's authentication call chain.
+        #[cfg(debug_assertions)]
+        let worker = worker.stack_size(32 * 1024 * 1024);
+        let worker = worker
             .name(format!("ks-runtime-{}", index + 1))
             .spawn(move || {
                 // Rc-based KS values stay on this thread. Startup objects,
@@ -1438,6 +1521,26 @@ fn start_dispatcher(
             })?;
         threads.push(worker);
     }
+    // A request can post At and wait before it returns, even with a single
+    // HTTP worker. Do not compete for its admission permit or its inbox.
+    // Daily and non-HTTP timers still use the owner and heavy pool.
+    let at_engine = Arc::new(engine.for_worker());
+    let at_monitor = monitor.clone();
+    let worker = std::thread::Builder::new().name("ks-at".into());
+    #[cfg(debug_assertions)]
+    let worker = worker.stack_size(32 * 1024 * 1024);
+    threads.push(worker.spawn(move || {
+        let mut sessions = vm::Sessions::replica(warm_tx, shared_catalogs);
+        while let Some(path) = timers.next() {
+            let id = at_monitor.start(&path, "At", true);
+            at_monitor.group(id, "At");
+            at_monitor.state(id, crate::monitor::State::Running);
+            let _scope = crate::execution::Scope::enter(Arc::new(Default::default()));
+            let response = dispatch(&at_engine, &mut sessions, &path);
+            at_monitor.response_error(id, &response);
+            finish_scheduled(&at_monitor, id, &response);
+        }
+    })?);
     Ok((Arc::new(Dispatcher {
         layout,
         workers,
@@ -1462,6 +1565,7 @@ pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()
     let settings = Arc::new(crate::settings::Store::load()?);
     crate::ks_policy::initialize(settings.active.ks_execution)?;
     crate::settings::initialize_jit(settings.active.ks_jit)?;
+    crate::settings::initialize_browser(settings.active.browser_controls)?;
     crate::runtime_logs::start_rotation(settings.active.log_retention_days)?;
     let host=settings.host.value.as_str();
     let listener = TcpListener::bind((host, port)).await?;
@@ -1736,6 +1840,10 @@ async fn connection_request(
             }
             let mut context = RequestContext {
                 target: parts[1].to_string(),
+                client_ip: stream.peer_addr().ok().and_then(|addr| match addr.ip() {
+                    std::net::IpAddr::V4(ip) => Some(ip),
+                    std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped(),
+                }),
                 monitor: Some((monitor.clone(), id)),
                 method: parts[0].to_string(),
                 protocol: parts[2].to_string(),
@@ -1767,13 +1875,17 @@ async fn connection_request(
                     break;
                 }
                 let value = value.trim();
+                // KS exposes only headers actually received. Do not accept two
+                // spellings of the same field after converting '-' to '_'.
+                if !matches!(key.as_str(), "authorization" | "proxy-authorization")
+                    && !key.is_empty()
+                    && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                {
+                    context.script_headers.push((key.to_ascii_uppercase().replace('-', "_"), value.to_owned()));
+                }
                 match key.as_str() {
                     "connection" => connection_tokens = value.to_ascii_lowercase(),
                     "authorization" => authorization = Some(value.to_owned()),
-                    "host" => context.host = value.into(),
-                    "cookie" => context.cookie = value.into(),
-                    "user-agent" => context.user_agent = value.into(),
-                    "if-modified-since" => context.if_modified_since = value.into(),
                     "if-none-match" => context.if_none_match = value.into(),
                     "content-length" => match value.parse::<usize>() {
                         Ok(n)

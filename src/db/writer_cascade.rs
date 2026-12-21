@@ -80,6 +80,7 @@ struct State {
     images: BTreeMap<String, Image>,
     archives: BTreeMap<String, Archive>,
     stages: usize,
+    refusal: Option<String>,
 }
 // The private images/readers belong to this executor's thread-local state.
 // Moving the guard to another executor would lose its rollback ownership.
@@ -320,6 +321,7 @@ impl Transaction {
             images: BTreeMap::new(),
             archives: BTreeMap::new(),
             stages: 0,
+            refusal: None,
         };
         CURRENT.with(|s| *s.borrow_mut() = Some(state));
         READERS.with(|s| s.borrow_mut().clear());
@@ -667,7 +669,20 @@ fn publish_entries(entries: &[Entry], receipt: bool) -> Result<(), String> {
     }
     Ok(())
 }
+/// A script may catch a database error and finish with an ordinary page.
+/// In that case related writes must still be rolled back.
+pub(super) fn refuse(error: &str) {
+    CURRENT.with(|slot| {
+        if let Some(s) = slot.borrow_mut().as_mut() {
+            s.refusal.get_or_insert_with(|| error.to_owned());
+        }
+    });
+}
+
 fn commit(s: &State) -> Result<(), String> {
+    if let Some(error) = &s.refusal {
+        return Err(error.clone());
+    }
     let started = std::time::Instant::now();
     // Avoid writing a doomed transaction journal after concurrent imports.
     // The authoritative check remains under MUTATIONS below.

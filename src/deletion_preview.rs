@@ -42,7 +42,8 @@ fn prune(jobs: &mut HashMap<String, Arc<Job>>) {
 }
 impl Request {
     pub fn parse(request: &RequestContext, path: &str) -> Option<Self> {
-        if !crate::server::deletion_preview(request) {
+        if !request.target.split_once('?').is_some_and(|(_,q)|q.split('&').next().is_some_and(|command|command.eq_ignore_ascii_case("deleteobject")))
+            || !crate::server::deletion_preview(request) {
             return None;
         }
         let user = request.user.as_ref()?;

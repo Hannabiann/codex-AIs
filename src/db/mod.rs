@@ -42,6 +42,7 @@ pub struct VirtualDir {
     pub bases: Vec<String>,
     pub access: Option<String>,
     pub auth: BTreeMap<String, ConfigValue>,
+    pub extended: BTreeMap<String, ConfigValue>,
     pub properties: BTreeMap<String, ConfigValue>,
 }
 #[derive(Debug, Default)]
@@ -1057,6 +1058,15 @@ impl Db4Engine {
         })
     }
     pub fn lookup_record(&self, oid: u32, preferred: &str) -> Result<RecordLookup, String> {
+        Ok(match self.lookup_versioned(oid, preferred)? {
+            RecordLookup::Present((record, _)) => RecordLookup::Present(record),
+            RecordLookup::Deleted => RecordLookup::Deleted,
+            RecordLookup::Missing => RecordLookup::Missing,
+        })
+    }
+    // A KS Document keeps the MainKey version of the very same record
+    // it opened. Looking it up separately can pair an old body with a new Ver.
+    fn lookup_versioned(&self, oid: u32, preferred: &str) -> Result<RecordLookup<(Record, u16)>, String> {
         let Some(v) = self.volume_id(preferred)? else {
             return Ok(RecordLookup::Missing);
         };
@@ -1067,7 +1077,8 @@ impl Db4Engine {
             if entry.block == u32::MAX {
                 return Ok(RecordLookup::Deleted);
             }
-            index.record(entry).map(RecordLookup::Present)
+            let revision = entry.checksum;
+            index.record(entry).map(|r| RecordLookup::Present((r, revision)))
         })
     }
     fn record_payload(&self, oid: u32, preferred: &str) -> Result<Option<Vec<u8>>, String> {
@@ -1271,8 +1282,10 @@ fn registry_config(records: &[Record], parent: u32) -> BTreeMap<String, ConfigVa
         let name = decode(name);
         let value = match decode(kind).as_str() {
             "REG_SZ" => ConfigValue::Text(value),
-            "REG_DWORD" => match value.parse::<u32>() {
-                Ok(n) => ConfigValue::Integer(n as i32),
+            "REG_DWORD" => match value.parse::<i64>() {
+                // The native directory enumerator saturates signed long
+                // before handing a numeric property to a startup script.
+                Ok(n) => ConfigValue::Integer(n.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
                 Err(_) => ConfigValue::Invalid(format!("invalid REG_DWORD for {name}")),
             },
             _ => continue,
@@ -1352,6 +1365,15 @@ fn registry_dirs(records: &[Record]) -> Result<Vec<VirtualDir>, String> {
             })
             .collect();
         bases.sort_by_key(|x| x.0);
+        let subkey = |name: &str| {
+            records.iter()
+                .find(|r| r.integer(3) == Some(parent)
+                    && r.string(1).map(decode).as_deref() == Some(name)
+                    && r.string(4).is_none())
+                .and_then(|r| r.integer(0x400))
+                .map(|id| registry_config(records, id))
+                .unwrap_or_default()
+        };
         out.push(VirtualDir {
             path: path.clone(),
             title: entries.get("Comment").cloned().unwrap_or_default(),
@@ -1360,16 +1382,8 @@ fn registry_dirs(records: &[Record]) -> Result<Vec<VirtualDir>, String> {
             bases: bases.into_iter().map(|x| x.1).collect(),
             properties: registry_config(records, parent),
             access: entries.get("Access").cloned(),
-            auth: records
-                .iter()
-                .find(|r| {
-                    r.integer(3) == Some(parent)
-                        && r.string(1).map(decode).as_deref() == Some("AuthParam")
-                        && r.string(4).is_none()
-                })
-                .and_then(|r| r.integer(0x400))
-                .map(|id| registry_config(records, id))
-                .unwrap_or_default(),
+            auth: subkey("AuthParam"),
+            extended: subkey("Config"),
         });
     }
     Ok(out)

@@ -1,5 +1,5 @@
 use crate::{
-    db::{decode, fields::Record},
+    db::fields::Record,
     ks,
 };
 #[path = "distribution.rs"]
@@ -43,7 +43,7 @@ pub fn execute_with_startup(
     object: &str,
 ) -> Result<Vec<u8>, VmError> {
     let mut runtime = create_runtime(engine, dir.clone())?;
-    let ast = runtime.record_program(record, 3, object, str::to_owned).map_err(VmError)?
+    let ast = runtime.record_program(record, 3, object).map_err(VmError)?
         .ok_or_else(|| VmError(format!("{object}: executable attribute missing")))?;
     let html = runtime
         .render(&ast)
@@ -60,13 +60,15 @@ fn create_runtime<'a>(
     engine: impl std::ops::Deref<Target = crate::db::Db4Engine> + Clone + 'a,
     dir: crate::db::VirtualDir,
 ) -> Result<ks::runtime::Runtime<'a>, VmError> {
-    create_runtime_mode(engine, dir, false)
+    create_runtime_mode(engine, dir, false, None, Default::default()).map(|(runtime, _)| runtime)
 }
 fn create_runtime_mode<'a>(
     engine: impl std::ops::Deref<Target = crate::db::Db4Engine> + Clone + 'a,
     dir: crate::db::VirtualDir,
     replica: bool,
-) -> Result<ks::runtime::Runtime<'a>, VmError> {
+    catalog: Option<&ks::database::CatalogMounts>,
+    names: ks::runtime::shared_state::CatalogNames,
+) -> Result<(ks::runtime::Runtime<'a>, Option<ks::runtime::shared_state::Defaults>), VmError> {
     let root = engine
         .volumes
         .first()
@@ -74,7 +76,10 @@ fn create_runtime_mode<'a>(
         .ok_or_else(|| VmError("data root missing".into()))?
         .to_owned();
     let schema = engine.schema_for_dir(&dir).map_err(VmError)?;
-    let host = crate::db::context::Contexts::new(engine.clone(), &dir).map_err(VmError)?;
+    let mut host = crate::db::context::Contexts::new(engine.clone(), &dir).map_err(VmError)?;
+    if let Some(catalog) = catalog {
+        ks::database::DatabaseHost::restore_catalog(&mut host, catalog).map_err(VmError)?;
+    }
     let mut runtime = ks::runtime::Runtime::new(&dir.path)
         .with_schema(schema)
         .with_directory_properties(&dir.properties)
@@ -82,8 +87,14 @@ fn create_runtime_mode<'a>(
         .with_database_host(host)
         .with_registry(&engine.registry)
         .with_application_config(&engine.web_config)
-        .with_http_paths(&engine.virtual_dirs)
+        .with_http_paths(&engine.virtual_dirs, names)
         .with_replica_startup(replica);
+    // A transferable startup has already run on the catalog owner. Reusing
+    // its state must not execute I/O, timer or registry calls a second time.
+    if catalog.is_some() {
+        return Ok((runtime, None));
+    }
+    let defaults = if replica { None } else { runtime.startup_defaults() };
     if let Some(startup) = engine.named(&dir.mapped_to, "startup").map_err(VmError)? {
         if let Err(e) = runtime.load_startup_record(&startup) {
             let diagnostic = runtime.take_error_diagnostic();
@@ -98,7 +109,7 @@ fn create_runtime_mode<'a>(
             );
         }
     }
-    Ok(runtime)
+    Ok((runtime, defaults))
 }
 #[derive(Default)]
 pub struct Sessions {
@@ -107,7 +118,12 @@ pub struct Sessions {
     owner: Option<tokio::sync::mpsc::Sender<WarmRequest>>,
     shared_catalogs: SharedCatalogs,
 }
-pub(crate) type SharedCatalogs = std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, std::sync::Arc<ks::runtime::shared_state::Globals>>>>;
+#[derive(Clone, Default)]
+pub(crate) struct SharedCatalogs {
+    pub(crate) http_timers: Option<ks::scheduler::HttpTimers>,
+    directories: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, std::sync::Arc<ks::runtime::shared_state::Globals>>>>,
+    names: ks::runtime::shared_state::CatalogNames,
+}
 pub(crate) struct WarmRequest {
     pub dir: crate::db::VirtualDir,
     pub reply: std::sync::mpsc::Sender<Result<std::sync::Arc<ks::runtime::shared_state::Globals>, String>>,
@@ -142,6 +158,7 @@ impl Sessions {
         self.runtimes
             .values()
             .flat_map(|r| r.scheduler.snapshot())
+            .chain(self.shared_catalogs.http_timers.iter().flat_map(|timers|timers.snapshot()))
             .collect()
     }
     pub fn daily_time(&self, path: &str) -> Option<u16> {
@@ -213,20 +230,23 @@ impl Sessions {
         object: &str,
         request: &crate::server::RequestContext,
     ) -> Result<(Vec<u8>, u16, Vec<(String, String)>), VmError> {
-        // admin/pref lists descriptors created by the configured users startup.
-        // Do not invent filenames or share scope-bound KS functions/DB handles.
-        if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") && object == "pref" {
-            if let Some(crate::db::ConfigValue::Text(script)) = engine.web_config.get("AuthScript")
-            {
-                if let Some(users) = engine
-                    .virtual_dirs
-                    .iter()
-                    .find(|d| d.mapped_to.eq_ignore_ascii_case(script))
-                {
-                    self.ensure_runtime(engine.clone(), users)?;
-                }
+        // Authentication runs in the catalog which registered CheckUser.
+        // The HTTP ACL has already been checked, before any KS invocation.
+        let identity = if request.user.is_some() {
+            let users = match engine.web_config.get("AuthScript") {
+                Some(crate::db::ConfigValue::Text(script)) => engine.virtual_dirs.iter()
+                    .find(|d| d.mapped_to.eq_ignore_ascii_case(script)),
+                _ => None,
+            }.ok_or_else(|| VmError("Authentication catalog missing".into()))?;
+            self.ensure_runtime(engine.clone(), users)?;
+            match self.runtimes.get_mut(&users.path).unwrap()
+                .check_identity(dir, request).map_err(VmError)? {
+                Some(identity) => Some(identity),
+                None => return Ok((b"Authorization required".to_vec(), 401, vec![
+                    ("WWW-Authenticate".into(), "BASIC realm=\"KODEKS\"".into()),
+                ])),
             }
-        }
+        } else { None };
         self.ensure_runtime(engine.clone(), dir)?;
         if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") && object == "pref" {
             let descriptors = self
@@ -244,6 +264,10 @@ impl Sessions {
         let cascade=if (dir.path.trim_end_matches('/')=="/20a" && object.eq_ignore_ascii_case("DeleteObject")
             && request.method=="POST" && request.user.is_some() && !crate::server::deletion_preview(request))
             || kod_restore::classic_save(request)
+            // The access database can be the last of several volumes
+            // updated by a single account request. Commit them together.
+            || (dir.path.trim_end_matches('/') == "/99" && object.eq_ignore_ascii_case("createnewuser")
+                && request.user.is_some())
             || (dir.path.trim_end_matches('/') == "/20a" && object == "mgmt"
                 && request.method == "POST" && request.user.is_some()
                 && request.form.iter().any(|(name, _)| name.eq_ignore_ascii_case("sdir")))
@@ -273,7 +297,7 @@ impl Sessions {
                 self.runtimes.get_mut(&dir.path).unwrap().load_system_settings_view().map_err(VmError)?;
             }
             if let Some((code, message)) = self.runtimes.get_mut(&dir.path).unwrap()
-                .begin_request(request).map_err(VmError)? {
+                .begin_request(request, identity).map_err(VmError)? {
                 return Ok((encoding_rs::WINDOWS_1251.encode(message).0.into_owned(), code,
                     vec![("Content-Type".into(), "text/plain; charset=windows-1251".into())]));
             }
@@ -350,7 +374,7 @@ impl Sessions {
                 // KS/SQL scan runs; the runtime enables this only for mode=1.
                 || object.eq_ignore_ascii_case("regletters")
                 || object.eq_ignore_ascii_case("DeleteObject") && crate::server::deletion_preview(request)
-                    && record.source().is_some_and(|s| crate::ks::source_compat::delete_preview_source(&decode(s))))
+                    && crate::ks_policy::enabled(crate::ks_policy::Shortcut::DeleteTraversal))
                 && dir.mapped_to.eq_ignore_ascii_case("spb.dbs")
                 && matches!(request.method.as_str(), "GET" | "POST")
             {
@@ -366,12 +390,6 @@ impl Sessions {
             if dir.path.trim_end_matches('/') == "/20a" && object == "ispravlenieForm" && request.target.split('&').any(|p| p == "bkod=1") && request.method == "GET" {
                 body = kod_restore::decorate(body);
             }
-            if dir.path.trim_end_matches('/')=="/20a" && object=="adminsettings" {
-                if let Err(error) = self.runtimes.get_mut(&dir.path).unwrap().commit_system_settings() {
-                    return Ok(system_settings::save_error(&error));
-                }
-                body=system_settings::decorate(&self.runtimes[&dir.path].settings_revision,body).map_err(VmError)?;
-            }
             if object == "raspred_settings" {
                 body = distribution::decorate_compiled(
                     &engine,
@@ -384,12 +402,20 @@ impl Sessions {
             let (code, mut headers) = self.runtimes[&dir.path]
                 .response_headers(body.is_empty())
                 .map_err(VmError)?;
-            if code < 400 {
+            self.runtimes[&dir.path].complete_error_body(code, &mut body, &mut headers);
+            let successful = code < 400 && !self.runtimes[&dir.path].failed_output_status();
+            if successful {
                 self.runtimes[&dir.path].verify_letter_attachment(request).map_err(VmError)?;
                 self.runtimes[&dir.path].verify_package().map_err(VmError)?;
+                if dir.path.trim_end_matches('/')=="/20a" && object=="adminsettings" {
+                    if let Err(error) = self.runtimes.get_mut(&dir.path).unwrap().commit_system_settings() {
+                        return Ok(system_settings::save_error(&error));
+                    }
+                    body=system_settings::decorate(&self.runtimes[&dir.path].settings_revision,body).map_err(VmError)?;
+                }
             }
             if let Some(guard) = settings_file {
-                if code < 400 { guard.commit().map_err(VmError)?; }
+                if successful { guard.commit().map_err(VmError)?; }
                 body = distribution::blocking::decorate(&guard, request, body).map_err(VmError)?;
                 headers.push(("Cache-Control".into(), "no-store".into()));
             }
@@ -398,6 +424,16 @@ impl Sessions {
             }
             Ok((body, code, headers))
         })();
+        if let Some(status) = self.runtimes[&dir.path].archive_denial() {
+            let mut headers = vec![("Content-Type".into(), "text/plain; charset=utf-8".into())];
+            let text = if status == 405 {
+                headers.push(("Allow".into(), "POST".into()));
+                "Изменения в архиве принимаются только через POST."
+            } else {
+                "Нет доступа к записи выбранных объектов архива."
+            };
+            result = Ok((text.as_bytes().to_vec(), status, headers));
+        }
         if self.runtimes[&dir.path].receipt_archive_occupied() {
             result = Ok(("Файл ответа уже существует. Статус и вложение не изменены.".as_bytes().to_vec(),
                 409, vec![("Content-Type".into(), "text/plain; charset=utf-8".into())]));
@@ -409,7 +445,8 @@ impl Sessions {
             result=Err(VmError(crate::db::writer::cascade::conflict_error()));
         }
         if let Some(cascade)=cascade {
-            if result.as_ref().is_ok_and(|(_,code,_)|*code<400) {
+            if result.as_ref().is_ok_and(|(_,code,_)|*code<400)
+                && !self.runtimes[&dir.path].failed_output_status() {
                 if let Err(error)=cascade.commit(){result=Err(VmError(error));}
             }else{drop(cascade);}
         }
@@ -421,21 +458,20 @@ impl Sessions {
             } else {
                 crate::runtime_logs::error_detail("KS", &format!("url={} error={}", crate::runtime_logs::diagnostic_url(&request.target), e.0), &diagnostic);
             }
-            if dir.path.trim_end_matches('/') == "/20a" && matches!(request.method.as_str(), "GET" | "HEAD") {
-                if let Some(html) = registry_html::missing_definition(&request.target, object, &e.0) {
-                    result = Ok((html.into_bytes(), 404, vec![
-                        ("Content-Type".into(), "text/html; charset=utf-8".into()),
-                        ("Cache-Control".into(), "no-store".into()),
-                    ]));
-                }
-            }
         }
-        self.runtimes.get_mut(&dir.path).unwrap().end_request();
+        // The transport may already have a response for a failed KS request.
+        // Only expose this after all rollback and error handling. The internal
+        // failure still invalidates the worker and cannot turn into a commit.
+        let runtime = self.runtimes.get_mut(&dir.path).unwrap();
+        let page = result.as_ref().err()
+            .filter(|e| !crate::db::writer::cascade::is_conflict(&e.0))
+            .and_then(|_| runtime.script_error_page());
+        runtime.end_request();
         if self.owner.is_some() && crate::execution::cancelled()
             || object.eq_ignore_ascii_case("DeleteObject") && result.is_err() {
             self.runtimes.remove(&dir.path);
         }
-        result
+        page.map_or(result, Ok)
     }
     pub fn execute_scheduled(
         &mut self,
@@ -444,7 +480,29 @@ impl Sessions {
         record: &Record,
         object: &str,
         target: &str,
-    ) -> Result<Vec<u8>, VmError> {
+    ) -> Result<(u16, Vec<u8>), VmError> {
+        // Internal timer names and resources dispatch directly. Ordinary
+        // entries go through the registered callback without a login. This
+        // rule belongs only to the private At queue, never to HTTP.
+        if !object.starts_with('~') && !object.contains('.') {
+            let configured = match engine.web_config.get("AuthScript") {
+                Some(crate::db::ConfigValue::Text(script)) if !script.is_empty() => Some(script),
+                _ => None,
+            };
+            if let Some(script) = configured {
+                let users = engine.virtual_dirs.iter()
+                    .find(|d| d.mapped_to.eq_ignore_ascii_case(script))
+                    .ok_or_else(|| VmError("Authentication catalog missing".into()))?;
+                self.ensure_runtime(engine.clone(), users)?;
+                let status = self.runtimes.get_mut(&users.path).unwrap()
+                    .check_timer_access(dir, target).map_err(VmError)?;
+                if !matches!(status, 0 | 200) {
+                    return Ok((status, Vec::new()));
+                }
+            } else if dir.access.is_some() || dir.auth.contains_key("Access") {
+                return Ok((401, Vec::new()));
+            }
+        }
         self.ensure_runtime(engine, dir)?;
         let result = (|| {
             self.runtimes
@@ -460,20 +518,13 @@ impl Sessions {
             crate::runtime_logs::error_detail("At KS", &format!("url={} error={}", crate::runtime_logs::diagnostic_url(target), e.0), &diagnostic);
         }
         // Queue objects and signals are shared across the catalog's executors.
-        if object == "~mp_at" {
-            if let Err(VmError(message)) = &result {
-                if let Err(error) = self
-                    .runtimes
-                    .get_mut(&dir.path)
-                    .unwrap()
-                    .fail_scheduled_job(message)
-                {
-                    crate::runtime_logs::error("At queue failure status", &error);
-                }
+        if let Err(VmError(message)) = &result {
+            if let Err(error) = self.runtimes.get_mut(&dir.path).unwrap().fail_scheduled_job(message) {
+                crate::runtime_logs::error("At queue failure status", &error);
             }
         }
         self.runtimes.get_mut(&dir.path).unwrap().end_request();
-        result
+        result.map(|body| (200, body))
     }
     fn ensure_runtime(
         &mut self,
@@ -490,7 +541,7 @@ impl Sessions {
             let profile = std::env::var_os("KODEKS_PROFILE")
                 .is_some_and(|s| s == "1")
                 .then(std::time::Instant::now);
-            let ready = self.shared_catalogs.read()
+            let ready = self.shared_catalogs.directories.read()
                 .map_err(|_| VmError("KS catalog state poisoned".into()))?.get(&dir.path).cloned();
             let globals = if ready.is_some() { ready } else if let Some(owner) = &self.owner {
                 let (reply, receive) = std::sync::mpsc::channel();
@@ -509,8 +560,10 @@ impl Sessions {
                 })
             } else { None };
             let wait = profile.map(|t| t.elapsed()).unwrap_or_default();
-            let mut runtime =
-                match create_runtime_mode(engine.clone(), dir.clone(), self.owner.is_some()) {
+            let catalog = globals.as_ref().and_then(|g| g.catalog());
+            let attached = catalog.is_some();
+            let (mut runtime, defaults) =
+                match create_runtime_mode(engine.clone(), dir.clone(), self.owner.is_some(), catalog, self.shared_catalogs.names.clone()) {
                     Ok(r) => r,
                     Err(e) => {
                         crate::runtime_logs::error("KS initialization", &format!("{}: {}", dir.path, e.0));
@@ -520,28 +573,22 @@ impl Sessions {
                         return Err(e);
                     }
                 };
-            if self.owner.is_some() {
-                runtime.make_http_replica();
-            }
             let loaded = profile.map(|t| t.elapsed()).unwrap_or_default();
-            let globals = runtime.share_startup(globals).map_err(VmError)?;
+            runtime.scheduler.attach(self.shared_catalogs.http_timers.clone());
+            let globals = runtime.share_startup(globals, defaults).map_err(VmError)?;
             if let Some(started) = profile {
                 eprintln!(
-                    "KS startup profile: dir={} replica={} owner_wait_us={} load_us={} share_us={}",
-                    dir.path, self.owner.is_some(), wait.as_micros(), (loaded - wait).as_micros(),
+                    "KS startup profile: dir={} replica={} attached={} owner_wait_us={} load_us={} share_us={}",
+                    dir.path, self.owner.is_some(), attached, wait.as_micros(), (loaded - wait).as_micros(),
                     (started.elapsed() - loaded).as_micros(),
                 );
             }
             if self.owner.is_none() {
-                self.shared_catalogs.write().map_err(|_| VmError("KS catalog state poisoned".into()))?
+                self.shared_catalogs.directories.write().map_err(|_| VmError("KS catalog state poisoned".into()))?
                     .insert(dir.path.clone(), globals);
             }
             // Failed startup never activates its pending At tasks.
             self.runtimes.insert(dir.path.clone(), runtime);
-        }
-        if dir.path.trim_end_matches('/') == "/20a" && crate::db::writer::epoch() != 0 {
-            distribution::refresh(&engine, dir, self.runtimes.get_mut(&dir.path).unwrap())
-                .map_err(VmError)?;
         }
         Ok(())
     }
@@ -554,21 +601,8 @@ impl Sessions {
         let runtime = self.runtimes.get_mut(&dir.path).unwrap();
         // Work size is determined by the connected court database. Ordinary
         // requests, cascades and reports have no instruction-count quota.
-        runtime.prepare_archive_entry(record).map_err(VmError)?;
-        let exchange_settings = object.eq_ignore_ascii_case("senddocs") && runtime.request_mode_is("3");
-        let receipt_ids = object.eq_ignore_ascii_case("processingEletters")
-            && runtime.request_mode_is("getReceivedDocsIds");
-        let ast = runtime.record_program(record, 3, &format!("{}/{}", dir.mapped_to, object), |source| {
-            if exchange_settings {
-                return ks::source_compat::exchange_settings(source).into_owned();
-            }
-            if receipt_ids {
-                if let Some(adapted) = ks::source_compat::received_ids(source) {
-                    return adapted;
-                }
-            }
-            ks::source_compat::request_source(object, source).into_owned()
-        }).map_err(VmError)?.ok_or_else(|| VmError(format!("{object}: executable attribute missing")))?;
+        let ast = runtime.record_program(record, 3, &format!("{}/{}", dir.mapped_to, object))
+            .map_err(VmError)?.ok_or_else(|| VmError(format!("{object}: executable attribute missing")))?;
         let rendered = runtime.render(&ast);
         // Failed reports must not leak their timings into the next request.
         runtime.finish_function_profile();
@@ -579,8 +613,9 @@ impl Sessions {
                 runtime.instruction_count()
             );
         }
+        let controls = crate::settings::browser_controls();
         let html = if let Some(bytes) = runtime.take_binary_output() {
-            if !bytes.trim_ascii_start().starts_with(b"<") {
+            if !controls || !bytes.trim_ascii_start().starts_with(b"<") {
                 return Ok(bytes);
             }
             let (_, headers) = runtime.response_headers(false).map_err(VmError)?;
@@ -594,8 +629,9 @@ impl Sessions {
         if html.is_empty() {
             return Ok(Vec::new());
         }
-        let html = crate::classifier_html::adapt(html, object);
-        let html = registry_html::adapt(html);
+        let html = if controls {
+            registry_html::adapt(crate::classifier_html::adapt(html))
+        } else { html };
         let html = if dir.mapped_to.eq_ignore_ascii_case("admin.dbs") { crate::runtime_logs::admin_html(html, object) } else { html };
         let (bytes, _, bad) = encoding_rs::WINDOWS_1251.encode(&html);
         if bad {

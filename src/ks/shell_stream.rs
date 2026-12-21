@@ -4,6 +4,9 @@ use std::io::{Read, Write};
 
 impl Runtime<'_> {
     pub(super) fn shell_stream(&mut self, values: &[Value]) -> Result<Value, Fault> {
+        if self.bras_export_allowed && values.len() == 5 {
+            return self.execute_file_batch(values);
+        }
         let [command, directory, input, output, errors, wait] = values else {
             return Err(
                 "Shell.ExecuteStart expects command, directory, stdin, stdout, stderr, wait".into(),

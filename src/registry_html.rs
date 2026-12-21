@@ -2,42 +2,6 @@
 //! Leave the KS sources, document data and HTTP parameter names intact.
 use std::sync::LazyLock;
 
-/// Explain missing menu targets only when the lookup that failed was for
-/// the requested definition itself. A broken reference inside a case is a
-/// different error and must still reach the ordinary KS diagnostic handler.
-pub(super) fn missing_definition(target: &str, object: &str, error: &str) -> Option<String> {
-    if !object.eq_ignore_ascii_case("convertToExcel") {
-        return None;
-    }
-    let (_, query) = target.split_once('?')?;
-    let mut args = query.split('&').filter(|s| !s.is_empty());
-    if !args.next()?.eq_ignore_ascii_case(object) {
-        return None;
-    }
-    let (key, value) = args.next()?.split_once('=')?;
-    if !key.eq_ignore_ascii_case("reestroid")
-        || !matches!(args.next(), None | Some("viewtoolbar=1"))
-        || args.next().is_some()
-    {
-        return None;
-    }
-    let id = value.parse::<u32>().ok()?;
-    if id == 0 || error != format!("{object}: KS throw: Record not found ({id})") {
-        return None;
-    }
-    Some(format!(
-        r#"<!doctype html><html lang="ru"><meta charset="utf-8">
-<title>Не найдено описание реестра</title>
-<main style="font:16px/1.5 system-ui,sans-serif;max-width:45em;margin:4em auto;padding:0 1em">
-<h1 style="font-size:1.4em">Не найдено описание реестра № {id}</h1>
-<p>В подключённых томах нет объекта {id}. Для формирования таблицы требуется описание реестра.</p>
-<p>Администратору следует проверить подключение тома генератора и комплект обновления АИС.
-При необходимости восстановите описание из проверенного файла .kod с этим номером.</p>
-<p><a href="?gen_reestrz&amp;">К списку реестров</a> · <a href="?ispravlenieForm&amp;codex_restore=1">Восстановление для администратора</a></p>
-</main></html>"#
-    ))
-}
-
 // A VirtualText.copyTo(Output()) switches the renderer to bytes even for
 // ordinary HTML. Only re-enter the page renderer for forms in the legacy
 // encoding. Never decode a document download or a different response type.
@@ -67,7 +31,7 @@ pub(super) fn streamed_form(bytes: &[u8], headers: &[(String, String)]) -> Optio
     }
     static UI: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
         regex::bytes::Regex::new(
-            r#"(?-u)id="(?:registrybuttons|filtr|id__form)"|childWindow\.addEventListener\('unload'|window\.returnValue"#,
+            r#"(?-u)id="(?:registrybuttons|filtr|id__form)"|childWindow\.addEventListener\('unload'|window\.returnValue|function showSelect\("#,
         )
         .unwrap()
     });

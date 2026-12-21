@@ -1,74 +1,14 @@
 //! Editor for the court distribution settings stored under the /20a path key.
 use crate::{
     auth,
-    db::{self, Db4Engine, VirtualDir},
+    db::{self, Db4Engine},
     ks::runtime::Runtime,
     server::RequestContext,
 };
 #[path = "distribution_file.rs"]
 pub(super) mod blocking;
 
-const SETTING_NAMES: &[&str] = &[
-    "AutoRaspred",
-    "KolRaspred",
-    "SostRaspred",
-    "BokRaspred",
-    "BankRaspred",
-    "ConfRaspred",
-    "AddJudeToStat",
-    "ChangeJudeKP",
-    "showcheckjudes",
-    "showallraspred",
-    "Novye_Obstoyat",
-    "threejudraspred",
-    "Raspred_AutoBok",
-    "Raspred_AutoBok_Kategory",
-    "Raspred_ShowDateAndPom",
-    "ShowDay",
-    "KPUKP",
-    "RaznBal",
-    "TTRobesp",
-    "Raspred_ShowPereraspedJude",
-    "Raspred_ShowJudesFrom",
-    "Raspred_P_Old_Jude",
-    "Raspred_Full_Pereraspred",
-    "Raspred_Sort",
-    "JudeCodFreeze",
-    "JudeCodFreezeSod",
-    "ReestrJudeRaspred",
-    "ReestrKolRaspred",
-    "ReestrSostRaspred",
-    "ReestrBankRaspred",
-    "Raspred_TimeToNazn",
-    "ShowPrNumber",
-    "Raspred_ShowDeclarant",
-    "RaspredReadOnly",
-    "PereraspredReadOnly",
-    "Raspred_Random",
-    "RepeatDelKP",
-    "Raspred_UseBlockInnForJudges",
-];
-
-fn branch(engine: &Db4Engine, dir: &VirtualDir) -> Result<u32, String> {
-    let r = &engine.registry;
-    let mut found = None;
-    for &id in &r.key(r.root)?.children {
-        if r.query(id, "Path")?.is_some_and(|e| {
-            e.value
-                .trim_end_matches('/')
-                .eq_ignore_ascii_case(dir.path.trim_end_matches('/'))
-        }) {
-            if found.replace(id).is_some() {
-                return Err("Неоднозначный каталог распределения".into());
-            }
-        }
-    }
-    found.ok_or_else(|| "Каталог распределения отсутствует в config.db4".into())
-}
 type Reply = (Vec<u8>, u16, Vec<(String, String)>);
-pub(crate) fn setting_names() -> Vec<&'static str> {
-    SETTING_NAMES.to_vec()
-}
 fn compiled_token(request: &RequestContext) -> Result<String, String> {
     static TOKENS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, String>>> =
         std::sync::OnceLock::new();
@@ -128,35 +68,6 @@ pub(super) fn decorate_compiled(
         + 1;
     html.insert_str(end,&format!("<input type=\"hidden\" name=\"codex_token\" value=\"{}\"><input type=\"hidden\" name=\"codex_version\" value=\"{}\">",compiled_token(request)?,compiled_version(engine,runtime)?));
     Ok(encoding_rs::WINDOWS_1251.encode(&html).0.into_owned())
-}
-pub(super) fn refresh(
-    engine: &Db4Engine,
-    dir: &VirtualDir,
-    runtime: &mut Runtime,
-) -> Result<(), String> {
-    let Some(config) = engine.volumes.first() else {
-        return Ok(());
-    };
-    let generation = db::writer::generation(&config.path);
-    if generation == runtime.distribution_generation {
-        return Ok(());
-    }
-    let key = branch(engine, dir)?;
-    // All HTTP executors must observe calendar ACL updates as well as the
-    // distribution settings after a config.db4 commit.
-    let mut names = setting_names();
-    names.push("AccessByUserForMakeVacation");
-    let entries = db::writer::settings::read(&config.path, key, &names)?;
-    for name in names {
-        if !entries.iter().any(|e| e.name.eq_ignore_ascii_case(name)) {
-            runtime.clear_directory_setting(name);
-        }
-    }
-    for e in entries {
-        runtime.update_directory_setting(&e.name, &e.value, e.kind == "REG_DWORD")?;
-    }
-    runtime.distribution_generation = generation;
-    Ok(())
 }
 fn reply(code: u16, html: String) -> Reply {
     let bytes = encoding_rs::WINDOWS_1251.encode(&html).0.into_owned();

@@ -531,15 +531,130 @@ fn number_rk(n: f64) -> Option<u32> {
     }
     None
 }
-fn replace_cell(r: &mut Record, value: &str) -> Result<()> {
+// Excel's Russian entry rules are applied to string values assigned by the
+// local script. The workbook's text format (@) must preserve leading zeros.
+// A period is a date separator here; the decimal separator is a comma.
+fn date_input(text: &str, year: i64) -> Option<f64> {
+    let sep = if text.contains('.') { '.' } else { '-' };
+    let parts = text.split(sep).collect::<Vec<_>>();
+    if !matches!(parts.len(), 2 | 3)
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let a = parts[0].parse::<i64>().ok()?;
+    let b = parts[1].parse::<i64>().ok()?;
+    let expand = |n| match n {
+        0..=29 => 2000 + n,
+        30..=99 => 1900 + n,
+        _ => n,
+    };
+    let (year, month, day) = if let Some(p) = parts.get(2) {
+        let c = p.parse::<i64>().ok()?;
+        if parts[0].len() == 4 {
+            (a, b, c)
+        } else {
+            (expand(c), b, a)
+        }
+    } else if b > 12 && (1..=12).contains(&a) && (parts[1].len() == 2 || parts[1].len() == 4) {
+        (expand(b), a, 1)
+    } else {
+        (year, b, a)
+    };
+    if !(1900..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let parts = [year, month - 1, day, 0, 0, 0, 0];
+    let d = super::super::date::Date::from_parts(parts).ok()?;
+    if d.parts() != parts {
+        return None;
+    }
+    Some(if d.ole() < 61.0 {
+        d.ole() - 1.0
+    } else {
+        d.ole()
+    })
+}
+fn input_number(value: &str, year: i64) -> Option<f64> {
+    let text = value.trim();
+    if text.is_empty() || text.len() > 128 {
+        return None;
+    }
+    if text.contains(':') {
+        let mut parts = text.split(':');
+        let h = parts.next()?.parse::<u32>().ok()?;
+        let m = parts.next()?.parse::<u32>().ok()?;
+        let s = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+        if h > 9999 || m >= 60 || s >= 60 || parts.next().is_some() {
+            return None;
+        }
+        return Some(f64::from(3600 * h + 60 * m + s) / 86400.0);
+    }
+    if let Some((left, right)) = text.split_once('/') {
+        let num = left.parse::<i64>().ok()?;
+        let den = right.parse::<u64>().ok()?;
+        return (den != 0).then(|| num as f64 / den as f64);
+    }
+    if text.contains('.')
+        || text.get(1..).is_some_and(|s| s.contains('-')) && !text.contains(['e', 'E'])
+    {
+        return date_input(text, year);
+    }
+    let percent = text.ends_with('%');
+    let number = text.strip_suffix('%').unwrap_or(text).trim_end();
+    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
+    let exp = exponent.parse::<i16>().ok()?;
+    let negative = mantissa.starts_with('-');
+    let unsigned = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
+    let (integer, fraction) = unsigned.split_once(',').unwrap_or((unsigned, ""));
+    let mut parts = integer.split([' ', '\u{a0}']);
+    let head = parts.next()?;
+    let mut normalized = String::from(head);
+    for p in parts {
+        if p.len() != 3 || head.is_empty() || head.len() > 3 {
+            return None;
+        }
+        normalized.push_str(p);
+    }
+    normalized.push_str(fraction);
+    if normalized.is_empty() || !normalized.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let significant = normalized.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some(0.0);
+    }
+    // Excel retains at most 15 significant decimal digits on entry.
+    let digits = significant.len().min(15);
+    let power = i32::from(exp) + (significant.len() - digits) as i32
+        - fraction.len() as i32
+        - if percent { 2 } else { 0 };
+    let n = format!(
+        "{}{}e{power}",
+        if negative { "-" } else { "" },
+        &significant[..digits]
+    )
+    .parse::<f64>()
+    .ok()?;
+    n.is_finite().then_some(n)
+}
+fn replace_cell(r: &mut Record, value: &str, text_format: bool, year: i64) -> Result<()> {
     let base = r.data.get(..6).ok_or("invalid LabelSst cell")?.to_vec();
     r.data = base;
     if value.is_empty() {
         r.kind = 0x201;
         return Ok(());
     }
-    if let Ok(n) = value.parse::<f64>() {
-        if n.is_finite() {
+    if !text_format {
+        if matches!(value.to_uppercase().as_str(), "ИСТИНА" | "ЛОЖЬ") {
+            r.kind = 0x205;
+            r.data
+                .extend_from_slice(&[u8::from(value.to_uppercase() == "ИСТИНА"), 0]);
+            return Ok(());
+        }
+        if let Some(n) = input_number(value, year) {
             if let Some(rk) = number_rk(n) {
                 r.kind = 0x27e;
                 r.data.extend_from_slice(&rk.to_le_bytes());
@@ -562,45 +677,143 @@ fn replace_cell(r: &mut Record, value: &str) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn expand(template: &[u8], values: &BTreeMap<String, String>) -> Result<Vec<u8>> {
-    let c = Compound::open(template)?;
-    let original = c.workbook()?;
-    let mut rs = records(&original)?;
-    let sst = strings(&rs)?;
-    let mut replacements = 0;
-    for r in &mut rs {
-        if r.kind == 0xfd {
-            let text = sst
+/// A text cell addressed by its logical sheet and BIFF record. Positions in
+/// the SST cannot be used as cell IDs: equal labels can have different values.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cell {
+    pub record: usize,
+    pub row: u16,
+    pub column: u16,
+}
+
+pub(super) struct Workbook {
+    compound: Compound,
+    original: Vec<u8>,
+    entries: Vec<Record>,
+    strings: Vec<SharedString>,
+    sheets: Vec<Vec<Cell>>,
+    changes: BTreeMap<usize, String>,
+}
+
+impl Workbook {
+    pub fn open(template: &[u8]) -> Result<Self> {
+        let compound = Compound::open(template)?;
+        let original = compound.workbook()?;
+        let entries = records(&original)?;
+        let strings = strings(&entries)?;
+        let mut offsets = BTreeMap::new();
+        for r in &entries {
+            if r.kind == 0x85 {
+                let logical = offsets.len();
+                if offsets
+                    .insert(u32at(&r.data, 0)? as usize, logical)
+                    .is_some()
+                {
+                    return Err("duplicate XLS sheet offset".into());
+                }
+            }
+        }
+        let mut sheets = vec![Vec::new(); offsets.len()];
+        let mut current = None;
+        for (record, r) in entries.iter().enumerate() {
+            if let Some(sheet) = offsets.get(&r.old) {
+                current = Some(*sheet);
+            }
+            if r.kind != 0xfd {
+                continue;
+            }
+            let s = current.ok_or("LabelSst outside worksheet")?;
+            strings
                 .get(u32at(&r.data, 6)? as usize)
                 .ok_or("LabelSst string index outside SST")?;
-            if let Some(path) = text.text.strip_prefix("xpath:") {
-                if !path.starts_with('/')
-                    || !path
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'))
-                {
-                    return Err(format!("unsupported XLS XPath {path}"));
-                }
-                replace_cell(r, values.get(path).map(String::as_str).unwrap_or(""))?;
-                replacements += 1;
+            sheets[s].push(Cell {
+                record,
+                row: u16at(&r.data, 0)?,
+                column: u16at(&r.data, 2)?,
+            });
+        }
+        for sheet in &mut sheets {
+            sheet.sort_by_key(|cell| (cell.row, cell.column));
+        }
+        Ok(Self {
+            compound,
+            original,
+            entries,
+            strings,
+            sheets,
+            changes: BTreeMap::new(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.sheets.len()
+    }
+    pub fn sheet(&self, n: usize) -> Result<&[Cell]> {
+        self.sheets
+            .get(n)
+            .map(Vec::as_slice)
+            .ok_or_else(|| "XLS sheet out of range".into())
+    }
+    pub fn text(&self, i: usize) -> Result<&str> {
+        if let Some(text) = self.changes.get(&i) {
+            return Ok(text);
+        }
+        let r = self
+            .entries
+            .get(i)
+            .filter(|r| r.kind == 0xfd)
+            .ok_or("invalid workbook cell")?;
+        let value = self
+            .strings
+            .get(u32at(&r.data, 6)? as usize)
+            .ok_or("invalid workbook string")?;
+        Ok(&value.text)
+    }
+    pub fn set(&mut self, i: usize, value: String) -> Result<()> {
+        self.text(i)?;
+        if value.len() > 16000 {
+            return Err("XLS cell value too long".into());
+        }
+        self.changes.insert(i, value);
+        Ok(())
+    }
+
+    pub fn save(self) -> Result<Vec<u8>> {
+        let Self {
+            compound,
+            original,
+            mut entries,
+            strings,
+            changes,
+            ..
+        } = self;
+        let text_styles = entries
+            .iter()
+            .filter(|r| r.kind == 0xe0)
+            .map(|r| u16at(&r.data, 2).map(|k| k == 49))
+            .collect::<Result<Vec<_>>>()?;
+        let year = super::super::date::Date::now()?.parts()[0];
+        for (i, r) in entries.iter_mut().enumerate() {
+            if let Some(value) = changes.get(&i) {
+                let style = u16at(&r.data, 4)? as usize;
+                let as_text = text_styles.get(style).copied().unwrap_or(false);
+                replace_cell(r, value, as_text, year)?;
+            } else if matches!(r.kind, 0x0d | 0x5e) && r.data.len() == 2 {
+                // CALCMODE: automatic. SAVERECALC: recalculate before saving.
+                put16(&mut r.data, 0, 1)?;
+            } else if r.kind == 0x1c1 && r.data.len() == 8 {
+                put32(&mut r.data, 4, 0)?;
             }
-        } else if matches!(r.kind, 0x0d | 0x5e) && r.data.len() == 2 {
-            // CALCMODE: automatic. SAVERECALC: recalculate before saving.
-            put16(&mut r.data, 0, 1)?;
-        } else if r.kind == 0x1c1 && r.data.len() == 8 {
-            put32(&mut r.data, 4, 0)?;
+            // RecalcId engine mismatch
+            else if r.kind == 6 && r.data.len() >= 16 {
+                let flags = u16at(&r.data, 14)?;
+                put16(&mut r.data, 14, (flags | 3) as usize)?;
+            }
         }
-        // RecalcId engine mismatch
-        else if r.kind == 6 && r.data.len() >= 16 {
-            let flags = u16at(&r.data, 14)?;
-            put16(&mut r.data, 14, (flags | 3) as usize)?;
-        }
+        finish(compound, original, entries, strings)
     }
-    if replacements == 0 {
-        return Err("XLS template has no XPath cells".into());
-    }
-    finish(c, original, rs, sst)
 }
+
 fn finish(
     c: Compound,
     original: Vec<u8>,

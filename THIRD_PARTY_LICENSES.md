@@ -61,6 +61,7 @@
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 | [Тексты](docs/licenses/hashbrown-0.17.2/) |
 | heck | 0.5.0 | MIT OR Apache-2.0 | [Тексты](docs/licenses/heck-0.5.0/) |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT | [Тексты](docs/licenses/indexmap-2.14.2/) |
+| jpeg-encoder | 0.7.1 | (MIT OR Apache-2.0) AND IJG | [Тексты](docs/licenses/jpeg-encoder-0.7.1/) |
 | js-sys | 0.3.107 | MIT OR Apache-2.0 | [Тексты](docs/licenses/js-sys-0.3.107/) |
 | libc | 0.2.191 | MIT OR Apache-2.0 | [Тексты](docs/licenses/libc-0.2.191/) |
 | libm | 0.2.16 | MIT | [Тексты](docs/licenses/libm-0.2.16/) |
@@ -171,3 +172,5 @@
 | zeroize | 1.9.2 | Apache-2.0 OR MIT | [Тексты](docs/licenses/zeroize-1.9.2/) |
 | zeroize_derive | 1.5.0 | Apache-2.0 OR MIT | [Тексты](docs/licenses/zeroize_derive-1.5.0/) |
 | zip | 9.8.2 | MIT | [Тексты](docs/licenses/zip-9.8.2/) |
+
+This software is based in part on the work of the Independent JPEG Group.

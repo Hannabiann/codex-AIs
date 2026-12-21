@@ -234,4 +234,4 @@ Codex-AIs возвращала пустое значение без создан
 [registry_host.rs](../src/ks/registry_host.rs),
 [url_codec.rs](../src/ks/url_codec.rs),
 [writer_registry.rs](../src/db/writer_registry.rs),
-[source_compat.rs](../src/ks/source_compat.rs).
+[path_settings.rs](../src/ks/path_settings.rs).

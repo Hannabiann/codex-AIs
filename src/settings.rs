@@ -12,8 +12,18 @@ use std::{
     collections::HashSet,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex,OnceLock},
 };
+
+// Select one response policy before starting the HTTP workers. Changing
+// it halfway through a popup would leave its two windows out of sync.
+static BROWSER_CONTROLS: OnceLock<bool> = OnceLock::new();
+pub(crate) fn initialize_browser(enabled:bool) -> std::io::Result<()> {
+    BROWSER_CONTROLS.set(enabled).map_err(|_|std::io::Error::other("browser controls already initialized"))
+}
+pub(crate) fn browser_controls() -> bool {
+    BROWSER_CONTROLS.get().copied().unwrap_or(false)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -30,6 +40,7 @@ pub struct Settings {
     pub listen_scope: crate::listen_config::Scope,
     pub ks_execution: crate::ks_policy::Mode,
     pub ks_jit: bool,
+    pub browser_controls: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -47,10 +58,11 @@ impl Default for Settings {
             listen_scope: crate::listen_config::Scope::All,
             ks_execution: crate::ks_policy::Mode::Optimized,
             ks_jit: false,
+            browser_controls: false,
         }
     }
 }
-const FIELDS: [(&str, &str, usize, usize); 13] = [
+const FIELDS: [(&str, &str, usize, usize); 14] = [
     ("connections", "Одновременные HTTP-соединения", 8, 4096),
     ("queue", "Ожидающие запросы KS", 1, 256),
     ("header_seconds", "Чтение HTTP-заголовков, секунд", 1, 300),
@@ -69,6 +81,7 @@ const FIELDS: [(&str, &str, usize, usize); 13] = [
     ("log_retention_days", "Хранить ZIP-архивы логов, дней (0 — бессрочно)", 0, 3650),
     ("ks_execution", "Исполнение KS", 0, 0),
     ("ks_jit", "JIT-компиляция KS", 0, 1),
+    ("browser_controls", "Поддержка старых элементов форм", 0, 1),
 ];
 impl Settings {
     /// Active connections retain their configured limit. An additional bounded
@@ -90,6 +103,7 @@ impl Settings {
             self.log_retention_days.to_string(),
             self.ks_execution.text().into(),
             u8::from(self.ks_jit).to_string(),
+            u8::from(self.browser_controls).to_string(),
         ]
     }
     fn from_pairs(pairs: &[(String, String)]) -> Result<Self, String> {
@@ -117,8 +131,8 @@ impl Settings {
                 ks_execution = crate::ks_policy::Mode::parse(value)?;
                 continue;
             }
-            if key == "ks_jit" && !matches!(value.as_str(), "0" | "1") {
-                return Err("Для JIT-компиляции KS допустимы только 0 и 1".into());
+            if matches!(key.as_str(), "ks_jit" | "browser_controls") && !matches!(value.as_str(), "0" | "1") {
+                return Err(format!("{}: допустимы только 0 и 1", FIELDS[index].1));
             }
             let n = value
                 .parse::<usize>()
@@ -149,6 +163,7 @@ impl Settings {
             listen_scope,
             ks_execution,
             ks_jit: values[12] == 1,
+            browser_controls: values[13] == 1,
         })
     }
     fn parse(text: &str) -> Result<Self, String> {
@@ -176,6 +191,7 @@ impl Settings {
             ("listen_scope", Self::default().listen_scope.text().into()),
             ("ks_execution", Self::default().ks_execution.text().into()),
             ("ks_jit", u8::from(Self::default().ks_jit).to_string()),
+            ("browser_controls", u8::from(Self::default().browser_controls).to_string()),
             (
                 "keep_alive_seconds",
                 Self::default().keep_alive_seconds.to_string(),

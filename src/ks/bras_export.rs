@@ -45,81 +45,146 @@ impl Runtime<'_> {
         }
         Ok(None)
     }
-    pub(super) fn bras_job_principal(&self) -> bool {
-        if !self.scheduled_request || self.path.trim_end_matches('/') != "/20a" {
-            return false;
-        }
-        let Ok(Value::Object(p)) = self.get("mp_g_ascJobPrincipal") else {
-            return false;
+    /// Only the request that created an input may consume it. Interpret the
+    /// batch as data, without a shell, process creation or command expansion.
+    pub(super) fn execute_file_batch(&mut self, values: &[Value]) -> Result<Value, Fault> {
+        let [Value::String(command), Value::Null, Value::Null, Value::Null, Value::ReadStream(_)] = values else {
+            return Err("File compression requires a local command and an error stream".into());
         };
-        let p = p.borrow();
-        let name = p.get("sJobUrlName").map(Value::text).unwrap_or_default();
-        let mode = p.get("nJobPagemode").map(Value::text).unwrap_or_default();
-        (name.eq_ignore_ascii_case("gixport") && mode == "1")
-            || (name.eq_ignore_ascii_case("~brasExchangeTasks") && mode == "export")
-    }
-    pub(super) fn bras_write_xml(&mut self, values: &[Value]) -> Result<Value, Fault> {
-        if !self.bras_export_allowed {
-            return Err("BRAS file export requires its scheduled job".into());
+        let command = command.to_string();
+        let mut words = command.trim().split('"');
+        let first = words.next().unwrap_or_default().trim_end();
+        let mut args = Vec::new();
+        while let Some(arg) = words.next() {
+            if arg.is_empty() || arg.contains(['\r','\n','\0']) ||
+                !words.next().is_some_and(|s| s.trim().is_empty()) {
+                return Err("Expected quoted file arguments".into());
+            }
+            args.push(arg);
         }
-        let [Value::String(stem), Value::ReadStream(input)] = values else {
-            return Err("BRAS export expects a filename stem and XML stream".into());
+        let [xml, gzip, destinations @ ..] = args.as_slice() else {
+            return Err("Missing compression arguments".into());
         };
-        let stem = stem.to_string();
-        if stem.is_empty()
-            || stem.len() > 180
-            || !stem
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        {
-            return Err("Invalid BRAS export filename".into());
+        if gzip.strip_suffix(".gz") != Some(*xml) || destinations.is_empty() {
+            return Err("Compression requires a matching output and destination".into());
         }
+        let root = Path::new(self.data_root.as_deref().ok_or("Data root unavailable")?)
+            .canonicalize().map_err(|e|e.to_string())?;
+        let resolve = |s:&str| super::super::path::file_name(&root,s);
+        let batch = resolve(first);
+        let input = resolve(xml);
+        let Some(Staged::Batch) = staged(&root, &batch) else {
+            return Err("Unsupported command file".into());
+        };
+        let Some(Staged::Xml(stem)) = staged(&root, &input) else {
+            return Err("Compression requires staged XML".into());
+        };
+        let stage = self.export_stage.get_mut();
+        let plan = stage.files.get(&batch).ok_or("Command file unavailable")?;
+        let copies = copy_targets(&plan.borrow().data, &args)?;
+        let stream = stage.files.get(&input).cloned().ok_or("XML input unavailable")?;
+        // Resolve every target against the registry before publishing any file.
         let reg = self.registry.as_ref().ok_or("Registry unavailable")?;
         let key = reg.open(KEY)?.ok_or("BRAS settings missing")?;
-        let root = Path::new(self.data_root.as_deref().ok_or("Data root unavailable")?);
-        let mut destinations = Vec::new();
+        let mut allowed = Vec::new();
         for setting in [
             "Каталог для сохранения xml",
             "Каталог для хранения копии результатов выгрузки для сторонних ресурсов",
         ] {
-            let name = reg
-                .query(key, setting)?
-                .map(|v| v.value.as_str())
-                .unwrap_or("");
-            if name.is_empty() {
-                return Err(format!("BRAS setting {setting} is empty").into());
+            if let Some(v) = reg.query(key, setting)?.filter(|v| !v.value.is_empty()) {
+                let configured = super::super::path::script_path(&v.value);
+                if !Path::new(&configured).components().any(|c| matches!(c,Component::ParentDir)) {
+                    allowed.push(PathBuf::from(resolve(&v.value)));
+                }
             }
-            let dir = root.join(super::super::path::script_path(name));
-            if dir.components().any(|c| matches!(c, Component::ParentDir)) {
-                return Err("BRAS directory contains parent traversal".into());
+        }
+        let mut dirs = Vec::new();
+        for target in copies {
+            let path = PathBuf::from(resolve(target));
+            if !allowed.contains(&path) {
+                return Err("Compression destination is not configured for export".into());
             }
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| format!("BRAS directory {}: {e}", dir.display()))?;
-            let dir = dir.canonicalize().map_err(|e| e.to_string())?;
-            if !destinations.contains(&dir) {
-                destinations.push(dir);
-            }
+            let dir = path.canonicalize().map_err(|e| format!("Export destination: {e}"))?;
+            if !dir.is_dir() {return Err("Export destination must be a directory".into());}
+            if !dirs.contains(&dir) { dirs.push(dir); }
         }
         let mut compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-        {
-            let input = input.borrow();
-            if input.closed {
-                return Err("BRAS XML stream is closed".into());
-            }
-            // Native _writeXml resets the stream before copying it.
-            for chunk in input.data.chunks(64 * 1024) {
-                crate::execution::check()?;
-                compressed.write_all(chunk).map_err(|e| e.to_string())?;
-            }
+        for chunk in stream.borrow().data.chunks(64 * 1024) {
+            crate::execution::check()?;
+            compressed.write_all(chunk).map_err(|e| e.to_string())?;
         }
         let bytes = compressed.finish().map_err(|e| e.to_string())?;
-        for dir in destinations {
+        for dir in dirs {
             crate::execution::check()?;
             publish(&dir, &stem, &bytes)?;
         }
-        let end = input.borrow().data.len();
-        input.borrow_mut().position = end;
-        Ok(Value::Null)
+        stage.files.remove(&input);
+        Ok(Value::Bool(true))
+    }
+}
+
+// A batch can only compress the first argument, copy the resulting second
+// argument to one or more configured destinations, then discard that result.
+fn copy_targets<'a>(program:&[u8], args:&[&'a str]) -> Result<Vec<&'a str>,Fault> {
+    let source = std::str::from_utf8(program).map_err(|_|"Invalid command encoding")?;
+    let lines = source.lines().map(str::trim).filter(|s|!s.is_empty())
+        .map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    let [start, copies @ .., end] = lines.as_slice() else {return Err("Incomplete compression script".into())};
+    if !matches!(start.as_str(),r#"gzip.exe -9 "%~1""# | r#"gzip -9 "%~1""#)
+        || end != r#"del /q "%~2""# || copies.is_empty() {
+        return Err("Unsupported compression script".into());
+    }
+    copies.iter().map(|line| {
+        line.strip_prefix(r#"copy "%~2" "%~"#).and_then(|s| s.strip_suffix('"'))
+            .and_then(|s| s.parse::<usize>().ok()).filter(|n|(3..=9).contains(n))
+            .and_then(|n|args.get(n-1)).copied().ok_or_else(||"Unsupported copy command".into())
+    }).collect()
+}
+
+enum Staged { Directory, Batch, Xml(String) }
+
+fn staged(root: &Path, name: &str) -> Option<Staged> {
+    let root = PathBuf::from(super::super::path::script_path(&root.to_string_lossy()));
+    let path = PathBuf::from(super::super::path::script_path(name));
+    let relative = path.strip_prefix(root).ok()?;
+    let name = relative.to_str()?.replace('\\',"/");
+    let valid = |s:&str| !s.is_empty() && s.len() <= 180 &&
+        s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if name.trim_end_matches('/') == "temp_xml" {return Some(Staged::Directory);}
+    if name.strip_suffix(".bat").is_some_and(valid) {return Some(Staged::Batch);}
+    let stem = name.strip_prefix("temp_xml/")?.strip_suffix(".xml")?;
+    valid(stem).then(||Staged::Xml(stem.to_owned()))
+}
+
+/// An export job owns its scratch files. Directory probes, writes and
+/// deletion never modify the installed scripts or scratch files on disk.
+#[derive(Default)]
+pub(super) struct Workspace { files: HashMap<String,Rc<InputStream>> }
+
+impl Workspace {
+    pub(super) fn clear(&mut self) { self.files.clear(); }
+    pub(super) fn operation(&mut self,root:&Path,name:&str,op:&str)->Option<bool>{
+        Some(match (staged(root,name)?,op) {
+            (Staged::Directory,"MkDir") => true,
+            (Staged::Directory,_) => false,
+            (_,"Unlink") => self.files.remove(name).is_some(),
+            _ => false,
+        })
+    }
+    pub(super) fn open(&mut self,root:&Path,name:&str,create:bool)->Result<Option<Value>,Fault>{
+        let Some(kind) = staged(root,name) else {return Ok(None)};
+        if matches!(kind,Staged::Directory) {
+            return Ok(Some(Value::DirectoryProbe(file_access::ReadFile::directory(root.join("temp_xml")))));
+        }
+        if !create {
+            if let Some(s) = self.files.get(name) { return Ok(Some(Value::ReadStream(s.clone()))); }
+            return Err(Fault::api(672,format!("Can't open file {name} (DOS error 2 - File not found)")));
+        }
+        let Value::ReadStream(stream) = InputStream::value(&[]) else {unreachable!()};
+        stream.borrow_mut().virtual_text = true;
+        stream.properties.borrow_mut().insert("\0file_name".into(),Value::String(name.into()));
+        self.files.insert(name.into(),stream.clone());
+        Ok(Some(Value::ReadStream(stream)))
     }
 }
 

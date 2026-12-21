@@ -97,7 +97,30 @@ pub(super) fn xml_name(name: &str) -> bool {
         .and_then(|s| s.strip_suffix(".xml"))
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
-pub(super) fn pack(access: &Access, target: &str) -> Result<(), Fault> {
+/// 7z accepts byte counts and binary suffixes. Retain the same bounds
+/// as the file transport and reject zero, overflow and trailing switches.
+pub(super) fn volume_size(arg: &str) -> Result<usize, Fault> {
+    let end = arg.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, suffix) = arg.split_at(end);
+    let multiplier = match suffix {
+        "" | "b" | "B" => 1,
+        "k" | "K" => 1024,
+        "m" | "M" => 1024 * 1024,
+        _ => return Err("Неверный размер части архива".into()),
+    };
+    number
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .filter(|n| (1024..=128 * 1024 * 1024).contains(n))
+        .ok_or_else(|| "Размер части архива должен быть от 1 до 131072 КиБ".into())
+}
+
+pub(super) fn pack(
+    access: &Access,
+    target: &str,
+    volume_bytes: Option<usize>,
+) -> Result<(), Fault> {
     if !super::packet_name(target) {
         return Err("Недопустимое имя архива".into());
     }
@@ -128,7 +151,7 @@ pub(super) fn pack(access: &Access, target: &str) -> Result<(), Fault> {
         return Err("Пакет обмена уже существует".into());
     }
     if target.to_ascii_lowercase().ends_with(".pkg") {
-        if access.packet_size.is_some() {
+        if volume_bytes.is_some() {
             return Err(
                 "Для разбиения на почтовые части выберите формат 7z; .pkg передаётся одним файлом"
                     .into(),
@@ -139,7 +162,7 @@ pub(super) fn pack(access: &Access, target: &str) -> Result<(), Fault> {
         });
     }
     let mut args = vec!["a".into(), "-t7z".into(), "-y".into()];
-    if let Some(size) = access.packet_size {
+    if let Some(size) = volume_bytes {
         args.push(format!("-v{size}b"));
     }
     args.push(target.to_owned());

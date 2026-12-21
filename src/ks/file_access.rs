@@ -101,15 +101,34 @@ impl WriteFile {
 
 #[derive(Debug)]
 pub(super) struct ReadFile {
+    // Only path is used for filesystem operations. name is the KS value
+    // captured at open time, and remains available even after close().
     pub path: PathBuf,
+    pub name: String,
     pub properties: super::Object,
 }
 impl ReadFile {
-    pub fn new(path: PathBuf) -> Rc<Self> {
-        Rc::new(Self {path,properties:Rc::new(RefCell::new(std::collections::HashMap::from([
-            ("CharSet".into(),Value::String("windows-1251".into())),
-            ("\0stream".into(),Value::Null),
-        ])))})
+    pub fn directory(path: PathBuf) -> Rc<Self> {
+        let name = super::super::path::file_path_text(&super::super::path::script_path(
+            &path.to_string_lossy(),
+        ));
+        Self::new(path, name, true)
+    }
+
+    fn new(path: PathBuf, name: String, directory: bool) -> Rc<Self> {
+        let name = if directory {
+            super::super::path::directory_name(name)
+        } else {
+            name
+        };
+        Rc::new(Self {
+            path,
+            name,
+            properties: Rc::new(RefCell::new(std::collections::HashMap::from([
+                ("CharSet".into(), Value::String("windows-1251".into())),
+                ("\0stream".into(), Value::Null),
+            ]))),
+        })
     }
     pub fn charset(&self)->Result<String,Fault> {
         super::shared_graph::refresh(&self.properties)?;
@@ -131,11 +150,21 @@ impl ReadFile {
         }
     }
     pub fn close(&self) -> Result<(), Fault> {
+        if self.is_directory() {
+            return Ok(());
+        }
         if let Some(stream) = self.stream()? {
             stream.borrow_mut().closed = true;
         }
         self.set("\0offset", Value::Null)?;
         Ok(())
+    }
+    pub(super) fn is_directory(&self) -> bool {
+        self.name.ends_with(std::path::MAIN_SEPARATOR)
+    }
+    pub(super) fn is_open(&self) -> Result<bool, Fault> {
+        super::shared_graph::refresh(&self.properties)?;
+        Ok(!matches!(self.properties.borrow().get("\0offset"), Some(Value::Null)))
     }
     pub fn read_bounded(
         &self,
@@ -219,6 +248,36 @@ fn script_io(operation: &str, path: &Path, error: std::io::Error) -> Fault {
         "{operation} {}: {error}",
         path.display()
     ).into()))
+}
+
+// File-open failures are catchable by KS as Error.Code 672. Show the
+// requested name, never the private storage or log redirection path.
+fn open_error(name: &str, code: i32, text: &str) -> Fault {
+    Fault::api(
+        672,
+        format!("Can't open file {name} (DOS error {code} - {text})"),
+    )
+}
+
+pub(super) fn open_io(name: &str, path: &Path, e: std::io::Error) -> Fault {
+    use std::io::ErrorKind;
+    match e.kind() {
+        _ if name.ends_with(std::path::MAIN_SEPARATOR)
+            && (e.kind() == ErrorKind::NotADirectory
+                || cfg!(windows) && e.raw_os_error() == Some(267)) =>
+        {
+            open_error(name, 267, "Неверно задано имя папки")
+        }
+        ErrorKind::NotFound | ErrorKind::NotADirectory => {
+            if path.parent().is_some_and(Path::is_dir) {
+                open_error(name, 2, "Не удается найти указанный файл")
+            } else {
+                open_error(name, 3, "Системе не удается найти указанный путь")
+            }
+        }
+        ErrorKind::PermissionDenied => open_error(name, 5, "Отказано в доступе"),
+        _ => open_error(name, e.raw_os_error().unwrap_or(1), &e.to_string()),
+    }
 }
 
 // Match paths before touching the source filesystem: data/log and its parents
@@ -458,79 +517,262 @@ impl Runtime<'_> {
         Some(file)
     }
 
+    // A generic readable KS File may be a database or a settings file, not
+    // a mail attachment. Limit the mail object to an existing exchange grant,
+    // script scratch files and the redirected log namespace. Recheck at send.
+    pub(super) fn mail_path(&self, name: &str, create: bool) -> Result<(PathBuf, bool), Fault> {
+        let root = self.file_root()?;
+        let local = super::super::path::script_path(name);
+        let denied = || Fault::api(668, "Mail file outside permitted directories");
+        if local.is_empty()
+            || local.starts_with("//")
+            || local.ends_with('/')
+            || local
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '"' | '*' | '?' | '<' | '>' | '|'))
+            || Path::new(&local)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(denied());
+        }
+        let base = PathBuf::from(super::super::path::script_path(&root.to_string_lossy()));
+        let path = base.join(&local);
+        let relative = path.strip_prefix(&base).map_err(|_| denied())?;
+        for part in relative.components() {
+            let Component::Normal(part) = part else {
+                return Err(denied());
+            };
+            let part = part.to_string_lossy();
+            let device = part
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .trim_end()
+                .to_ascii_uppercase();
+            if part.contains(':')
+                || part.ends_with([' ', '.'])
+                || matches!(
+                    device.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                )
+                || (device.starts_with("COM") || device.starts_with("LPT"))
+                    && matches!(
+                        &device[3..],
+                        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+            {
+                return Err(denied());
+            }
+        }
+        let file = relative
+            .file_name()
+            .ok_or_else(denied)?
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if file.contains(".db4")
+            || file.contains(".dbs")
+            || file.ends_with(".settings")
+            || file.ends_with(".codex-lock")
+            || file.ends_with(".codex-journal")
+        {
+            return Err(denied());
+        }
+        let (target, log) = if let Some(rel) = log_relative(&root, &local) {
+            if matches!(file.as_str(), "error.log" | "access.log")
+                || rel.as_os_str().is_empty()
+                || rel
+                    .components()
+                    .any(|c| c.as_os_str().eq_ignore_ascii_case("OLD_Log"))
+                || create && file.ends_with(".log")
+            {
+                return Err(denied());
+            }
+            let dest = self.log_destination(&root, &rel)?;
+            // log_destination resolves aliases for ordinary script logs.
+            // A mail grant must never follow them to a different journal.
+            let expected = self
+                .log_root
+                .as_ref()
+                .and_then(|p| p.canonicalize().ok())
+                .ok_or_else(denied)?
+                .join(&rel);
+            if dest != expected {
+                return Err(denied());
+            }
+            (dest, true)
+        } else if relative.starts_with(".codex-ks-temp") {
+            let dest = root.join(relative);
+            let parent = dest.parent().ok_or_else(denied)?;
+            if !self.is_script_temp_file(&dest)
+                || parent.canonicalize().ok().as_deref() != Some(parent)
+            {
+                return Err(denied());
+            }
+            (dest, false)
+        } else if let Some(dest) = self.exchange_path(name, create)? {
+            if !self.exchange_work_file(&dest) {
+                return Err(denied());
+            }
+            (dest, false)
+        } else {
+            return Err(denied());
+        };
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() && target.canonicalize().ok().as_ref() == Some(&target) => {
+                ()
+            }
+            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(denied()),
+        }
+        Ok((target, log))
+    }
+
     pub(super) fn open_file(&self, name: &str, create: bool) -> Result<Value, Fault> {
         let root = self.file_root()?;
+        let public = super::super::path::file_name(&root, name);
+        let invalid_directory = || open_error(&public, 267, "Неверно задано имя папки");
+        let directory_only = public.ends_with(std::path::MAIN_SEPARATOR);
+        // A trailing slash must never be stripped by a grant resolver and
+        // turn a directory probe into a create/truncate of a regular file.
+        let create = create && !directory_only;
+        if self.bras_export_allowed {
+            if let Some(file) = self.export_stage.borrow_mut().open(&root, &public, create)? {
+                if directory_only && !matches!(file, Value::DirectoryProbe(_)) {
+                    return Err(invalid_directory());
+                }
+                return Ok(file);
+            }
+        }
+        let read_file = |path: PathBuf| -> Result<Value, Fault> {
+            let meta = std::fs::metadata(&path).map_err(|e| open_io(&public, &path, e))?;
+            if directory_only && !meta.is_dir() {
+                return Err(invalid_directory());
+            }
+            Ok(Value::File(ReadFile::new(
+                path,
+                public.clone(),
+                meta.is_dir(),
+            )))
+        };
         if self.maintenance_allowed {
             let entry = if create {
                 self.package_entry(&root, name)?
             } else {
                 self.package_file(&root, name)?
             };
-            if let Some(stream) = entry { return Ok(stream); }
+            if let Some(stream) = entry {
+                return Ok(stream);
+            }
         }
         if let Some((path, writable)) = request_file::resolve(&root, name, create)? {
-            if writable {
-                let file = std::fs::OpenOptions::new().read(true).write(true).truncate(create)
-                    .open(&path).map_err(|e| script_io("Settings file", &path, e))?;
-                return Ok(Value::LogFile(WriteFile::new(name, file)));
+            if writable && !directory_only {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .truncate(create)
+                    .open(&path)
+                    .map_err(|e| open_io(&public, &path, e))?;
+                return Ok(Value::LogFile(WriteFile::new(&public, file)));
             }
-            std::fs::metadata(&path).map_err(|e| script_io("Settings file", &path, e))?;
-            return Ok(Value::File(ReadFile::new(path)));
+            return read_file(path);
         }
         if let Some(path) = self.bras_file_path(name, create)? {
             if create {
-                let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
-                    .open(&path).map_err(|e| script_io("BRAS", &path, e))?;
-                return Ok(Value::LogFile(WriteFile::new(name, file)));
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                    .map_err(|e| open_io(&public, &path, e))?;
+                return Ok(Value::LogFile(WriteFile::new(&public, file)));
             }
-            std::fs::metadata(&path).map_err(|e| script_io("BRAS", &path, e))?;
-            return Ok(Value::File(ReadFile::new(path)));
+            return read_file(path);
+        }
+        if !create {
+            if let Some(path)=self.exchange_probe(&root,name)? {
+                return Ok(Value::DirectoryProbe(ReadFile::new(path, public, true)));
+            }
+        }
+        if let Some((path,slot,local))=self.codec_path(&root,name) {
+            if directory_only {return Err(invalid_directory());}
+            if create && local && !self.codec_present(slot,true){
+                return Ok(Value::LogFile(WriteFile::publication(&public,path)));
+            }
+            if create||!self.codec_present(slot,local) {
+                return Err(open_error(&public,2,"Файл не найден"));
+            }
+            let token=ReadFile::new(path,public,false);
+            token.set("\0codec",Value::Bool(true))?;
+            return Ok(Value::File(token));
+        }
+        if self.ftp_command_file(name)? {
+            return self.ftp_command_stream(create);
         }
         if let Some(path) = self.exchange_path(name, create)? {
-            if create && self.is_exchange_destination(&path) {
+            if create && self.exchange_publication(&path)? {
                 if path.exists() {
-                    return Err(Fault::Script(Value::ScriptException("Файл доставки уже существует".into())));
+                    return Err(Fault::Script(Value::ScriptException(
+                        "Файл доставки уже существует".into(),
+                    )));
                 }
-                return Ok(Value::LogFile(WriteFile::publication(name, path)));
+                return Ok(Value::LogFile(WriteFile::publication(&public, path)));
             }
             if create {
-                let file=std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
-                    .open(&path).map_err(|e|script_io("Exchange",&path,e))?;
-                return Ok(Value::LogFile(WriteFile::new(name,file)));
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                    .map_err(|e| open_io(&public, &path, e))?;
+                return Ok(Value::LogFile(WriteFile::new(&public, file)));
             }
-            if self.exchange_tool_available(&path) {
-                let file = ReadFile::new(path);
-                file.set("\0stream", InputStream::value(&[]))?;
-                return Ok(Value::File(file));
-            }
-            std::fs::metadata(&path).map_err(|e|script_io("Exchange",&path,e))?;
-            return Ok(Value::File(ReadFile::new(path)));
+            return read_file(path);
         }
         if create {
             if let Some(destination) = self.schedule_destination(&root, name)? {
-                let file = std::fs::OpenOptions::new().read(true).write(true)
-                    .create(true).truncate(true).open(&destination)
-                    .map_err(|e|script_io("Schedule",&destination,e))?;
-                return Ok(Value::LogFile(WriteFile::new(name, file)));
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&destination)
+                    .map_err(|e| open_io(&public, &destination, e))?;
+                return Ok(Value::LogFile(WriteFile::new(&public, file)));
             }
         }
         if let Some(path) = self.attachment_destination(name)? {
             if create {
                 if self.letter_attachment.is_some() && !self.is_script_temp_file(&path) {
                     let staged = self.stage_receipt(&path)?;
-                    let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true)
-                        .open(&staged).map_err(|e| script_io("Receipt", &path, e))?;
-                    return Ok(Value::LogFile(WriteFile::new(name, file)));
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&staged)
+                        .map_err(|e| open_io(&public, &path, e))?;
+                    return Ok(Value::LogFile(WriteFile::new(&public, file)));
                 }
                 if !self.attachment_write_allowed && !self.is_script_temp_file(&path) {
                     return Err("attachment writes require authenticated registration".into());
                 }
-                let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
-                    .open(&path).map_err(|e| script_io("Attachment",&path,e))?;
-                return Ok(Value::LogFile(WriteFile::new(name, file)));
+                let temporary = self.is_script_temp_file(&path);
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(temporary)
+                    .create(!temporary)
+                    .truncate(!temporary)
+                    .open(&path)
+                    .map_err(|e| open_io(&public, &path, e))?;
+                if temporary {
+                    self.temp_commands.borrow_mut().track(&public, &path);
+                }
+                return Ok(Value::LogFile(WriteFile::new(&public, file)));
             }
-            let _ = std::fs::metadata(&path).map_err(|e|script_io("Attachment",&path,e))?;
-            return Ok(Value::File(ReadFile::new(path)));
+            return read_file(path);
         }
         if create {
             if let Some(path) = self.deletion_destination(&root, name)? {
@@ -540,15 +782,15 @@ impl Runtime<'_> {
                 {
                     return Err("Deletion archive requires .kod".into());
                 }
-                let path=crate::db::writer::cascade::archive(&path)?.unwrap_or(path);
+                let path = crate::db::writer::cascade::archive(&path)?.unwrap_or(path);
                 let file = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
                     .truncate(true)
                     .open(&path)
-                    .map_err(|e| script_io("Deletion archive", &path, e))?;
-                return Ok(Value::LogFile(WriteFile::new(name, file)));
+                    .map_err(|e| open_io(&public, &path, e))?;
+                return Ok(Value::LogFile(WriteFile::new(&public, file)));
             }
         }
         if let Some(relative) = log_relative(&root, name) {
@@ -557,20 +799,28 @@ impl Runtime<'_> {
                 let destination = self.log_destination(&root, &relative)?;
                 // Probes and listings refer to the same directory as log writes.
                 // No source log directory is required, and none is created.
-                let open = || std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(create)
-                    .truncate(create)
-                    .open(&destination)
-                    .map_err(|e| script_io("log File", &destination, e));
+                let open = || {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(create)
+                        .truncate(create)
+                        .open(&destination)
+                        .map_err(|e| open_io(&public, &destination, e))
+                };
                 let file = if create {
+                    if destination.is_dir() {
+                        return Ok(Value::File(ReadFile::new(destination, public, true)));
+                    }
                     open()?
                 } else {
                     let meta = std::fs::metadata(&destination)
-                        .map_err(|e| script_io("log File", &destination, e))?;
+                        .map_err(|e| open_io(&public, &destination, e))?;
                     if meta.is_dir() {
-                        return Ok(Value::File(ReadFile::new(destination)));
+                        return Ok(Value::File(ReadFile::new(destination, public, true)));
+                    }
+                    if directory_only {
+                        return Err(invalid_directory());
                     }
                     #[cfg(windows)]
                     let cached = if meta.is_file() && !meta.permissions().readonly() {
@@ -585,38 +835,41 @@ impl Runtime<'_> {
                         None => open()?,
                     }
                 };
-                let stream = WriteFile::log(name, destination, file);
+                let stream = WriteFile::log(&public, destination, file);
                 #[cfg(windows)]
                 self.last_log.replace(Some(stream.clone()));
                 return Ok(Value::LogFile(stream));
             }
         }
-        if create {
+        let path = root.join(name.replace('\\', "/"));
+        if create && !path.is_dir() {
             return Err(format!(
                 "File creation outside configured log directory is not implemented: {name}"
             )
             .into());
         }
-        let path = root.join(name.replace('\\', "/"));
         let path = crate::db::writer::cascade::archive_read(&path).unwrap_or(path);
         let path = path
             .canonicalize()
-            .map_err(|e| script_io("File", &path, e))?;
+            .map_err(|e| open_io(&public, &path, e))?;
         if !path.starts_with(&root) {
             // Settings forms probe existing exchange directories before a
             // transfer has acquired its file-access scope. A metadata-only
             // handle allows existence/isDirectory checks, but cannot list,
             // read or write anything in that directory.
             if path.is_dir() {
-                return Ok(Value::DirectoryProbe(path));
+                return Ok(Value::DirectoryProbe(ReadFile::new(path, public, true)));
             }
-            return Err(Fault::Script(Value::String(format!(
-                "File outside data root: resolved={}, root={}",
-                path.display(),
-                root.display()
-            ).into())));
+            return Err(Fault::Script(Value::String(
+                format!(
+                    "File outside data root: resolved={}, root={}",
+                    path.display(),
+                    root.display()
+                )
+                .into(),
+            )));
         }
-        Ok(Value::File(ReadFile::new(path)))
+        read_file(path)
     }
 
     pub(super) fn log_path_operation(
@@ -632,6 +885,12 @@ impl Runtime<'_> {
         }
         let name = value.text();
         let root = self.file_root()?;
+        if self.bras_export_allowed {
+            let public = super::super::path::file_name(&root, &name);
+            if let Some(result) = self.export_stage.get_mut().operation(&root, &public, operation) {
+                return Ok(Value::Bool(result));
+            }
+        }
         if let Some(path) = self.bras_file_path(&name, operation == "Unlink")? {
             return match operation {
                 "MkDir" => Ok(Value::Bool(std::fs::create_dir(&path).is_ok())),
@@ -639,14 +898,23 @@ impl Runtime<'_> {
                 _ => Err("BRAS handoff does not remove directories".into()),
             };
         }
+        if operation=="MkDir" {
+            if let Some(result)=self.exchange_mkdir(&root,&name)?{return Ok(Value::Bool(result));}
+        }
+        if operation=="Unlink" && self.ftp_command_file(&name)?{
+            return Ok(Value::Bool(self.discard_ftp_commands()));
+        }
         if let Some(result) = self.exchange_release(operation, &name)? {
             return Ok(Value::Bool(result));
         }
         if let Some(path) = self.exchange_path(&name, operation == "Unlink")? {
             // CREATE_ALWAYS calls Unlink first. Never discard a concurrent
             // delivery, even if the sender has selected the same name.
-            if self.is_exchange_destination(&path) {
-                return Ok(Value::Bool(false));
+            if let Some(result) = self.protected_exchange_operation(operation, &path)? {
+                return Ok(Value::Bool(result));
+            }
+            if operation=="Unlink" {
+                if let Some(done)=self.ftp_staged_unlink(&path)? {return Ok(Value::Bool(done));}
             }
             let result=match operation {
                 "MkDir"=>std::fs::create_dir(&path),
@@ -678,6 +946,9 @@ impl Runtime<'_> {
                 "RmDir" => std::fs::remove_dir(&path),
                 _ => unreachable!(),
             };
+            if operation == "Unlink" && result.is_ok() {
+                self.temp_commands.borrow_mut().forget(&path);
+            }
             return Ok(Value::Bool(result.is_ok()));
         }
         if operation == "MkDir" {

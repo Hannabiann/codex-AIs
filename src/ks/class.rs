@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(super) const ROOT: &str = "\0builtin_classes";
 const TAG: &str = "\0ks_class";
 const META: &str = "\0class_meta";
+// The constructor registered under Message is a factory. Its instances
+// share another Class with the same display name and independent fields.
+const MESSAGE_INSTANCE: &str = "\0message_instance";
 const KINDS: &[&str] = &[
     "String",
     "number",
@@ -23,7 +26,13 @@ const KINDS: &[&str] = &[
     "RegistryKey",
     "RegistryValue",
     "DataBase",
+    "VirtualDir",
+    "BaseVirtualDir",
+    "Signal",
+    "ExtendedConfig",
+    "AuthParam",
     "Volume",
+    "File",
     "FilePath",
     "INetAddr",
     "List",
@@ -33,6 +42,9 @@ const KINDS: &[&str] = &[
     "TextFld",
     "LinkField",
     "SynchronousOLEobject",
+    "Mail",
+    "Message",
+    MESSAGE_INSTANCE,
 ];
 
 #[derive(Default)]
@@ -51,10 +63,15 @@ impl State {
     pub(super) fn new() -> Self {
         let root = Rc::new(RefCell::new(HashMap::new()));
         for kind in KINDS {
+            let name = if *kind == MESSAGE_INSTANCE {
+                "Message"
+            } else {
+                *kind
+            };
             root.borrow_mut().insert(
                 (*kind).into(),
                 Value::Object(Rc::new(RefCell::new(HashMap::from([
-                    (TAG.into(), Value::String((*kind).into())),
+                    (TAG.into(), Value::String(name.into())),
                     ("\0typename".into(), Value::String("Class".into())),
                 ])))),
             );
@@ -119,17 +136,48 @@ impl State {
         *self.cache.borrow_mut() = Cache { revision, fields };
         Ok(())
     }
-    pub(super) fn class(&self, kind: &str) -> Option<Value> {
+    fn class(&self, kind: &str) -> Option<Value> {
         self.root.borrow().get(kind).cloned()
+    }
+    // A worker clears its local graph mirrors at the end of every request.
+    // A bare constructor can be the first access to this registry on reuse.
+    pub(super) fn resolve(&self, kind: &str) -> Result<Value, Fault> {
+        self.refresh()?;
+        self.class(kind).ok_or_else(|| Fault::api(7010, ""))
+    }
+    pub(super) fn global(&self, key: &str) -> Result<Option<Value>, Fault> {
+        // Only names exported as global constructors are visible here.
+        // A host instance can have a Class without a global of that name.
+        let kind = match key {
+            "Number" => "number",
+            "Object" | "String" | "Array" | "Boolean" | "Document" | "DataBase" |
+            "Date" | "Signal" | "Mail" | "List" | "LongDouble" | "File" | "FilePath" |
+            "Message" | "INetAddr" | "OLEarray" | "SynchronousOLEobject" => key,
+            _ => return Ok(None),
+        };
+        self.refresh()?;
+        Ok(self.class(kind))
+    }
+    pub(super) fn instance_of(&self, value: &Value, class: &Value) -> Result<bool, Fault> {
+        self.refresh()?;
+        if is_meta(class) {
+            return Ok(name(value).is_some());
+        }
+        Ok(kind(value)
+            .and_then(|key| self.class(key))
+            .is_some_and(|actual| equal(&actual, class)))
     }
     pub(super) fn member(&self, base: &Value, key: &str) -> Result<Option<Value>, Fault> {
         self.refresh()?;
         if let Value::Native(n) = base {
             if n == "Object" {
-                return self.member(&self.class("Object").unwrap(), key);
+                return self.member(&self.resolve("Object")?, key);
             }
         }
         if let Some(kind) = name(base) {
+            if key == "valueOf" {
+                return Ok(Some(base.clone()));
+            }
             if matches!(key, "prototype" | "constructor") {
                 return Ok(self.root.borrow().get(META).cloned());
             }
@@ -208,6 +256,12 @@ fn kind(value: &Value) -> Option<&'static str> {
             }
         }
         Value::Array(_) => "Array",
+        Value::Object(o) | Value::ReadOnlyObject(o) if web_request::directory_type(o).is_some() => {
+            return web_request::directory_type(o);
+        }
+        Value::ReadOnlyObject(o) if o.borrow().contains_key("\0globals") => "Object",
+        Value::ReadOnlyObject(o) if matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if n.borrow().as_str()=="ExtendedConfig") => "ExtendedConfig",
+        Value::ReadOnlyObject(o) if matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if n.borrow().as_str()=="AuthParam") => "AuthParam",
         Value::Object(o)
             if {
                 let o = o.borrow();
@@ -219,6 +273,7 @@ fn kind(value: &Value) -> Option<&'static str> {
             "Object"
         }
         Value::Date(_) => "Date",
+        Value::Signal(_) => "Signal",
         Value::Decimal(_) => "LongDouble",
         Value::Document(..) | Value::EditDocument(_) | Value::TempDocument(_) => "Document",
         Value::ReadStream(_)
@@ -251,14 +306,24 @@ fn kind(value: &Value) -> Option<&'static str> {
         Value::ScriptException(_) | Value::ApiException(..) => "Error",
         Value::RichField(_) | Value::TextField(_) => "TextFld",
         Value::Xml(_) | Value::HashedData(_) => "SynchronousOLEobject",
+        Value::Mail(handle) => match handle.name() {
+            "Mail" => "Mail",
+            "Message" => MESSAGE_INSTANCE,
+            // A received letter is a host object without a KS constructor.
+            _ => return None,
+        },
         _ => return None,
     })
+}
+pub(super) fn object_member(key: &str) -> bool {
+    matches!(key, "constructor" | "prototype" | "valueOf" | "toString")
 }
 fn builtin(base: &Value, key: &str) -> bool {
     if matches!(key, "prototype" | "constructor" | "valueOf") {
         return true;
     }
     match base {
+        Value::Mail(handle) => handle.contains(key),
         Value::OleArray(_) => key.parse::<u32>().is_ok(),
         Value::String(_) => key == "length",
         Value::Date(_) => super::super::date::method(key),

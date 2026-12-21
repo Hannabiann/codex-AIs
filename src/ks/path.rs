@@ -11,6 +11,21 @@ pub fn file_path_text(text: &str) -> String {
     if cfg!(windows) { text.replace('/', "\\") } else { text.to_owned() }
 }
 
+/// The name returned by a KS File is lexical. A redirected log or a staged
+/// replacement must keep its public spelling, including case and dot components.
+/// This string is never an authorization or a physical IO path.
+pub(super) fn file_name(root: &std::path::Path, name: &str) -> String {
+    let full = make_full(&script_path(name), &root.to_string_lossy());
+    file_path_text(&full)
+}
+
+pub(super) fn directory_name(mut name: String) -> String {
+    if !name.is_empty() && !name.ends_with(std::path::MAIN_SEPARATOR) {
+        name.push(std::path::MAIN_SEPARATOR);
+    }
+    name
+}
+
 /// Do not expose the Windows verbatim prefix's '?' to KS wildcard detection.
 /// Only drive and UNC prefixes are rewritten; other device namespaces stay intact.
 pub fn script_path(text: &str) -> String {

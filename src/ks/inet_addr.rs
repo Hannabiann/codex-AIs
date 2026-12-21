@@ -10,7 +10,7 @@ pub(super) struct Addresses {
 }
 
 impl Addresses {
-    fn value(ips: Vec<Ipv4Addr>, host: String) -> Value {
+    pub(super) fn value(ips: Vec<Ipv4Addr>, host: String) -> Value {
         Value::InetAddr(Arc::new(Self { ips, host }))
     }
 
@@ -107,7 +107,7 @@ fn hosts_path() -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
-fn hostname() -> String {
+pub(super) fn hostname() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into())
 }
 
@@ -146,7 +146,7 @@ fn local_ipv4(ips: &mut Vec<Ipv4Addr>) {
 }
 
 #[cfg(unix)]
-fn hostname() -> String {
+pub(super) fn hostname() -> String {
     let mut bytes = [0u8; 256];
     // SAFETY: gethostname borrows the entire writable array for this call only.
     if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {

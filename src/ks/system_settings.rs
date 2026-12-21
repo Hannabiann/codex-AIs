@@ -5,11 +5,12 @@ pub(super) struct Settings {
     pub transaction: Transaction,
     pub objects: Vec<(Object, u32, HashMap<String, Value>)>,
     pub saved: bool,
+    pub directories: HashMap<u32, path_settings::DirectoryState>,
     pub scheduler: super::super::scheduler::Scheduler,
 }
 fn scalar(value: &Value) -> Result<Option<(String, String)>, String> {
     Ok(match value {
-        // Native Config/SaveState serializes null as an empty REG_SZ value.
+        // Config assignment is distinct from SaveState on a directory.
         // DeleteValue is a distinct registry operation.
         Value::Null => Some(("REG_SZ".into(), String::new())),
         Value::String(s) => Some(("REG_SZ".into(), s.to_string())),
@@ -60,11 +61,14 @@ impl Runtime<'_> {
         Ok(())
     }
     fn apply_registry(&mut self, reg: &crate::db::registry::Registry) -> Result<(), String> {
-        let old = self.registry.as_ref().ok_or("Registry unavailable")?;
+        let old = self.settings_view.as_ref().or(self.registry.as_ref())
+            .ok_or("Registry unavailable")?;
         let apply = |object: &Object, id: u32| -> Result<(), String> {
             let mut o = object.borrow_mut();
-            for e in &old.key(id)?.values {
-                o.remove(&e.name);
+            if old.contains(id) {
+                for e in &old.key(id)?.values {
+                    o.remove(&e.name);
+                }
             }
             let mut names = std::collections::HashSet::new();
             for e in &reg.key(id)?.values {
@@ -74,11 +78,9 @@ impl Runtime<'_> {
                     continue;
                 }
                 let v = if e.kind == "REG_DWORD" {
-                    // SetValue stores DWORDs as unsigned decimal strings;
-                    // host Config properties expose the same bits as i32.
-                    let n = e.value.parse::<i32>().or_else(|_| e.value.parse::<u32>().map(|n| n as i32))
-                        .map_err(|_| "invalid REG_DWORD")?;
-                    Value::integer(n as i64)
+                    // Enumeration reads a signed 32-bit decimal with
+                    // saturation even if the field was written as %lu.
+                    Value::integer(super::super::sql_values::integer(&e.value) as i32 as i64)
                 } else {
                     Value::String(e.value.clone().into())
                 };
@@ -106,6 +108,7 @@ impl Runtime<'_> {
                 }
             }
         }
+        self.settings_view = Some(reg.clone());
         self.registry = Some(reg.clone());
         Ok(())
     }
@@ -113,7 +116,7 @@ impl Runtime<'_> {
         let Ok(Value::Application(app)) = self.get("Application") else {
             return vec![];
         };
-        let Some(Value::Array(paths)) = app.borrow().get("Paths").cloned() else {
+        let Some(Value::Paths(paths)) = app.borrow().get("Paths").cloned() else {
             return vec![];
         };
         let result = paths
@@ -146,30 +149,36 @@ impl Runtime<'_> {
             .ok_or("Settings require HTTP request")?
             .1
             .clone();
+        shared_graph::refresh(&directory).map_err(|e| e.to_string())?;
         for &id in &transaction.registry.key(root)?.children {
             let Some(e) = transaction.registry.query(id, "Path")? else {
                 continue;
             };
             if e.value.trim_end_matches('/') == self.path.trim_end_matches('/') {
                 objects.push((directory.clone(), id, directory.borrow().clone()));
-                directory.borrow_mut().insert(
-                    "SaveState".into(),
-                    Value::Native("settings.SaveState".into()),
-                );
             }
             if e.value == "/99" {
                 for o in self.settings_paths() {
                     if o.borrow().get("Path").is_some_and(|v| v.text() == "/99") {
                         objects.push((o.clone(), id, o.borrow().clone()));
-                        o.borrow_mut().insert(
-                            "SaveState".into(),
-                            Value::Native("settings.SaveState".into()),
-                        );
                     }
                 }
             }
         }
+        let directories = objects.iter()
+            .filter(|(_,id,_)| *id != root)
+            .map(|(o,id,_)| (*id, path_settings::snapshot(o)))
+            .collect();
+        if !objects.iter().any(|(o, _, _)| Rc::ptr_eq(o, &directory)) {
+            return Err("Directory registry key absent".into());
+        }
+        let mut strings = shared_graph::DetachedText::default();
+        for (object, _, _) in &objects {
+            for value in object.borrow_mut().values_mut() { strings.detach(value); }
+        }
+        if let Some(local) = &self.shared_graph { local.begin_settings(strings); }
         self.settings_edit = Some(Settings {
+            directories,
             transaction,
             objects,
             saved: false,
@@ -206,61 +215,24 @@ impl Runtime<'_> {
         o.borrow_mut().insert(key.into(), v);
         Ok(())
     }
-    pub(super) fn save_system_path(
-        &mut self,
-        receiver: Option<Value>,
-        args: &[Value],
-    ) -> Result<Value, Fault> {
-        let Some(Value::Object(o) | Value::ReadOnlyObject(o)) = receiver else {
-            return Err("SaveState requires a host directory".into());
-        };
-        let edit = self
-            .settings_edit
-            .as_mut()
-            .ok_or("Settings POST required")?;
-        if !args.is_empty() {
-            return Err("SaveState expects no arguments".into());
-        }
-        let (_, parent, before) = edit
-            .objects
-            .iter()
-            .find(|(obj, id, _)| Rc::ptr_eq(obj, &o) && *id != edit.transaction.registry.root)
-            .ok_or("Invalid settings directory")?;
-        let parent = *parent;
-        for (name, value) in o.borrow().iter() {
-            if !matches!(
-                value,
-                Value::Null | Value::Number(_) | Value::String(_) | Value::Bool(_)
-            ) || name.starts_with('\0')
-            {
-                continue;
-            }
-            if before.get(name).is_some_and(|v| equal(v, value))
-                && edit.transaction.registry.query(parent, name)?.is_none()
-            {
-                continue;
-            }
-            if matches!(value, Value::Null)
-                && edit.transaction.registry.query(parent, name)?.is_none()
-            {
-                continue;
-            }
-            let next = scalar(value)?;
-            edit.transaction.set_host_property(
-                parent,
-                name,
-                next.as_ref().map_or("REG_SZ", |p| p.0.as_str()),
-                next.as_ref().map(|p| p.1.as_str()),
-            )?;
-        }
-        edit.saved = true;
-        self.registry = Some(edit.transaction.registry.clone());
-        Ok(Value::Null)
-    }
     pub fn commit_system_settings(&mut self) -> Result<(), String> {
         let Some(edit) = self.settings_edit.take() else {
             return Ok(());
         };
+        let publication = if let Some(local) = &self.shared_graph {
+            if edit.saved {
+                let before = self.request_baseline.as_ref().and_then(|(_, d, _)| {
+                    edit.objects.iter().find(|(o, _, _)| Rc::ptr_eq(o, d))
+                });
+                match before {
+                    Some((_, _, before)) => local.prepare_publication(before).map(Some).map_err(|e|e.to_string()),
+                    None => Err("Settings directory unavailable".to_string()),
+                }
+            } else {
+                local.cancel_settings();
+                Ok(None)
+            }
+        } else { Ok(None) };
         // Restore host views even on a failed or cancelled publication.
         for (o, _, before) in &edit.objects {
             *o.borrow_mut() = before.clone();
@@ -269,8 +241,12 @@ impl Runtime<'_> {
         if !edit.saved {
             return Err("Настройки не сохранены: штатный обработчик не завершил SaveState".into());
         }
-        self.settings_revision = edit.transaction.commit()?;
-        self.scheduler.publish(edit.scheduler)?;
+        let publication = publication?;
+        self.settings_revision = self.scheduler.publish_after(edit.scheduler, || {
+            let revision = edit.transaction.commit()?;
+            if let Some(changes) = publication { changes.publish(); }
+            Ok(revision)
+        })?;
         Ok(())
     }
     pub(super) fn settings_at(
@@ -314,6 +290,7 @@ impl Runtime<'_> {
     }
     pub(super) fn abort_system_settings(&mut self) {
         if let Some(edit) = self.settings_edit.take() {
+            if let Some(local) = &self.shared_graph { local.cancel_settings(); }
             for (o, _, before) in edit.objects {
                 *o.borrow_mut() = before;
             }

@@ -198,7 +198,13 @@ impl Cache {
             }
             crate::auth::Access::Anonymous => {}
         }
-        let name = object_name(&path, query, dir)?;
+        let name = match super::resource_path(&path, dir) {
+            Some(full_name) => full_name.to_owned(),
+            None => object_name(&path, query, dir)?,
+        };
+        if dir.kind == 3 && !asset_name(&name) {
+            return Ok(None);
+        }
         let stamp = || -> Result<Option<Stamp>, String> {
             if dir.kind == 3 {
                 return engine.resource_stamp(&dir.mapped_to);
@@ -245,7 +251,7 @@ impl Cache {
             let Some(record) = engine.named(&dir.mapped_to, &name)? else {
                 return Ok(None);
             };
-            if record.code().is_some() || record.source().is_some_and(|s| !s.is_empty()) {
+            if record.area != 900 || record.code().is_some() || record.source().is_some_and(|s| !s.is_empty()) {
                 return Ok(None);
             }
             let Some(data) = crate::document::resource_bytes(&record, 4)? else {

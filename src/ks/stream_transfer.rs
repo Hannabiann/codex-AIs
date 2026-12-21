@@ -124,7 +124,7 @@ impl InputStream {
 }
 
 impl Runtime<'_> {
-    fn write_transfer(&mut self, destination: &Value, data: &[u8]) -> Result<(), Fault> {
+    pub(super) fn write_transfer(&mut self, destination: &Value, data: &[u8]) -> Result<(), Fault> {
         match destination {
             Value::ReadStream(target) => {
                 let mut target = target.borrow_mut();

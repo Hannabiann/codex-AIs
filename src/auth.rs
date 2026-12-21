@@ -10,8 +10,6 @@ use crate::db::{
 pub struct User {
     pub login: String,
     pub oid: u32,
-    pub full_name: String,
-    pub groups: Vec<u32>,
 }
 pub enum Access {
     Anonymous,
@@ -72,6 +70,12 @@ fn basic(header: &str) -> Option<(String, String)> {
         return None;
     }
     Some((login.into(), password.into()))
+}
+// CheckUser uses KS FromBase64, whose strings use the volume encoding.
+// Browsers can supply UTF-8. Keep the normalized value transient.
+pub(crate) fn script_credentials(header: &str) -> Option<String> {
+    let (login, password) = basic(header)?;
+    Some(format!("{login}:{password}"))
 }
 fn allowed(record: &Record, password: &str, acl: &[u32], now: f64) -> Result<bool, String> {
     let Some(stored) = record.string(3) else {
@@ -178,20 +182,7 @@ pub fn check(
         }
         std::sync::Arc::make_mut(&mut r.fields).retain(|f| !matches!((&f.value, f.id, f.wire_type), (Value::Integer(g),6,5) if !valid_groups.contains(g)));
         if allowed(&r, &password, &acl, now)? {
-            let groups = r
-                .fields
-                .iter()
-                .filter_map(|f| match (&f.value, f.id, f.wire_type) {
-                    (Value::Integer(g), 6, 5) => Some(*g),
-                    _ => None,
-                })
-                .collect();
-            return Ok(Access::Authenticated(User {
-                login,
-                oid,
-                groups,
-                full_name: r.string(8).map(db::decode).unwrap_or_default(),
-            }));
+            return Ok(Access::Authenticated(User { login, oid }));
         }
     }
     Ok(Access::Denied)

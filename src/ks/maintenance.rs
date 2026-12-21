@@ -75,7 +75,6 @@ pub(super) struct Export {
     archive: Option<ZipWriter<File>>,
     temporary: PathBuf,
     folder: String,
-    first: u32,
     seen: HashSet<u32>,
     total: u64,
     pending: Option<(String, u32, std::rc::Rc<super::InputStream>)>,
@@ -106,9 +105,7 @@ fn entry_oid(leaf: &str) -> Option<u32> {
 
 impl Export {
     fn start(root: &Path, folder: &str, first: u32) -> Result<Self, Fault> {
-        if folder.trim().is_empty() || folder.len() > 240
-            || folder.ends_with(['.', ' ']) || folder.contains([':', '*', '?', '"', '<', '>', '|'])
-            || folder.chars().any(char::is_control) {
+        if folder.len() > 240 || !super::exchange::valid_component(folder.as_ref()) {
             return Err("Invalid package directory".into());
         }
         let directory = upload_root(root)?;
@@ -119,7 +116,7 @@ impl Export {
         let file = File::create_new(&temporary).map_err(|e| e.to_string())?;
         Ok(Self {
             archive: Some(ZipWriter::new(file)), temporary, folder: folder.to_owned(),
-            first, seen: HashSet::new(), total: 0, pending: None,
+            seen: HashSet::new(), total: 0, pending: None,
         })
     }
 
@@ -199,15 +196,15 @@ impl Runtime<'_> {
         let state = self.maintenance_upload.borrow_mut().take().ok_or("Package missing")?;
         let target = target.replace('\\', "/");
         let leaf = target.strip_prefix("Upload/").ok_or("Invalid ZIP destination")?;
-        let stamp = leaf.strip_prefix(&format!("case-{}-", state.first))
-            .and_then(|s| s.strip_suffix(".zip")).ok_or("Invalid ZIP name")?;
+        // A package can only publish entries accumulated by this request.
+        // The script selects its directory; the zip must have that same stem.
+        let expected_leaf = format!("{}.zip", state.folder);
         let source = source.replace('\\', "/");
         let expected = format!("Upload/{}", state.folder);
         let executable = program.replace('\\', "/").to_ascii_lowercase();
         // The command describes the operation. Neither operand is opened,
         // and no executable, including the named 7za.exe, is run.
-        if action != "a" || stamp.is_empty() || stamp.len() > 24
-            || !stamp.bytes().all(|b| b.is_ascii_digit())
+        if action != "a" || leaf != expected_leaf
             || !(executable == "swapget/7za.exe" || executable.ends_with("/swapget/7za.exe"))
             || !(source == expected || source.ends_with(&format!("/{expected}"))) {
             return Err("Invalid local ZIP operation".into());
@@ -269,7 +266,7 @@ impl Import {
     fn open(&self, path:&Path)->Result<Value,Fault>{
         use sha2::{Digest,Sha256};
         if path==self.folder {
-            return Ok(Value::File(super::file_access::ReadFile::new(path.to_owned())));
+            return Ok(Value::File(super::file_access::ReadFile::directory(path.to_owned())));
         }
         let missing=||Fault::Script(Value::ScriptException("Файл отсутствует в архиве".into()));
         if path.parent()!=Some(&self.folder){return Err(missing());}
@@ -306,7 +303,7 @@ impl Runtime<'_>{
         let top=script_path(root).join("Upload");
         if !raw.starts_with(&top) { return Ok(None); }
         if raw==top {
-            return Ok(Some(Value::File(super::file_access::ReadFile::new(upload_root(root)?))));
+            return Ok(Some(Value::File(super::file_access::ReadFile::directory(upload_root(root)?))));
         }
         // Before unpacking, an existing directory of the same name must
         // stay invisible to the stored script's recursive cleanup.
@@ -332,43 +329,14 @@ impl Runtime<'_>{
             || script_path(&root).join(path_arg(&cwd.text()))!=top {
             return Err("Invalid local ZIP operation".into());
         }
-        let mut name=super::super::path::script_path(source);
+        let name=super::super::path::script_path(source);
         let stem=name.rsplit('/').next().and_then(|leaf|leaf.split('.').next()).ok_or("Missing ZIP name")?;
         if stem.is_empty() || stem.len()>255 || stem.contains(['<','>','&','"',':','\0','\r','\n']) {
             return Err("Invalid ZIP folder".into());
         }
         let folder=top.join(stem);
-        // The form may post just a temporary upload identifier. The KS
-        // library selects the staging root; it cannot grant filesystem access.
-        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
-            let callback="regdelo_getCurrentTempPath";
-            let temp=self.call_host(self.get(callback)?,vec![],None,callback.into())?.text();
-            let staged = format!("{}/{}", temp.trim_end_matches(['/', '\\']), name);
-            let directory = self
-                .attachment_destination(&staged)?
-                .ok_or("Неизвестный каталог временной загрузки")?;
-            let directory = directory.canonicalize().map_err(|e| e.to_string())?;
-            let mut candidates = Vec::new();
-            for entry in std::fs::read_dir(&directory).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                if entry.file_type().map_err(|e| e.to_string())?.is_file()
-                    && entry
-                        .path()
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-                {
-                    let file = entry.path().canonicalize().map_err(|e| e.to_string())?;
-                    if file.parent() != Some(directory.as_path()) {
-                        return Err("ZIP вне временной загрузки".into());
-                    }
-                    candidates.push(file);
-                }
-            }
-            if candidates.len() != 1 {
-                return Err("Выберите один загруженный ZIP с файлами .kod".into());
-            }
-            name = candidates.remove(0).to_string_lossy().into_owned();
-        }
+        // A shell operand is a file path. Do not invoke application KS by
+        // name to interpret a numeric string as a browser upload token.
         let input = root
             .join(&name)
             .canonicalize()

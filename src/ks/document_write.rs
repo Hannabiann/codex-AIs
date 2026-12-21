@@ -45,6 +45,7 @@ impl Runtime<'_> {
 type Streams = HashMap<usize, std::sync::Arc<crate::ks::shared_cell::Cell<super::StreamData>>>;
 #[derive(Debug)]
 pub(super) struct DraftState {
+    pub(super) revision: Option<u16>,
     pub epoch: std::sync::Arc<()>,
     updated: bool,
     streams: Streams,
@@ -132,6 +133,7 @@ impl Draft {
         Self {
             properties: Rc::new(RefCell::new(HashMap::new())),
             state: DraftState {
+            revision: None,
             epoch: std::sync::Arc::new(()),
             streams: HashMap::new(),
             timestamps: HashMap::new(),
@@ -274,7 +276,7 @@ impl WritableField {
             Data::Decimal(d) => super::decimal::Decimal::native_field_text(d)?,
             Data::Integer(n) => d.link_annotations.get(&self.index)
                 .filter(|(oid, _)| oid == n).map(|(_, text)| text.clone())
-                .unwrap_or_else(|| n.to_string()),
+                .unwrap_or_default(),
             Data::Date(d) => format!(
                 "{:02}.{:02}.{:4}",
                 d[3],
@@ -398,6 +400,7 @@ impl Runtime<'_> {
         self.new_edit_document_in(0)
     }
     pub(super) fn new_edit_document_in(&self, scope: u32) -> Result<Value, Fault> {
+        self.synchronize_shared_database(scope)?;
         let draft = Draft::new(scope, None);
         self.track_document_properties(&draft.properties);
         Ok(Value::EditDocument(draft.handle()))
@@ -430,6 +433,7 @@ impl Runtime<'_> {
             "Area" => Value::numeric(d.area as f64),
             "Locked" => Value::Bool(d.locked),
             "Ver" if d.oid == 0 || d.imported => Value::integer(0),
+            "Ver" if d.revision.is_some() => Value::numeric(d.revision.unwrap() as f64),
             "Volume" if d.write_volume.is_some() => Value::Volume(d.scope, d.write_volume.clone().unwrap().handle()),
             "Volume" if d.imported => Value::Null,
             "Volume" if d.oid == 0 && !d.test_read_failed => Value::Null,
@@ -473,6 +477,7 @@ impl Runtime<'_> {
         if key == "NumDoc" {
             if d.locked { return Err(Fault::api(610, "Document is locked")); }
             d.oid = super::document_instance::oid(&value)?;
+            d.revision = None;
             let oid = d.oid;
             d.set_identity_link(oid);
             return Ok(());
@@ -569,13 +574,7 @@ impl Runtime<'_> {
     }
     fn writable_annotation(&self, data: &Data, scope: u32) -> Result<Option<(u32, String)>, Fault> {
         let Data::Integer(oid) = data else { return Ok(None); };
-        if *oid == 0 { return Ok(None); }
-        let text = match self.read_document(*oid, scope) {
-            Ok(record) => record.string(1).map(crate::db::decode).unwrap_or_else(|| oid.to_string()),
-            Err(Fault::Script(_)) => oid.to_string(),
-            Err(error) => return Err(error),
-        };
-        Ok(Some((*oid, text)))
+        Ok(self.link_annotation(scope, *oid)?.map(|text| (*oid, text)))
     }
     fn writable_stream_handle(&self,_field:&WritableField,core:std::sync::Arc<crate::ks::shared_cell::Cell<super::StreamData>>)->Result<Value,Fault> {
         {let mut data=core.borrow_mut();data.native_memory=true;data.position=0;data.copied_write_end=None;}
@@ -589,26 +588,25 @@ impl Runtime<'_> {
         if key == "Stream" {
             let mut held = field.doc.borrow_mut();
             let d=field.state_mut(&mut held)?;
-            if d.imported && !d.locked {
-                // Preview is detached from the database and needs no write lock.
-                return match &d.field(field.index)?.value {
-                    Data::Binary { data, .. } => Ok(InputStream::value(data)),
-                    _ => Ok(Value::Null),
+            // Each property access returns a fresh handle to the field's
+            // in-memory buffer, even after Unlock. Write() independently checks
+            // the lock, the request capability and the on-disk revision.
+            let stream = if let Some(core) = d.streams.get(&field.index) {
+                if !matches!(d.field(field.index)?.wire_type, 8 | 14) {
+                    return Ok(Value::Null);
+                }
+                core.clone()
+            } else {
+                let Data::Binary { data, kind, .. } = &d.field(field.index)?.value else {
+                    return Ok(Value::Null);
                 };
-            }
-            d.check_lock()?;
-            let data = match &d.field(field.index)?.value {
-                Data::Binary { data, .. } => data.clone(),
-                _ => return Ok(Value::Null),
+                if *kind == Some(3) {
+                    return Ok(Value::Null);
+                }
+                let Value::ReadStream(s) = InputStream::value(data) else { unreachable!() };
+                d.streams.insert(field.index, s.core.clone());
+                s.core.clone()
             };
-            let stream = d
-                .streams
-                .entry(field.index)
-                .or_insert_with(|| match InputStream::value(&data) {
-                    Value::ReadStream(s) => s.core.clone(),
-                    _ => unreachable!(),
-                })
-                .clone();
             drop(held);
             return self.writable_stream_handle(&field,stream);
         }
@@ -711,12 +709,14 @@ impl Runtime<'_> {
                 d.scope
             };
             crate::execution::check()?;
-            let record = self.dbhost.as_ref().ok_or("Document reader missing")?.borrow().read(scope, oid);
+            let record = self.dbhost.as_ref().ok_or("Document reader missing")?.borrow().read_versioned(scope, oid);
             crate::execution::check()?;
             return match record {
-                Ok(Some(record)) => {
-                    let properties = doc.borrow().properties.clone();
-                    doc.replace(Draft { properties, ..Draft::new(scope, Some(record)) });
+                Ok(Some((record, revision))) => {
+                    let mut draft = Draft::new(scope, Some(record));
+                    draft.properties = doc.borrow().properties.clone();
+                    draft.revision = revision;
+                    doc.replace(draft);
                     Ok(Value::numeric(0.0))
                 }
                 Ok(None) | Err(_) => {
@@ -778,16 +778,27 @@ impl Runtime<'_> {
                     value: Data::Integer(oid),
                 }));
             } else if let Some(expected) = d.expected.as_ref().filter(|_| !d.imported) {
-                if self
-                    .dbhost
-                    .as_ref()
-                    .ok_or("Document reader missing")?
-                    .borrow()
-                    .read(d.scope, d.oid)?
-                    .as_ref()
-                    != Some(expected)
-                {
-                    return Err("Документ изменён. Откройте актуальную редакцию.".into());
+                let current = self.dbhost.as_ref().ok_or("Document reader missing")?
+                    .borrow().read_versioned(d.scope, d.oid)?;
+                let Some((current, revision)) = current else {
+                    return Err(Fault::record_not_found(d.oid));
+                };
+                // Lock on a read-only handle promotes the current persistent
+                // edition to an edit buffer. Never turn a dirty stale draft
+                // into a blind overwrite or discard a deletion overlay.
+                if current != *expected {
+                    if d.is_updated() || d.area != expected.area || d.oid != expected.integer(1024).unwrap_or(0)
+                        || current.area != expected.area {
+                        return Err("Документ изменён. Откройте актуальную редакцию.".into());
+                    }
+                    let mut fresh = Draft::new(d.scope, Some(current));
+                    fresh.properties = d.properties.clone();
+                    fresh.revision = revision;
+                    drop(d);
+                    doc.replace(fresh);
+                    d = doc.borrow_mut();
+                } else {
+                    d.revision = revision;
                 }
             }
             if self.document_locked_by_other((d.scope, d.oid), Some(&doc)) {
@@ -814,7 +825,7 @@ impl Runtime<'_> {
         if method == "Write" {
             let mut d = doc.borrow_mut();
             if !d.locked || d.oid == 0 {
-                return Err(Fault::api(658, "Document must be locked before writing"));
+                return Err(Fault::api(658, ""));
             }
             d.check_lock()?;
             let mut record = d.snapshot_record()?;
@@ -848,7 +859,10 @@ impl Runtime<'_> {
                     || !self.receipt_related_write(d.scope, d.oid, d.expected.as_ref(), &record)) {
                     return Err("Status receipt does not match the electronic letter or execution document".into());
                 }
-            } else {
+            } else if !self.document_write_allowed && !self.check_archive_write(
+                d.scope, d.oid, d.expected.as_ref(), &record,
+                d.imported || d.test_read_failed || d.write_volume.is_some(),
+            )? {
                 self.allow_document_write()?;
             }
             let mut host = self.dbhost.as_ref().ok_or("Document writer missing")?.borrow_mut();
@@ -867,7 +881,9 @@ impl Runtime<'_> {
             }
             self.receipt_wrote(d.scope, d.oid);
             d.expected = Some(record);
-            d.set_updated(false);
+            d.revision = None;
+            // Write changes the persistent version. UpdateFlag belongs to
+            // this handle and survives Write/Unlock until cleared explicitly.
             return Ok(Value::Bool(true));
         }
         if method == "Compile" || method == "Execute" {
@@ -1033,6 +1049,31 @@ impl Runtime<'_> {
         }
         Err(format!("Unsupported persistent document method {method}").into())
     }
+    pub(super) fn draft_slot(&self, doc: &Edit, index: usize, check: bool) -> Result<Value, Fault> {
+        let (epoch, scope, target) = {
+            let d = doc.borrow();
+            let field = d.field(index)?;
+            let target = match &field.value {
+                Data::Integer(oid) => Some(*oid),
+                Data::Date(bytes) if check && *bytes == [0; 4] => return Ok(Value::Null),
+                _ => None,
+            };
+            (d.epoch.clone(), d.scope, target)
+        };
+        // Do not hold a draft borrow while resolving a link to itself.
+        if let Some(oid) = target {
+            match self.link_annotation(scope, oid)? {
+                Some(name) => { doc.borrow_mut().link_annotations.insert(index, (oid, name)); }
+                None => {
+                    doc.borrow_mut().link_annotations.remove(&index);
+                    if check { return Ok(Value::Null); }
+                }
+            }
+        }
+        Ok(Value::WritableField(Rc::new(WritableField {
+            identity: std::sync::Arc::new(()), epoch, doc: doc.clone(), index,
+        })))
+    }
     pub(super) fn edit_attr(
         &self,
         doc: Edit,
@@ -1042,25 +1083,13 @@ impl Runtime<'_> {
         let d = doc.borrow();
         if method == "Attr" && d.fields.iter().all(Option::is_none) { return Ok(Value::Null); }
         let (attr, kind, start, check) = if method == "Next" {
-            if args.len() > 2 {
-                return Err("Document.Next expects field[, checkLinks]".into());
-            }
-            let Some(Value::WritableField(f)) = args.first() else {
+            let Some(Value::WritableField(f)) = document_fields::next_arg(args)? else { return Ok(Value::Null); };
+            if !same(&doc, &f.doc) || !std::sync::Arc::ptr_eq(&f.epoch, &d.epoch) {
                 return Ok(Value::Null);
-            };
-            if !same(&doc, &f.doc) {
-                return Err("Field belongs to another document".into());
             }
-            let (id, kind) = match d.field(f.index) {
-                Ok(field) => (field.id, field.wire_type),
-                Err(_) => return Ok(Value::Null),
-            };
-            (
-                id,
-                kind,
-                f.index + 1,
-                !matches!(args.get(1), Some(Value::Bool(false))),
-            )
+            let index = f.index;
+            let Ok(field) = d.field(index) else { return Ok(Value::Null); };
+            (field.id, field.wire_type, index + 1, !matches!(args.get(1), Some(Value::Bool(false))))
         } else {
             if args.is_empty() || args.len() > 3 {
                 return Err("Document.Attr expects attribute[, checkLinks[, type]]".into());
@@ -1082,40 +1111,16 @@ impl Runtime<'_> {
             };
             (attr, kind, 0, args.get(1).map_or(true, Value::truth))
         };
-        // Do not hold a draft borrow while resolving a link to itself.
-        let candidates = d
-            .fields
-            .iter()
-            .enumerate()
-            .skip(start)
-            .filter_map(|(i, f)| {
-                f.as_ref()
-                    .filter(|f| f.id == attr && f.wire_type == kind)
-                    .map(|f| (i, f.clone()))
-            })
-            .collect::<Vec<_>>();
-        let scope = d.scope;
+        // Resolve one candidate at a time. In particular do not deep-copy
+        // every binary payload when the caller only asks for the first one.
+        let end = d.fields.len();
         drop(d);
-        for (index, field) in candidates {
-            if check {
-                if matches!(&field.value, Data::Date(bytes) if *bytes == [0; 4]) {
-                    continue;
-                }
-                if let Data::Integer(oid) = field.value {
-                    match self.read_document(oid, scope) {
-                        Ok(_) => {}
-                        Err(Fault::Script(_)) => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
+        for index in start..end {
+            if !doc.borrow().fields[index].as_ref().is_some_and(|f| f.id == attr && f.wire_type == kind) {
+                continue;
             }
-            let annotation = self.writable_annotation(&field.value, scope)?;
-            if let Some(annotation) = annotation { doc.borrow_mut().link_annotations.insert(index, annotation); }
-            return Ok(Value::WritableField(Rc::new(WritableField { identity:std::sync::Arc::new(()),
-                epoch: doc.borrow().epoch.clone(),
-                doc: doc.clone(),
-                index,
-            })));
+            let value = self.draft_slot(&doc, index, check)?;
+            if !matches!(value, Value::Null) { return Ok(value); }
         }
         Ok(Value::Null)
     }

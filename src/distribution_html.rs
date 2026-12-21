@@ -1,8 +1,7 @@
 //! Browser controls for the native compiled distribution form. Assignment,
 //! eligibility and coefficient calculations still run in the stored KS.
-pub fn adapt(mut html: String, object: &str) -> String {
-    if !object.eq_ignore_ascii_case("Raspred_Del_Auto")
-        || !html.contains("function showSelect(")
+pub fn adapt(mut html: String) -> String {
+    if !html.contains("function showSelect(")
         || !html.contains("p27.names")
     {
         return html;

@@ -9,6 +9,48 @@ use std::collections::BTreeSet;
 #[path = "writer_ks_words.rs"]
 mod ks_words;
 
+/// Enforce identity uniqueness on the same image that is about to be
+/// published. A lookup in a request handler can race another registration.
+/// Unchanged legacy logins may still have their rights or flags edited.
+pub(super) fn check_logins(
+    changes: &[Record],
+    deletions: &[(u32, bool)],
+    base: &std::sync::Arc<Vec<u8>>,
+) -> Result<(), String> {
+    if !changes.iter().any(|r| r.area == 1200) {
+        return Ok(());
+    }
+    let mut index = MainKey::from_image(base.clone())?;
+    let schema = super::cascade::read_schema(&mut index)?;
+    if !schema.areas.get(&1200).and_then(|a| a.fields.get(&1))
+        .is_some_and(|f| f.kind == 2 && f.name.eq_ignore_ascii_case("UserID")) {
+        return Ok(());
+    }
+    let mut logins = std::collections::BTreeMap::new();
+    let mut replaced = deletions.iter().map(|d| d.0).collect::<BTreeSet<_>>();
+    let normal = |v: &[u8]| crate::db::decode(v).to_uppercase();
+    let conflict = "Пользователь с таким логином уже зарегистрирован";
+    for record in changes.iter().filter(|r| r.area == 1200) {
+        let oid = record.integer(1024).ok_or("Missing user ID")?;
+        let login = record.string(1).map(normal).unwrap_or_default();
+        if let Some(entry) = index.lookup(oid)? {
+            let old = index.record(entry)?;
+            if old.area == 1200 && old.string(1).map(normal).unwrap_or_default() == login {
+                continue;
+            }
+        }
+        replaced.insert(oid);
+        if login.trim().is_empty() || logins.insert(login, oid).is_some() {
+            return Err(conflict.into());
+        }
+    }
+    if !logins.is_empty() && index.text_candidates(1200, 1, |key| logins.contains_key(&normal(key)))?
+        .iter().any(|id| !replaced.contains(id)) {
+        return Err(conflict.into());
+    }
+    Ok(())
+}
+
 // Native string indexing uses field 1 as a title (weight 0x600). The hard
 // boundaries differ from punctuation: all contiguous punctuation-separated
 // combinations are indexed, except title words containing digits, /, \ or -.

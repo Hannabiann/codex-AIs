@@ -193,7 +193,7 @@ pub fn decode_request(
                 };
                 if !allowed
                     || uploads.iter().any(|f| f.name == name) && !crate::vm::kod_restore::is_route(target)
-                    || fields.iter().any(|(k, _)| k == name)
+                    || fields.iter().any(|(k, _): &(String, String)| k.eq_ignore_ascii_case(name))
                 {
                     return Err("invalid or repeated upload field".into());
                 }
@@ -206,10 +206,10 @@ pub fn decode_request(
                 return Err("unnamed file payload".into());
             }
         } else {
-            if uploads.iter().any(|f| f.name == name) {
+            if uploads.iter().any(|f| f.name.eq_ignore_ascii_case(name)) {
                 return Err("repeated upload field".into());
             }
-            add(&mut fields, name.into(), text(value), command)?;
+            add(&mut fields, name.into(), text(value), false)?;
         }
         rest = &body[end + marker.len()..];
         if rest == b"--" || rest == b"--\r\n" {
@@ -224,12 +224,59 @@ pub fn decode_request(
 fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| crate::db::decode(bytes))
 }
+/// KS names are literal and folded to lower case at the connection boundary.
+/// Decode values exactly once. Only the first nonempty token (path, then
+/// query) selects the script, even when that token contains '='.
+pub(crate) fn arguments(
+    target: &str,
+    directory: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let (url, query) = target.split_once('?').unwrap_or((target, ""));
+    let tail = url.strip_prefix(directory.trim_end_matches('/')).unwrap_or("");
+    let mut out = Vec::new();
+    let tokens = tail.split('/').chain(query.split('&')).filter(|s| !s.is_empty());
+    for pair in tokens.skip(1) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        add(&mut out, key.to_owned(), crate::server::percent_decode(&value.replace('+', " "))?, false)?;
+    }
+    Ok(out)
+}
+
+/// The native connection accumulates repeated fields in arrival order.
+/// An empty accumulator has no separator. An empty value following a
+/// nonempty accumulator does add one, even across query and POST.
+pub(crate) fn connection_values(
+    arguments: &[(String, String)],
+    form: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    let mut positions = std::collections::HashMap::new();
+    let mut out: Vec<(String, String)> = Vec::with_capacity(arguments.len() + form.len());
+    for (name, value) in arguments.iter().chain(form) {
+        let position = *positions.entry(name.to_lowercase()).or_insert_with(|| {
+            out.push((name.clone(), String::new()));
+            out.len() - 1
+        });
+        let previous = &mut out[position].1;
+        if !previous.is_empty() {
+            previous.push(';');
+        }
+        if previous.len() + value.len() > 65536 {
+            return Err("form field value limit".into());
+        }
+        previous.push_str(value);
+    }
+    Ok(out)
+}
+
 fn add(
     out: &mut Vec<(String, String)>,
     key: String,
     value: String,
-    command: &str,
+    strict: bool,
 ) -> Result<(), String> {
+    if !strict && key.is_empty() {
+        return Ok(());
+    }
     if out.len() >= MAX_FIELDS
         || key.is_empty()
         || key.len() > 256
@@ -238,134 +285,12 @@ fn add(
     {
         return Err("form field limit/invalid name".into());
     }
-    if let Some((_, previous)) = out.iter_mut().find(|(k, _)| *k == key) {
-        // The native all-settings form repeats this hidden marker.
-        if command=="adminsettings" && key=="clear_mark_1" && *previous==value {return Ok(());}
-        // The registry's Word download page repeats the two hidden options
-        // from the filter. A conflicting option or a repeated registry ID is
-        // still ambiguous, including on other forms that use these names.
-        if command.eq_ignore_ascii_case("convertToExcel")
-            && matches!(key.as_str(), "limitrezult" | "nocache")
-            && *previous == value
-        {
-            return Ok(());
-        }
-        // The electronic letter search sends a hidden case number followed
-        // by the editable control. The latter also clears a previous filter.
-        if command.eq_ignore_ascii_case("processingEletters") && key == "nm_case_number" {
-            *previous = value;
-            return Ok(());
-        }
-        // Native statistical-card fragments repeat these hidden controls.
-        // A differing object/mode remains an ambiguous request.
-        if matches!(command, "statcard171" | "statcard111")
-            && matches!(key.as_str(), "mode" | "numofstatcard")
-            && (*previous == value || key=="mode" && value=="0" && previous.parse::<u8>().is_ok_and(|n| n<=2)) {
-            return Ok(());
-        }
-        // The native registration templates emit an initial hidden value and
-        // then the current value again near the participant/document controls.
-        if matches!(command, "regdelo" | "regdoc")
-            && matches!(
-                key.as_str(),
-                "inp_number" | "b61" | "b409" | "numdoc" | "oid_jmail"
-            )
-        {
-            *previous = value;
-            return Ok(());
-        }
-        // Native multi-selection controls submit several values of one field.
-        // Keep command/control parameters singular.
-        let attribute = key.strip_prefix('a').and_then(|s| s.split_once("attr"));
-        let category = command == "raspredkategory"
-            && key.parse::<u32>().is_ok_and(|n| n != 0)
-            && key.bytes().all(|c| c.is_ascii_digit())
-            && value.parse::<u32>().is_ok_and(|n| n != 0)
-            && previous
-                .split(';')
-                .all(|v| v.parse::<u32>().is_ok_and(|n| n != 0));
-        let vacation = matches!(command, "makeVacation" | "newJudAndHoliday")
-            && matches!(key.as_str(), "nm_numdoc" | "nm_deldoc")
-            && value.parse::<u32>().is_ok_and(|n| n != 0)
-            && previous
-                .split(';')
-                .all(|v| v.parse::<u32>().is_ok_and(|n| n != 0));
-        let user_groups = command == "users"
-            && key == "grp"
-            && value.parse::<u32>().is_ok_and(|n| n != 0)
-            && previous
-                .split(';')
-                .all(|v| v.parse::<u32>().is_ok_and(|n| n != 0));
-        // Archive selection emits one hidden/checkbox field per object.
-        // Its KS handlers consume the selected OIDs as a semicolon list.
-        let archive_objects = command == "arx"
-            && key == "nm_cases"
-            && value.parse::<u32>().is_ok_and(|n| n != 0)
-            && previous
-                .split(';')
-                .all(|v| v.parse::<u32>().is_ok_and(|n| n != 0));
-        // Label controls identify the party type in the name and submit
-        // zero-based participant indices. The stock KS consumes a ';' list.
-        let sticker_parties = command.eq_ignore_ascii_case("sticker")
-            && key.strip_prefix('a').and_then(|s| s.strip_suffix('s'))
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok_and(|n| n != 0))
-            && value.parse::<u32>().is_ok()
-            && previous.split(';').all(|s| s.parse::<u32>().is_ok());
-        let stat_attribute = matches!(command,"statcard171"|"statcard111") && key.strip_prefix('a').is_some_and(|s|{
-            let digits=s.bytes().take_while(u8::is_ascii_digit).count();
-            digits>0 && matches!(&s[digits..], ""|"date"|"double"|"event")
-        });
-        let postal_previous = command.eq_ignore_ascii_case("regletters")
-            && matches!(key.as_str(), "prev_number_month" | "prev_number_first" | "prev_number_last");
-        let settings_multi = command == "adminsettings" && (
-            matches!(key.as_str(), "stat_novisible" | "contr_novisible")
-            || ["select_", "selectmonth_", "nm_audio_years_", "nm_audio_months_"].iter().any(|prefix| {
-                key.strip_prefix(prefix).is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-            })
-        ) && !value.is_empty() && !value.contains(';');
-        let find_attribute = command.eq_ignore_ascii_case("find")
-            && key.strip_prefix('a').is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            && value.parse::<u32>().is_ok_and(|n| n != 0)
-            && previous.split(';').all(|s| s.is_empty() || s.parse::<u32>().is_ok_and(|n| n != 0));
-        let judge_blocking = command == "RaspredSettingsBlockedInnForJudges"
-            && matches!(key.as_str(), "nm__judge_inn" | "nm__judge_orgname");
-        let multi = judge_blocking || sticker_parties || find_attribute || settings_multi || postal_previous || stat_attribute || category
-            || vacation
-            || user_groups
-            || archive_objects
-            || key == "tipdoc"
-            || key == "prevdoc"
-                && value.parse::<u32>().is_ok_and(|n| n != 0)
-                && previous
-                    .split(';')
-                    .all(|s| s.parse::<u32>().is_ok_and(|n| n != 0))
-            || key == "nm_column" && value.bytes().all(|b| b.is_ascii_digit()) && !value.is_empty()
-            || attribute.is_some_and(|(area, field)| {
-                !area.is_empty()
-                    && area.bytes().all(|c| c.is_ascii_digit())
-                    && (field == "oid"
-                        || !field.is_empty() && field.bytes().all(|c| c.is_ascii_digit()))
-            });
-        if !multi {
-            if command=="adminsettings" && key=="nm__ids"
-                && previous.len()+value.len()+1<=65536
-                && value.parse::<u32>().is_ok() && previous.split(';').all(|s|s.parse::<u32>().is_ok()) {
-                previous.push(';'); previous.push_str(&value); return Ok(());
-            }
-            return Err("repeated control parameter".into());
-        }
-        if previous.len() + value.len() + 1 > 65536 {
-            return Err("form field value limit".into());
-        }
-        // A hidden empty control precedes a checked statistical-card checkbox.
-        // Native KS receives the selected value without a leading separator.
-        if (stat_attribute || find_attribute) && previous.is_empty() {
-            *previous = value;
-            return Ok(());
-        }
-        previous.push(';');
-        previous.push_str(&value);
-        return Ok(());
+    // Native controls are single-valued. For KS keep every occurrence until
+    // the write policy has inspected the unmerged input, including uploads.
+    if (strict || key.to_ascii_lowercase().starts_with("codex_"))
+        && out.iter().any(|(name, _)| name.eq_ignore_ascii_case(&key))
+    {
+        return Err("repeated control parameter".into());
     }
     out.push((key, value));
     Ok(())
@@ -375,13 +300,9 @@ pub fn decode_for(
     content_type: &str,
     bytes: &[u8],
 ) -> Result<Vec<(String, String)>, String> {
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let command = if query.is_empty() {
-        path.rsplit('/').next().unwrap_or("")
-    } else {
-        query.split('&').next().unwrap_or("")
-    };
-    let command = crate::server::percent_decode(command.strip_suffix('=').unwrap_or(command))?;
+    let path = target.split('?').next().unwrap_or("").trim_end_matches('/');
+    let strict = path.eq_ignore_ascii_case("/admin")
+        || target.ends_with("?saveRegistrationNumbers");
     if bytes.len() > 1024 * 1024 {
         return Err("form body limit".into());
     }
@@ -392,9 +313,13 @@ pub fn decode_for(
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             add(
                 &mut out,
-                crate::server::percent_decode(&k.replace('+', " "))?,
+                if strict {
+                    crate::server::percent_decode(&k.replace('+', " "))?
+                } else {
+                    k.to_owned()
+                },
                 crate::server::percent_decode(&v.replace('+', " "))?,
-                &command,
+                strict,
             )?;
         }
     } else if kind.eq_ignore_ascii_case("multipart/form-data") {
@@ -429,7 +354,7 @@ pub fn decode_for(
             let (value, next) = part
                 .split_once(&format!("\r\n{marker}"))
                 .ok_or("multipart closing boundary missing")?;
-            add(&mut out, name.into(), value.into(), &command)?;
+            add(&mut out, name.into(), value.into(), strict)?;
             if next == "--" || next == "--\r\n" {
                 break;
             }

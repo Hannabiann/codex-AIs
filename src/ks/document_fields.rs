@@ -56,8 +56,20 @@ pub(super) struct Field {
     pub text_items: std::sync::OnceLock<Result<std::sync::Arc<[crate::rich_text::Item]>, String>>,
 }
 
+/// No argument means no iterator. Supplying undefined explicitly is a type
+/// error. Only a Boolean second argument changes link checking. The native
+/// field iterator ignores extra arguments and returns null for foreign slots.
+pub(super) fn next_arg(args: &[Value]) -> Result<Option<&Value>, Fault> {
+    match args.first() {
+        None => Ok(None),
+        Some(field @ (Value::StoredField(_) | Value::WritableField(_) |
+            Value::RichField(_) | Value::TextField(_))) => Ok(Some(field)),
+        _ => Err(Fault::api(7002, "Document.Next requires a Field")),
+    }
+}
+
 impl Field {
-    fn text_items(&self) -> Result<&[crate::rich_text::Item], Fault> {
+    pub(super) fn text_items(&self) -> Result<&[crate::rich_text::Item], Fault> {
         if self.data().wire_type != 4 {
             return Err("text object enumeration requires text field".into());
         }
@@ -174,21 +186,20 @@ impl Runtime<'_> {
         scope: u32,
         args: &[Value],
     ) -> Result<Value, Fault> {
+        self.record_attr(oid, scope, args, None)
+    }
+    pub(super) fn record_attr(
+        &mut self,
+        oid: u32,
+        scope: u32,
+        args: &[Value],
+        image: Option<std::sync::Arc<crate::db::fields::Record>>,
+    ) -> Result<Value, Fault> {
         if args.len() > 3 {
             return Err("Document.Attr expects [attribute[, checkLinks[, nativeType]]]".into());
         }
-        let record = std::sync::Arc::new(self.read_document(oid, scope)?);
+        let record = match image { Some(img) => img, None => std::sync::Arc::new(self.read_document(oid, scope)?) };
         let key = args.first().cloned().unwrap_or(Value::numeric(65535.0));
-        if let Value::Number(n) = key {
-            let tab = self
-                .form_tabs
-                .borrow()
-                .get(&(scope, oid, n.as_f64() as u16))
-                .cloned();
-            if let Some(tab) = tab.filter(|t| t.kind != "text") {
-                return self.tab_field(&tab);
-            }
-        }
         let definition = self.field_definition(scope, record.area, &key)?;
         let attr = match (&key, definition) {
             (Value::String(_), Some((id, _))) => id,
@@ -225,6 +236,20 @@ impl Runtime<'_> {
             check_links,
         )
     }
+    /// Link and Value expose the signed number. String conversion requests
+    /// the target's annotation instead. A missing document and an unnamed
+    /// document both display an empty string, but Attr(checkLinks) needs to
+    /// distinguish them. No need to read a linked document's body twice.
+    pub(super) fn link_annotation(&self, scope: u32, oid: u32) -> Result<Option<String>, Fault> {
+        if oid == 0 {
+            return Ok(None);
+        }
+        match self.document_metadata(oid, scope) {
+            Ok(m) => Ok(Some(m.name.as_deref().map(crate::db::decode).unwrap_or_default())),
+            Err(Fault::Script(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
     pub(super) fn wrap_field(&self, mut field: Field, check_links: bool) -> Result<Value, Fault> {
         let attr = field.data().id;
         let kind = field.data().wire_type;
@@ -238,16 +263,6 @@ impl Runtime<'_> {
                 if matches!(&candidate.value, DbValue::Date(bytes) if *bytes == [0; 4]) {
                     field.index += 1;
                     continue;
-                }
-                if let DbValue::Integer(target) = &candidate.value {
-                    match self.read_document(*target, field.scope) {
-                        Ok(_) => {}
-                        Err(Fault::Script(_)) => {
-                            field.index += 1;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
                 }
             }
             field.display = match &candidate.value {
@@ -270,13 +285,13 @@ impl Runtime<'_> {
                     b[6],
                     b[7]
                 ),
-                DbValue::Integer(target) => match self.read_document(*target, field.scope) {
-                    Ok(r) => r
-                        .string(1)
-                        .map(crate::db::decode)
-                        .unwrap_or_else(|| target.to_string()),
-                    Err(Fault::Script(_)) => target.to_string(),
-                    Err(e) => return Err(e),
+                DbValue::Integer(target) => match self.link_annotation(field.scope, *target)? {
+                    Some(name) => name,
+                    None if check_links => {
+                        field.index += 1;
+                        continue;
+                    }
+                    None => String::new(),
                 },
                 _ => String::new(),
             };
@@ -288,25 +303,16 @@ impl Runtime<'_> {
         &self,
         oid: u32,
         scope: u32,
+        props: &super::Object,
         args: &[Value],
     ) -> Result<Value, Fault> {
-        if args.is_empty() {
+        let Some(Value::StoredField(previous)) = next_arg(args)? else { return Ok(Value::Null); };
+        if previous.oid != oid || previous.scope != scope { return Ok(Value::Null); }
+        let current = self.handle_record(oid, scope, props)?;
+        if !std::sync::Arc::ptr_eq(&current.fields, &previous.record.fields)
+            && current.fields != previous.record.fields {
             return Ok(Value::Null);
         }
-        if args.len() > 2 {
-            return Err("Document.Next expects field[, checkLinks]".into());
-        }
-        let Value::StoredField(previous) = &args[0] else {
-            return Err(Fault::Script(Value::String(
-                "Document.Next requires a Field".into(),
-            )));
-        };
-        if previous.oid != oid || previous.scope != scope {
-            return Err(Fault::Script(Value::String(
-                "Field belongs to another Document/DataBase".into(),
-            )));
-        }
-        self.read_document(oid, scope)?;
         let mut next = previous.as_ref().clone();
         next.index += 1;
         next.text_items = Default::default();
