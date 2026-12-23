@@ -94,6 +94,12 @@ impl Reader<'_> {
     fn text(&mut self, n: usize) -> Result<String, String> {
         Ok(crate::db::decode(self.bytes(n)?))
     }
+    fn wide_text(&mut self, units: usize) -> Result<String, String> {
+        let bytes = self.bytes(units.checked_mul(2).ok_or("KS string length overflow")?)?;
+        char::decode_utf16(bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes))
+            .collect::<Result<String, _>>()
+            .map_err(|_| "Invalid UTF-16 in KS bytecode".into())
+    }
 }
 pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
     let mut r = Reader { bytes, pos: 0 };
@@ -118,6 +124,12 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Stmt>, String> {
             1 | 0x34 => {
                 let n = r.u16()? as usize;
                 i.text = r.text(n)?;
+            }
+            // Wide operands count UTF-16 code units. Keep the original opcode:
+            // a branch can skip it, and a KS handler can catch it at execution.
+            0x50 | 0x51 => {
+                let n = if op == 0x50 { r.u8()? as usize } else { r.u16()? as usize };
+                i.text = r.wide_text(n)?;
             }
             2 | 0x28 | 0x37 => {
                 let n = r.u8()? as usize;

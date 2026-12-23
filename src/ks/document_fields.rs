@@ -24,21 +24,22 @@ pub(super) fn explicit_field(args: &[Value]) -> Result<Option<(u16, u16)>, Fault
     Ok(Some((u16_arg(&args[0], "attribute number")?, u16_arg(kind, "field type")?)))
 }
 
+/// File attributes and SQLStream.ModifyTime share a packed DOS timestamp.
+pub(super) fn file_date(t: u32) -> Result<Value, Fault> {
+    if t == 0 { return Err(Fault::api(786, "")); }
+    Ok(Value::Date(crate::ks::date::Date::from_parts([
+        1980+(t>>25) as i64, ((t>>21)&15) as i64-1, ((t>>16)&31) as i64,
+        ((t>>11)&31) as i64, ((t>>5)&63) as i64, (t&31) as i64*2, 0,
+    ])?.handle()))
+}
+
 pub(super) fn binary_property(field: &DbField, key: &str) -> Result<Value, Fault> {
     let DbValue::Binary {file,..}=&field.value else {return Err("invalid binary field".into());};
     let Some(file)=file else {return Ok(Value::Null);};
     match key {
         "FileName" => Ok(Value::String(crate::db::decode(&file.name).into())),
-        "FileDate" if file.timestamp!=0 => {
-            // Native file metadata uses a packed DOS date/time, not Unix time.
-            let t=file.timestamp;
-            Ok(Value::Date(crate::ks::date::Date::from_parts([
-                1980+(t>>25) as i64, ((t>>21)&15) as i64-1, ((t>>16)&31) as i64,
-                ((t>>11)&31) as i64, ((t>>5)&63) as i64, (t&31) as i64*2, 0,
-            ])?.handle()))
-        }
+        "FileDate" => file_date(file.timestamp),
         // The DB4 binary-file descriptor does not carry MIME/charset values.
-        "FileDate" => Err(Fault::api(786, "")),
         "CharSet" | "Mime" => Ok(Value::Null),
         _ => Err("unsupported binary metadata property".into()),
     }
@@ -98,7 +99,7 @@ impl Field {
             (DbValue::Text(_) | DbValue::TextWithMetadata { .. }, 4) => Ok(Value::Null),
             (DbValue::String(bytes), 2 | 3) => Ok(Value::String(crate::db::decode(bytes).into())),
             (DbValue::Integer(oid), 5) => Ok(Value::numeric(*oid as i32 as f64)),
-            (DbValue::Decimal(bytes),13) => Ok(Value::Decimal(super::decimal::Decimal::from_native(bytes)?)),
+            (DbValue::Decimal(bytes),13) => Ok(Value::Decimal(super::decimal::Decimal::from_native(bytes)?.into())),
             (DbValue::Binary { data, kind, .. }, 8 | 14) if *kind != Some(3) => Ok(super::InputStream::value(data)),
             (DbValue::Date(bytes), 1) => {
                 // i16 year, i8 month, i8 day.

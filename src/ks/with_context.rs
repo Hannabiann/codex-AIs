@@ -18,20 +18,10 @@ impl Runtime<'_> {
             return Ok((value, None));
         }
         let Some(receiver) = self.with_objects.last() else {
-            return Ok((Value::Null, None));
+            return Err(Fault::missing_method());
         };
-        let value = self.member_for_call(receiver.clone(), name.into())?;
-        // Document/array dispatch does not bind script functions stored on them.
-        let context = if matches!(
-            (&value, receiver),
-            (
-                Value::Function(_),
-                Value::Array(_)
-                    | Value::Document(..)
-                    | Value::EditDocument(_)
-                    | Value::TempDocument(_)
-            )
-        ) {
+        let value = self.invoked_member(receiver, name, false)?;
+        let context = if matches!(value, Value::Function(_)) && Self::implicit_receiver(receiver) {
             None
         } else {
             Some(receiver.clone())

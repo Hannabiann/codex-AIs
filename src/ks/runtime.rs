@@ -96,6 +96,10 @@ mod document_view;
 
 #[path = "file_access.rs"]
 mod file_access;
+#[path = "sql_properties.rs"]
+mod sql_properties;
+#[path = "sql_stream.rs"]
+mod sql_stream;
 #[path = "stream_read.rs"]
 mod stream_read;
 #[path = "stream_codec.rs"]
@@ -289,6 +293,7 @@ impl TempDocument {
 }
 #[derive(Debug)]
 struct StreamData {
+    sql: Option<sql_stream::Source>,
     changed: bool,
     native_memory: bool,
     virtual_text: bool,
@@ -321,6 +326,9 @@ impl StreamData {
     }
 
     fn insert_text(&mut self, bytes: &[u8]) -> Result<(), Fault> {
+        // SQLStream accepts the Stream write API but has no writable sink.
+        // It must keep both the original bytes and its current read offset.
+        if self.sql.is_some() { return Ok(()); }
         if self.data.len().saturating_add(bytes.len()) > 16 * 1024 * 1024 {
             return Err("stream size limit".into());
         }
@@ -384,8 +392,11 @@ impl InputStream {
         Value::ReadStream(view)
     }
     fn value(data:&[u8])->Value {
+        Self::from_bytes(data.to_vec(), None)
+    }
+    fn from_bytes(data: Vec<u8>, sql: Option<sql_stream::Source>) -> Value {
         Self::from_core(Arc::new(super::shared_cell::Cell::new(StreamData {
-            changed:false,native_memory:false,virtual_text:false,data:data.to_vec(),encoded_extra:0,position:0,copied_write_end:None,
+            changed:false,sql,native_memory:false,virtual_text:false,data,encoded_extra:0,position:0,copied_write_end:None,
             charset:"windows-1251".into(),closed:false,
         })))
     }
@@ -397,7 +408,11 @@ impl InputStream {
         ])))}))
     }
     fn set_property(&self,key:&str,value:Value)->Result<(),Fault> {
-        let (memory, virtual_text)={let core=self.borrow();if core.closed{return Err("stream closed".into());}(core.native_memory,core.virtual_text)};
+        let (memory, virtual_text, sql) = {
+            let core = self.borrow();
+            if core.closed { return Err("stream closed".into()); }
+            (core.native_memory, core.virtual_text || core.sql.is_some(), core.sql.is_some())
+        };
         match key {
             "Escape"=>{self.properties.borrow_mut().insert(key.into(),value);Ok(())}
             "escapeStr"=>{self.properties.borrow_mut().insert(key.into(),Value::String(value.text().into()));Ok(())}
@@ -420,6 +435,9 @@ impl InputStream {
                 let charset=value.text().to_lowercase();
                 self.properties.borrow_mut().insert(key.into(),if charset=="windows-1251" {Value::String(charset.into())}else{Value::Null});Ok(())
             }
+            "FileName" | "ModifyTime" if sql => Ok(()),
+            _ if sql && sql_stream::builtin(key) => Err(Fault::api(7012, "")),
+            _ if sql => sql_properties::store(&self.properties, key, Some(value)),
             _=>self.borrow_mut().set_property(key,value),
         }
     }
@@ -490,8 +508,8 @@ enum Value {
     Bool(bool),
     Number(Number),
     Scalar(Arc<boxed_scalar::Scalar>),
-    Decimal(decimal::Decimal),
-    DecimalMethod(decimal::Decimal, String),
+    Decimal(decimal::LongDouble),
+    DecimalMethod(decimal::LongDouble, String),
     // Native `===` tests string identity; `==` compares its text. Cloning a
     // variable or argument must preserve identity, unlike a new literal.
     String(super::ks_string::Text),
@@ -652,6 +670,9 @@ enum Fault {
     Return(Value, usize),
 }
 impl Fault {
+    fn missing_method() -> Self {
+        Self::api(7010, "Object doesn't have '' method")
+    }
     fn api(code: u32, text: impl Into<String>) -> Self {
         Self::Script(Value::ApiException(code, text.into()))
     }
@@ -711,6 +732,7 @@ pub struct Runtime<'a> {
     function_children: Vec<u128>,
     numeric_arrays: array_search::NumericSearchCache,
     schema_fields: schema_iteration::Cache,
+    sql_properties: Rc<sql_properties::Results>,
     row_documents: document_instance::CursorDocuments,
     // Active lock owners, not an OID-wide view of uncommitted fields.
     document_edits: RefCell<HashMap<(u32, u32), document_write::Edit>>,
@@ -823,6 +845,7 @@ impl<'a> Runtime<'a> {
             function_children: Vec::new(),
             numeric_arrays: Default::default(),
             schema_fields: Default::default(),
+            sql_properties: Default::default(),
             row_documents: Default::default(),
             document_edits: Default::default(),
             defer_topic_filters: false,
@@ -1107,6 +1130,9 @@ impl<'a> Runtime<'a> {
         }
         if let Some(target) = self.classes.target(&obj, &key)? {
             return self.assign_member(target, key, v);
+        }
+        if let Value::Host(handle) = &obj {
+            return self.sql_properties.assign(handle, key, v);
         }
         let class = class::name(&obj);
         if class.as_deref() == Some("number") || (class.is_some() && matches!(key.as_str(), "prototype" | "constructor")) { return Ok(()); }
@@ -1617,7 +1643,6 @@ impl<'a> Runtime<'a> {
             }
         }
         let value: Result<Value, Fault> = match n {
-            "OLEarray" | "INetAddr" | "Mail" | "Message" => self.classes.resolve(n),
             "Shell" => Ok(Value::Native("Shell".into())),
             "RegistryRoot" => Err(format!("{n}: host binding not configured").into()),
             "DriverManager" => Ok(Value::Host(super::host::Handle::Manager)),
@@ -1654,7 +1679,10 @@ impl<'a> Runtime<'a> {
             | "RmDir"
             | "Unlink"
             | "FindOrCreateHashObject" => Ok(Value::Native(n.into())),
-            _ => return Ok(None),
+            // Look up the same exported Class objects as directory globals.
+            // A visible but non-callable constructor is distinct from an
+            // absent name, even though both calls raise code 7010.
+            _ => return self.classes.global(n),
         };
         value.map(Some)
     }
@@ -2077,7 +2105,7 @@ impl<'a> Runtime<'a> {
                 if let Some(schema) = self.area_source(&object, "Struct")? {
                     return Ok(Self::area_keys(&schema));
                 }
-                let key = Self::checked_property_key(&object, Value::String("Struct".into()))?;
+                let key = Self::property_key(&object, Value::String("Struct".into()));
                 return self.enumerate(self.member(object, key)?);
             }
         }
@@ -2369,16 +2397,6 @@ impl<'a> Runtime<'a> {
             _ => false,
         }
     }
-    fn checked_property_key(base: &Value, key: Value) -> Result<String, Fault> {
-        // Native undefined values distinguish numeric indexing (7002) from
-        // named member lookup (7010). Check before converting the key to text.
-        if matches!(base, Value::Null)
-            && (!matches!(&key, Value::String(_)) || key.text().parse::<f64>().is_ok())
-        {
-            return Err(Fault::api(7002, "Type mismatch"));
-        }
-        Ok(Self::property_key(base, key))
-    }
     fn property_key(base: &Value, key: Value) -> String {
         let key = match key {
             Value::Scalar(ref n) if matches!(**n, boxed_scalar::Scalar::Number(_)) =>
@@ -2433,6 +2451,9 @@ impl<'a> Runtime<'a> {
         }
         if let Value::Paths(paths) = &base { return self.path_at(paths, &key); }
         if key == "valueOf" && (web_request::host_object(&base)
+            || matches!(&base, Value::Decimal(_))
+            || matches!(&base, Value::Host(super::host::Handle::Rows(_)))
+            || matches!(&base, Value::ReadStream(s) if s.borrow().sql.is_some())
             || matches!(&base, Value::Native(n) if n=="Shell")
             || matches!(&base, Value::ReadOnlyObject(o) if shell_host::kind(o).is_some())) { return Ok(base); }
         if let Value::Array(o) | Value::OleArray(o) | Value::Object(o) | Value::ReadOnlyObject(o) | Value::Document(_, _, o) = &base { shared_graph::refresh(o)?; }
@@ -2614,13 +2635,16 @@ impl<'a> Runtime<'a> {
                 }
                 match key.as_str() {
                     "length" => Ok(Value::numeric((s.data.len() + s.encoded_extra) as f64)),
-                    "position" if s.virtual_text || s.native_memory => Ok(Value::integer(s.position as i64)),
-                    "textMode" if s.virtual_text => Ok(stream.properties.borrow().get("textMode").cloned().unwrap_or(Value::Bool(false))),
-                    "CharSet" if s.virtual_text => Ok(stream.properties.borrow().get("CharSet").filter(|v| !matches!(v,Value::Null)).cloned().unwrap_or_else(|| Value::String("".into()))),
+                    "position" if s.virtual_text || s.native_memory || s.sql.is_some() => Ok(Value::integer(s.position as i64)),
+                    "textMode" if s.virtual_text || s.sql.is_some() => Ok(stream.properties.borrow().get("textMode").cloned().unwrap_or(Value::Bool(false))),
+                    "CharSet" if s.virtual_text || s.sql.is_some() => Ok(stream.properties.borrow().get("CharSet").filter(|v| !matches!(v,Value::Null)).cloned().unwrap_or_else(|| Value::String("".into()))),
+                    "ModifyTime" | "FileName" if s.sql.is_some() => s.sql.as_ref().unwrap().property(&key),
+                    _ if s.sql.is_some() && sql_stream::method(&key) => Ok(Value::Native("method.unbound".into())),
                     "CharSet" if s.native_memory => Ok(stream.properties.borrow().get("CharSet").filter(|v| !matches!(v, Value::Null)).cloned().unwrap_or_else(|| Value::String("".into()))),
                     "CharSet" => Ok(Value::String(s.charset.clone().into())),
                     "escapeStr" => Ok(stream.properties.borrow().get("escapeStr").cloned().unwrap_or(Value::Null)),
                     "Escape" => Ok(stream.properties.borrow().get("Escape").cloned().unwrap_or(Value::Null)),
+                    _ if s.sql.is_some() => Ok(stream.properties.borrow().get(&key).cloned().unwrap_or(Value::Null)),
                     "read" | "readByte" | "readLine" | "reset" | "close" | "copyTo" | "Print"
                     | "PrintS" | "write" | "writeByte" | "skip" => {
                         if key == "close" && (s.virtual_text || s.native_memory) {
@@ -2958,7 +2982,9 @@ impl<'a> Runtime<'a> {
                 .area
                 .map(|n| Value::numeric(n as f64))
                 .unwrap_or(Value::Null)),
-            (Value::Host(super::host::Handle::Rows(rows)), "FreeTextStatistic") => {
+            (Value::Host(h @ super::host::Handle::Rows(_)), "FreeTextStatistic") => {
+                if let Some(value) = self.sql_properties.get(&h, &key)? { return Ok(value); }
+                let super::host::Handle::Rows(rows) = h else { unreachable!() };
                 let rows = rows.borrow();
                 if rows.fulltext.statistics.is_empty() {
                     return Ok(Value::Null);
@@ -2983,8 +3009,8 @@ impl<'a> Runtime<'a> {
                 Ok(Value::Bool(rows.borrow().before_first())),
             (Value::Host(super::host::Handle::Rows(rows)), "isAfterLast") =>
                 Ok(Value::Bool(rows.borrow().after_last()?)),
-            (Value::Host(super::host::Handle::Rows(_)), _) if !super::host::row_method(&key) =>
-                Ok(Value::Null),
+            (Value::Host(h @ super::host::Handle::Rows(_)), _) if !super::host::row_method(&key) =>
+                Ok(self.sql_properties.get(&h, &key)?.unwrap_or(Value::Null)),
             (Value::Host(h @ super::host::Handle::Rows(_)), _) => Ok(Value::HostMethod(h, key)),
             // Connection and statement methods are only resolved for calls.
             (Value::Host(_), _) => Ok(Value::Null),
@@ -3093,7 +3119,7 @@ impl<'a> Runtime<'a> {
             (v @ (Value::Number(_) | Value::Bool(_)), "toString") => {
                 Ok(Value::StringMethod(v.text().into(), key))
             }
-            (Value::String(_) | Value::Number(_) | Value::Bool(_), _) => Ok(Value::Null),
+            (Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Decimal(_), _) => Ok(Value::Null),
             (value, _) => Err(format!(
                 "unsupported KS member {key} on {:?}",
                 std::mem::discriminant(&value)
@@ -3102,6 +3128,19 @@ impl<'a> Runtime<'a> {
         }
     }
     fn delete_member(&mut self, base: Value, key: String) -> Result<Value, Fault> {
+        // Deletion is a no-op on JDBC handles. A SQL stream can drop its
+        // own extension fields without mutating the underlying document.
+        if matches!(&base, Value::Host(_)) { return Ok(Value::Null); }
+        if let Value::ReadStream(s) = &base {
+            if s.borrow().sql.is_some() {
+                if !sql_stream::builtin(&key) && !key.contains('\0') {
+                    let mutation = shared_graph::Mutation::begin(Some(&s.properties), Some(&key))?;
+                    s.properties.borrow_mut().remove(&key);
+                    return mutation.finish(Ok(Value::Null));
+                }
+                return Ok(Value::Null);
+            }
+        }
         if matches!(base, Value::Mail(_)) { return Ok(Value::Null); }
         if class::is_meta(&base) { return Err(Fault::api(7010, "")); }
         if packing_vars::target(&base, &key)?.is_some() { return Ok(Value::Null); }
@@ -3166,12 +3205,54 @@ impl<'a> Runtime<'a> {
         if class { self.classes.changed(); }
         result
     }
+    // Functions assigned by a script to these wrappers keep the current KS
+    // receiver. Built-in host methods still receive the wrapper itself.
+    fn implicit_receiver(base: &Value) -> bool {
+        matches!(base, Value::Array(_) | Value::Document(..) | Value::EditDocument(_)
+            | Value::TempDocument(_) | Value::Host(super::host::Handle::Rows(_)))
+    }
+    fn invalid_call_value(value: &Value) -> bool {
+        matches!(value, Value::Null | Value::Number(_) | Value::Bool(_) | Value::String(_)
+            | Value::Object(_) | Value::Array(_) | Value::Decimal(_) | Value::Scalar(_))
+    }
+    fn invoked_member(&self, base: &Value, key: &str, indexed: bool) -> Result<Value, Fault> {
+        if let Value::Host(h) = base {
+            if matches!(h, super::host::Handle::Rows(_)) {
+                if !h.has_method(key) && key != "toString" {
+                    if sql_properties::row_builtin(key) {
+                        return Err(Fault::api(7010, ""));
+                    }
+                    if let Some(method) = self.classes.member(base, key)? {
+                        return sql_properties::callable(Some(method));
+                    }
+                    let value = self.sql_properties.get(h, key)?;
+                    return sql_properties::callable(value);
+                }
+            } else if indexed && !h.has_method(key) {
+                return Err(Fault::api(7021, ""));
+            }
+        }
+        // Calling a missing name differs from calling an existing slot whose
+        // value is undefined. Numeric subscripting selects a slot directly.
+        let value = self.member_for_call(base.clone(), key.to_owned())?;
+        if matches!(&value, Value::Null) && !indexed && !class::object_member(key) {
+            let absent = match base {
+                Value::Object(o) if class::name(base).is_none() =>
+                    Self::property(o, key)?.is_none(),
+                Value::Array(a) => !a.borrow().contains_key(key),
+                Value::Decimal(_) => true,
+                _ => false,
+            };
+            if absent { return Err(Fault::missing_method()); }
+        }
+        Ok(value)
+    }
     fn member_for_call(&self, base: Value, key: String) -> Result<Value, Fault> {
         if let Value::ReadOnlyObject(o)=&base {
             if let Some(method)=picture::method(o,&key) {return Ok(method);}
         }
         // Native dispatch resolves a call separately from a property read.
-        if key == "valueOf" && web_request::host_object(&base) {
+        if key == "valueOf" && (web_request::host_object(&base) || matches!(base, Value::Decimal(_))) {
             return Err(Fault::api(7010, ""));
         }
         if key == "SaveState" {
@@ -3251,6 +3332,8 @@ impl<'a> Runtime<'a> {
             Value::File(file) => return Ok(Value::FileMethod(file.clone(), key)),
             Value::LogFile(file) => return Ok(Value::LogMethod(file.clone(), key)),
             Value::DirStat(_) => return Err(Fault::api(7010, "")),
+            Value::ReadStream(stream) if stream.borrow().sql.is_some() =>
+                return sql_stream::for_call(stream, key),
             Value::ReadStream(stream) if key == "toString" && stream.borrow().virtual_text =>
                 return Ok(Value::ReadStreamMethod(stream.clone(), key)),
             Value::ReadStream(stream) => return if matches!(key.as_str(),
@@ -3311,8 +3394,9 @@ impl<'a> Runtime<'a> {
         self.member(base, key)
     }
     fn binary_values(&mut self, op: &str, x: Value, y: Value) -> Result<Value, Fault> {
-        if op == "+" && [&x,&y].into_iter().any(|v| matches!(v, Value::Signal(_)) ||
-            matches!(v, Value::ReadStream(stream) if stream.borrow().virtual_text)) {
+        if op == "+" && [&x,&y].into_iter().any(|v| matches!(v, Value::Signal(_) | Value::HostMethod(super::host::Handle::Rows(_), _)) ||
+            matches!(v, Value::Native(n) if n == "method.unbound") ||
+            matches!(v, Value::ReadStream(stream) if {let s = stream.borrow(); s.virtual_text || s.sql.is_some()})) {
             return Err(Fault::api(7002, ""));
         }
         if op == "+" && (matches!(x, Value::Host(_) | Value::HostMethod(..) | Value::Mail(_))
@@ -3391,10 +3475,18 @@ impl<'a> Runtime<'a> {
                 && !(op == "+"
                     && (matches!(x, Value::String(_)) || matches!(y, Value::String(_))))
             {
-                let a = match &x { Value::Decimal(d) => *d, _ => decimal::Decimal::parse(&x.text())? };
-                let b = match &y { Value::Decimal(d) => *d, _ => decimal::Decimal::parse(&y.text())? };
+                use decimal::LongDouble;
+                let as_decimal = |v: &Value| match v {
+                    Value::Decimal(d) => Some(*d),
+                    _ => LongDouble::from_string(&v.text()).ok(),
+                };
+                let a = as_decimal(&x).ok_or_else(|| Fault::api(102, ""))?;
+                let b = as_decimal(&y).ok_or_else(|| Fault::api(102, ""))?;
                 if ["<", ">", "<=", ">=", "==", "!="].contains(&op) {
-                    let c = a.cmp(b)?;
+                    let c = match (a, b) {
+                        (LongDouble::Decimal(a), LongDouble::Decimal(b)) => a.cmp(b)?,
+                        _ => a.binary()?.cmp(b.binary()?),
+                    };
                     return Ok(Value::Bool(match op {
                         "<" => c.is_lt(),
                         ">" => c.is_gt(),
@@ -3404,7 +3496,16 @@ impl<'a> Runtime<'a> {
                         _ => !c.is_eq(),
                     }));
                 }
-                return Ok(Value::Decimal(a.op(op, b)?));
+                let result = match (a, b) {
+                    (LongDouble::Decimal(a), LongDouble::Decimal(b)) => a.op(op, b)?.into(),
+                    _ if op == "%" => return Err(Fault::api(7002, "")),
+                    _ => {
+                        let n = a.binary()?.arithmetic(op.as_bytes()[0] as char, b.binary()?)
+                            .ok_or_else(|| Fault::api(102, ""))?;
+                        LongDouble::Binary(n)
+                    }
+                };
+                return Ok(Value::Decimal(result));
             }
         }
         if let Some(result) = null_arithmetic(op, &x, &y) {
@@ -3844,7 +3945,9 @@ impl<'a> Runtime<'a> {
                                 } else {
                                     "0".into()
                                 };
-                                return Ok(Value::Decimal(decimal::Decimal::parse(&value)?));
+                                return decimal::LongDouble::from_string(&value)
+                                    .map(Value::Decimal)
+                                    .map_err(|_| Fault::api(102, ""));
                             }
                             "VirtualText" => {
                                 if !args.is_empty() {
@@ -4142,6 +4245,9 @@ impl<'a> Runtime<'a> {
                     if matches!(&v, Value::Object(o)|Value::ReadOnlyObject(o) if o.borrow().contains_key("\0text_object") || o.borrow().contains_key("\0fonts")) {
                         return Ok(Value::String("TextObject".into()));
                     }
+                    if matches!(&v, Value::ReadStream(stream) if stream.borrow().sql.is_some()) {
+                        return Ok(Value::String("SQLStream".into()));
+                    }
                     if matches!(&v, Value::ReadStream(stream) if stream.text_cursor.is_some() || stream.properties.borrow().contains_key("\0text_stream")) {
                         return Ok(Value::String("TextStream".into()));
                     }
@@ -4219,14 +4325,16 @@ impl<'a> Runtime<'a> {
                 self.read_member(base, key)
             }
             Expr::Call(f, args) => {
+                let expression = !matches!(f.as_ref(), Expr::Name(_) | Expr::Member(..));
                 let (f, receiver, label) = if let Expr::Member(base, key) = f.as_ref() {
                     let base = self.eval(base)?;
+                    let indexed = key.member_name().is_none();
                     let key = self.expression_key(&base, key)?;
-                    let value = self.member_for_call(base.clone(), key.clone())?;
+                    let value = self.invoked_member(&base, &key, indexed)?;
                     // Native KS dispatch tables (Classifier.modeFormList) keep
                     // the calling object's this when invoking an array item.
                     let receiver =
-                        if matches!((&base, &value), (Value::Array(_) | Value::Document(..) | Value::EditDocument(_) | Value::TempDocument(_), Value::Function(_))) {
+                        if matches!(value, Value::Function(_)) && Self::implicit_receiver(&base) {
                             None
                         } else {
                             Some(base)
@@ -4246,6 +4354,9 @@ impl<'a> Runtime<'a> {
                 let mut values = Vec::new();
                 for a in args {
                     values.push(self.eval(a)?);
+                }
+                if expression && Self::invalid_call_value(&f) {
+                    return Err(Fault::api(7021, ""));
                 }
                 match f {
                     Value::Function(f) => self.invoke(f, values, receiver, label),
@@ -4289,7 +4400,7 @@ impl<'a> Runtime<'a> {
                     area: None,
                     oids: self.query.as_ref().ok_or("SQL requires database context")?(sql)?,
                     cells: vec![],
-                    fulltext: Default::default(),
+                    ..Default::default()
                 })
             }
         };
@@ -4331,14 +4442,18 @@ impl<'a> Runtime<'a> {
                 }
                 Value::Array(Rc::new(RefCell::new(map)))
             }
-            H::Decimal(bytes) => Value::Decimal(decimal::Decimal::from_native(&bytes)?),
+            H::Decimal(bytes) => Value::Decimal(decimal::LongDouble::from_row(&bytes)?),
+            H::NumericExpression(n, many) => {
+                let n = Value::Decimal(decimal::LongDouble::sql(n));
+                if many { array([n]) } else { n }
+            }
             H::DecimalArray(items) => {
                 let mut map = HashMap::new();
                 map.insert("length".into(), Value::numeric(items.len() as f64));
                 for (i, b) in items.iter().enumerate() {
                     map.insert(
                         i.to_string(),
-                        Value::Decimal(decimal::Decimal::from_native(b)?),
+                        Value::Decimal(decimal::LongDouble::from_row(b)?),
                     );
                 }
                 Value::Array(Rc::new(RefCell::new(map)))
@@ -4347,47 +4462,10 @@ impl<'a> Runtime<'a> {
             H::Object(oid, scope, image, revision, generation) => {
                 self.cursor_document(host, generation, oid, scope, image, revision)
             }
-            H::FieldStreams(oid, scope, field, kind, image) => {
+            H::EmptyStream => sql_stream::empty(),
+            H::FieldStream { oid, scope, field, kind, all, image } => {
                 let record = match image { Some(img) => img, None => Arc::new(self.read_document(oid, scope)?) };
-                let mut streams=HashMap::new();
-                for (index,data) in record.fields.iter().enumerate() {
-                    if data.id==field && data.wire_type==kind {
-                        let value=Value::StoredField(std::sync::Arc::new(document_fields::Field {
-                            display:String::new(),oid,scope,record:record.clone(),index,text_items:Default::default(),
-                        }));
-                        streams.insert(streams.len().to_string(),self.member(value,"Stream".into())?);
-                    }
-                }
-                if streams.is_empty() { Value::Null }
-                else {streams.insert("length".into(),Value::numeric(streams.len() as f64));Value::Array(Rc::new(RefCell::new(streams)))}
-            }
-            H::FieldStream(oid, scope, field, kind, ascii, image) => {
-                let value = self.record_attr(
-                    oid,
-                    scope,
-                    &[
-                        Value::numeric(field as f64),
-                        Value::Bool(false),
-                        Value::numeric(kind as f64),
-                    ],
-                    image,
-                )?;
-                if matches!(value, Value::Null) {
-                    if ascii { InputStream::value(&[]) } else { Value::Null }
-                } else if kind == 4 && ascii {
-                    // JDBC getAsciiStream exposes the text characters,
-                    // not the stored KText formatting delimiters.
-                    let field = match value {
-                        Value::StoredField(field) => field,
-                        Value::WritableField(field) => std::sync::Arc::new(field.snapshot()?),
-                        _ => return Err("SQL text stream requires a text field".into()),
-                    };
-                    let plain: Vec<u8> = crate::document::bytes(field.data())?
-                        .iter().copied().filter(|b| !matches!(b, 0 | 1)).collect();
-                    InputStream::value(&plain)
-                } else {
-                    self.member(value, "Stream".into())?
-                }
+                sql_stream::fields(&record, field, kind, all)?
             }
             H::Annotation(oid, scope) => {
                 let html = self.sql_annotation_html(oid, scope)?;
@@ -4412,7 +4490,7 @@ impl<'a> Runtime<'a> {
                 if bad {
                     return Err("annotation encoding".into());
                 }
-                InputStream::value(&bytes)
+                InputStream::from_bytes(bytes.into_owned(), Some(sql_stream::Source::Empty))
             }
             H::Handle(h) => {
                 if let Some(db) = &self.dbhost { h.bind_scope(&**db.borrow()); }
@@ -5135,9 +5213,10 @@ impl<'a> Runtime<'a> {
                 }
             }
             Value::DecimalMethod(d, method) => {
-                let text = if method == "toString" && values.is_empty() {
+                debug_assert!(matches!(method.as_str(), "toString" | "toFormattedString"));
+                let text = if method == "toString" {
                     d.ks_text()
-                } else if method == "toFormattedString" && values.len() <= 4 {
+                } else {
                     // Precision, explicit plus,
                     // buffer size, and decimal point even for precision zero.
                     let places = values
@@ -5145,44 +5224,45 @@ impl<'a> Runtime<'a> {
                         .map(Value::number)
                         .transpose()?
                         .unwrap_or(2.0);
-                    if !(0.0..=28.0).contains(&places) || places.fract() != 0.0 {
-                        return Err("invalid LongDouble decimal places".into());
-                    }
-                    let mut text = d.formatted(places as u32)?;
-                    if values.get(1).is_some_and(Value::truth) && !text.starts_with('-') {
-                        text.insert(0, '+');
-                    }
-                    if places == 0.0 && values.get(3).map_or(true, Value::truth) {
-                        text.push('.');
-                    }
                     let size = values
                         .get(2)
                         .filter(|v| !matches!(v, Value::Null))
                         .map(Value::number)
                         .transpose()?
                         .unwrap_or(62.0);
-                    if !size.is_finite()
-                        || size < 0.0
-                        || size.fract() != 0.0
-                        || text.len() > size.min(256.0) as usize
-                    {
-                        return Err("LongDouble output buffer too small".into());
+                    let plus = values.get(1).is_some_and(Value::truth);
+                    let dot = values.get(3).is_none_or(Value::truth);
+                    match d {
+                        decimal::LongDouble::Binary(n) => {
+                            n.formatted(places as usize, plus, size as usize, dot)
+                        }
+                        decimal::LongDouble::Decimal(d) => {
+                            if !(0.0..=28.0).contains(&places) || places.fract() != 0.0 {
+                                return Err("invalid LongDouble decimal places".into());
+                            }
+                            let mut text = d.formatted(places as u32)?;
+                            if plus && !text.starts_with('-') {
+                                text.insert(0, '+');
+                            }
+                            if places == 0.0 && dot {
+                                text.push('.');
+                            }
+                            if !size.is_finite() || size < 0.0 || size.fract() != 0.0
+                                || text.len() > size.min(256.0) as usize
+                            {
+                                return Err("LongDouble output buffer too small".into());
+                            }
+                            text
+                        }
                     }
-                    text
-                } else {
-                    return Err(format!(
-                        "unsupported LongDouble.{method}({})",
-                        values
-                            .iter()
-                            .map(Value::text)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                    .into());
                 };
                 Ok(Value::String(text.into()))
             }
             Value::ReadStreamMethod(stream, method) => {
+                if matches!(method.as_str(), "skip" | "remove") && stream.borrow().sql.is_some() {
+                    stream_read::integer(&values)?;
+                    return Ok(if method == "skip" { Value::integer(0) } else { Value::Null });
+                }
                 if method == "length" {
                     let input = stream.borrow();
                     if input.closed { return Err("stream closed".into()); }
@@ -5247,7 +5327,7 @@ impl<'a> Runtime<'a> {
                     return Err("stream closed".into());
                 }
                 match method.as_str() {
-                    "toString" if s.virtual_text => Ok(Value::Null),
+                    "toString" if s.virtual_text || s.sql.is_some() => Ok(Value::Null),
                     "Flush" => Ok(Value::Null),
                     "remove" | "Erase" => {
                         if !(s.virtual_text || (s.native_memory && method == "remove")) {
@@ -5642,19 +5722,24 @@ impl<'a> Runtime<'a> {
                         return self.sql_call(&host, &method, &[Arg::String(&text)]);
                     }
                     if method == "_isExistOID" {
-                        let id = record_list::oid(values.first().ok_or_else(|| Fault::api(7002, ""))?)?;
-                        return self.sql_call(&host, &method, &[Arg::Number(id as f64)]);
+                        let id = match values.first() {
+                            Some(Value::Number(Number::Integer(n))) => *n as i32,
+                            Some(Value::Scalar(s)) if matches!(**s, boxed_scalar::Scalar::Number(_)) =>
+                                s.number() as i64 as i32,
+                            _ => return Err(Fault::api(7002, "")),
+                        };
+                        return self.sql_call(&host, &method, &[Arg::Integer(id)]);
                     }
                     if super::host::row_getter(&method) || method == "absolute" {
                         if let Some(Value::Number(Number::Integer(n))) = values.first() {
-                            return self.sql_call(&host, &method, &[Arg::Number(*n as f64)]);
+                            return self.sql_call(&host, &method, &[Arg::Integer(*n as i32)]);
                         }
                         if method != "absolute" && matches!(values.first(),
-                            Some(Value::String(_) | Value::Scalar(_))) {
+                            Some(Value::String(_) | Value::Scalar(_) | Value::Date(_) | Value::Decimal(_))) {
                             let text = values[0].text();
                             return self.sql_call(&host, &method, &[Arg::String(&text)]);
                         }
-                        return Err(Fault::api(7002, "Type mismatch"));
+                        return Err(Fault::api(7002, ""));
                     }
                     return self.sql_call(&host, &method, &[]);
                 }
@@ -5688,7 +5773,7 @@ impl<'a> Runtime<'a> {
                     return if index_ok && value_ok {
                         // No indexed binding slot on these local SELECT plans.
                         Err(Fault::api(609, "Index out of range"))
-                    } else { Err(Fault::api(7002, "Type mismatch")) };
+                    } else { Err(Fault::api(7002, "")) };
                 }
                 let prepare = matches!(host, Handle::Connection(_)) && method == "prepareStatement";
                 let execute = matches!(host, Handle::Statement(_)) && method == "execute";
@@ -6427,7 +6512,7 @@ impl<'a> Runtime<'a> {
             | Value::String(_) | Value::Scalar(_) | Value::Object(_) | Value::Array(_)
             | Value::Database(_) | Value::Application(_) | Value::Paths(_)
             | Value::ReadOnlyObject(_) | Value::Definition(_) | Value::InetAddr(_) => {
-                Err(Fault::api(7010, format!("'{label}' is not callable")))
+                Err(Fault::api(7010, ""))
             }
             _ => Err(format!(
                 "KS member or function '{label}' is not callable; host binding may be required"

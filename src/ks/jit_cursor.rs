@@ -2,7 +2,7 @@
 //! takes us directly to the next row. One call to Rust evaluates the fused
 //! object/SQL expressions of a basic block (never a call per bytecode).
 use super::super::{
-    compiled_runtime::{binary_name, pop, Cell},
+    compiled_runtime::{binary_name, pop, Access, Cell},
     Expr, Fault,
 };
 use super::{mixed, native, trace, Number, Program, Runtime, Value, HOT, MAX_PLANS, STATS};
@@ -573,7 +573,7 @@ impl<'p> Context<'_, 'p, '_> {
                             } else {
                                 let values = mixed::arguments(self.rt, args)?;
                                 self.rt.compiled_call(
-                                    Cell::Member(object, key.into(), false),
+                                    Cell::Member(object, key.into(), Access::Named),
                                     values,
                                     false,
                                 )?
@@ -597,8 +597,8 @@ impl<'p> Context<'_, 'p, '_> {
                     let object = pop(self.stack)?.into_value(self.rt)?;
                     let key = Value::String(v[at].text.clone().into());
                     let delete = Runtime::invalid_array_delete(&object, &key);
-                    let key = Runtime::checked_property_key(&object, key)?;
-                    self.stack.push(Cell::Member(object, key, delete));
+                    let key = Runtime::property_key(&object, key);
+                    self.stack.push(Cell::Member(object, key, Access::new(false, delete)));
                     continue;
                 }
                 Op::Binary(op) => {
@@ -714,8 +714,8 @@ impl<'p> Context<'_, 'p, '_> {
                             let object = pop(self.stack)?.into_value(self.rt)?;
                             let delete = Runtime::invalid_array_delete(&object, &key);
                             let key = if op == 0x31 { self.rt.indexed_key(&object,key)? }
-                                else { Runtime::checked_property_key(&object, key)? };
-                            self.stack.push(Cell::Member(object, key, delete));
+                                else { Runtime::property_key(&object, key) };
+                            self.stack.push(Cell::Member(object, key, Access::new(op == 0x31, delete)));
                             continue;
                         }
                         0x35 => self.rt.compiled_enumerate(self.stack)?,
@@ -769,7 +769,7 @@ impl<'p> Context<'_, 'p, '_> {
         after: usize,
         args: &[crate::ks::compiled::Instruction],
     ) -> Result<Value, Fault> {
-        let key = Runtime::checked_property_key(&object, Value::String(key.to_owned().into()))?;
+        let key = Runtime::property_key(&object, Value::String(key.to_owned().into()));
         self.charge(after - self.pc)?;
         let values = mixed::arguments(self.rt, args)?;
         if matches!(
@@ -780,7 +780,7 @@ impl<'p> Context<'_, 'p, '_> {
             self.counts.doc += 1;
         }
         self.rt
-            .compiled_call(Cell::Member(object, key, false), values, false)
+            .compiled_call(Cell::Member(object, key, Access::Named), values, false)
     }
 }
 pub(in crate::ks::runtime) fn execute<'p>(

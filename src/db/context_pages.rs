@@ -107,7 +107,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                         .get(&1)
                         .is_some_and(|f| f.kind == 2 && f.flags & 1 != 0)
                 });
-        if (!name_order && date_order.is_none()) || q.predicate.has_context() || q.predicate.has_subquery() {
+        if (!name_order && date_order.is_none()) || q.predicate.has_context() || q.predicate.has_empty_context() || q.predicate.has_subquery() {
             return Ok(None);
         }
         let key = (scope, sql.to_owned());

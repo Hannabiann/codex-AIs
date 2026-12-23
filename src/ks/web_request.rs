@@ -87,7 +87,7 @@ pub(super) fn host_object(value: &Value) -> bool {
         Value::Database(_) | Value::Application(_) => true,
         Value::Object(o) | Value::ReadOnlyObject(o) => {
             directory_type(o).is_some() || o.borrow().contains_key("\0globals")
-                || matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if matches!(n.borrow().as_str(),"Request"|"ExtendedConfig"|"AuthParam"))
+                || matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if matches!(n.borrow().as_str(),"Request"|"ExtendedConfig"|"AuthParam"|"Connection"))
         }
         _ => false,
     }

@@ -20,6 +20,8 @@ const KINDS: &[&str] = &[
     "LongDouble",
     "Document",
     "Stream",
+    "SQLStream",
+    "Connection",
     "Application",
     "Request",
     "RegistryRoot",
@@ -259,6 +261,8 @@ fn kind(value: &Value) -> Option<&'static str> {
         Value::Object(o) | Value::ReadOnlyObject(o) if web_request::directory_type(o).is_some() => {
             return web_request::directory_type(o);
         }
+        Value::Object(o) if matches!(o.borrow().get("\0typename"),
+            Some(Value::String(t)) if t.borrow().as_str() == "Connection") => "Connection",
         Value::ReadOnlyObject(o) if o.borrow().contains_key("\0globals") => "Object",
         Value::ReadOnlyObject(o) if matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if n.borrow().as_str()=="ExtendedConfig") => "ExtendedConfig",
         Value::ReadOnlyObject(o) if matches!(o.borrow().get("\0typename"), Some(Value::String(n)) if n.borrow().as_str()=="AuthParam") => "AuthParam",
@@ -276,6 +280,7 @@ fn kind(value: &Value) -> Option<&'static str> {
         Value::Signal(_) => "Signal",
         Value::Decimal(_) => "LongDouble",
         Value::Document(..) | Value::EditDocument(_) | Value::TempDocument(_) => "Document",
+        Value::ReadStream(s) if s.borrow().sql.is_some() => "SQLStream",
         Value::ReadStream(_)
         | Value::TextStream(_)
         | Value::RichStream(_)

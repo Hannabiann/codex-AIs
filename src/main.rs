@@ -22,6 +22,16 @@ mod vm;
 mod worker_config;
 mod pool_layout;
 use std::{path::PathBuf, sync::Arc};
+// A bytecode block is a binary companion of a text attribute. Plain
+// binary attachments can use the same wrapper, including a zero tag.
+// Consult the local schema first; inherited attributes may be absent.
+fn audit_program_field(schema: &db::schema::Schema, area: u16, id: u16) -> bool {
+    schema.areas.get(&area).and_then(|a| a.fields.get(&id)).map_or_else(
+        || db::writer::kod::program_fields(area).contains(&id),
+        |f| f.kind == 4,
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = run().await;
@@ -365,21 +375,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(std::io::Error::other)?
             .entries(usize::MAX)
             .map_err(std::io::Error::other)?;
+        let schema = db::schema::Schema::read(path).map_err(std::io::Error::other)?;
         let export = args.get(3).map(std::path::Path::new);
         if let Some(dir) = export { std::fs::create_dir_all(dir)?; }
         let (mut parsed, mut failed) = (0, 0);
         for entry in entries.into_iter().filter(|e| e.block != u32::MAX) {
             let Some(record) = db::read_file_oid(path, entry.oid).map_err(std::io::Error::other)? else { continue; };
             for (index, field) in record.fields.iter().enumerate() {
+                if !audit_program_field(&schema, record.area, field.id) { continue; }
                 let Some(data) = field.compiled_code(field.id) else { continue; };
-                if matches!(field.value, db::fields::Value::Binary { kind: Some(0), .. })
-                    && !db::writer::kod::executable(record.area) { continue; }
                 if let Some(dir) = export {
                     use std::io::Write;
                     let name = format!("{}-{}-{}-{index}.ksbc", record.area, entry.oid, field.id);
                     std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(name))?.write_all(data)?;
                 }
-                match ks::compiled::parse(data) {
+                match ks::compiled::validate(data) {
                     Ok(_) => parsed += 1,
                     Err(error) => {
                         failed += 1;
@@ -414,35 +424,44 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let path = std::path::Path::new(&args[2]);
         let entries = db::mainkey::MainKey::open(path)
             .map_err(std::io::Error::other)?
-            .entries(50000)
+            .entries(usize::MAX)
             .map_err(std::io::Error::other)?;
+        let schema = db::schema::Schema::read(path).map_err(std::io::Error::other)?;
         let (mut parsed, mut failed, mut binary_only, mut no_script) = (0, 0, 0, 0);
         for entry in entries.into_iter().filter(|e| e.block != u32::MAX) {
             let Some(r) = db::read_file_oid(path, entry.oid).map_err(std::io::Error::other)? else {
                 continue;
             };
-            if !matches!(r.area, 901 | 1010) {
-                continue;
-            }
-            let Some(source) = r.source() else {
-                if r.code().is_some() {
-                    binary_only += 1;
-                } else {
-                    no_script += 1;
+            let mut attrs = std::collections::BTreeSet::new();
+            for f in r.fields.iter() {
+                if f.compiled_code(f.id).is_some() && audit_program_field(&schema, r.area, f.id) {
+                    attrs.insert(f.id);
                 }
-                continue;
-            };
-            let source = db::decode(source);
-            match ks::parser::parse(&source) {
-                Ok(_) => parsed += 1,
-                Err(e) => {
-                    failed += 1;
-                    println!(
-                        "OID {} {}: {}",
-                        entry.oid,
-                        r.string(1).map(db::decode).unwrap_or_default(),
-                        e
-                    );
+            }
+            // Include source-only scripts, but not the HTML, XML or pictures
+            // stored alongside them in other text attributes.
+            for &id in db::writer::kod::program_fields(r.area) {
+                if r.fields.iter().any(|f| f.id == id && f.wire_type == 4) {
+                    attrs.insert(id);
+                }
+            }
+            if attrs.is_empty() && db::writer::kod::has_programs(r.area) {
+                no_script += 1;
+            }
+            for id in attrs {
+                let mut sources = r.fields.iter().filter(|f| f.id == id && f.wire_type == 4).peekable();
+                if sources.peek().is_none() {
+                    binary_only += 1;
+                }
+                for field in sources {
+                    let source = db::decode(document::bytes(field)?);
+                    match ks::parser::parse(&source) {
+                        Ok(_) => parsed += 1,
+                        Err(e) => {
+                            failed += 1;
+                            println!("OID {} area {} field {}: {}", entry.oid, r.area, id, e);
+                        }
+                    }
                 }
             }
         }

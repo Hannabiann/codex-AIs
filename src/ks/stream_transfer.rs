@@ -93,7 +93,7 @@ impl InputStream {
                 return Ok(0);
             }
             let data = &src.data[src.position..src.position + count];
-            if file || (src.virtual_text && dst.virtual_text) {
+            if file || dst.sql.is_some() || (src.virtual_text && dst.virtual_text) {
                 dst.insert_text(data)?;
             } else {
                 if dst.data.len().saturating_add(count) > 16 * 1024 * 1024 {

@@ -3,6 +3,77 @@
 #[path = "decimal_field.rs"]
 mod field_format;
 pub(crate) use field_format::binary::SqlNumber;
+/// A KS LongDouble keeps the precision of its source. SQL can return
+/// values with 192 binary fraction bits and an independent exponent.
+/// Going through a fixed-scale report total here would irreversibly
+/// lose both low bits and large exponents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LongDouble {
+    Decimal(Decimal),
+    Binary(SqlNumber),
+}
+
+impl From<Decimal> for LongDouble {
+    fn from(d: Decimal) -> Self {
+        Self::Decimal(d)
+    }
+}
+
+impl LongDouble {
+    pub(super) fn sql(n: SqlNumber) -> Self {
+        if !crate::settings::kodweb_sql() {
+            if let Some(d) = n.exact_decimal() {
+                return Self::Decimal(d);
+            }
+        }
+        Self::Binary(n)
+    }
+
+    pub(super) fn from_string(text: &str) -> Result<Self, String> {
+        SqlNumber::from_string(text).map(Self::sql)
+    }
+
+    pub(super) fn from_row(bytes: &[u8; 34]) -> Result<Self, String> {
+        SqlNumber::from_native(bytes).map(Self::sql)
+    }
+
+    pub(super) fn binary(self) -> Result<SqlNumber, String> {
+        match self {
+            Self::Decimal(d) => SqlNumber::from_decimal(d),
+            Self::Binary(n) => Ok(n),
+        }
+    }
+
+    pub(super) fn text(self) -> String {
+        match self {
+            Self::Decimal(d) => d.text(),
+            Self::Binary(n) => n.ks_text(),
+        }
+    }
+
+    pub(super) fn ks_text(self) -> String {
+        match self {
+            Self::Decimal(d) => d.ks_text(),
+            Self::Binary(n) => n.ks_text(),
+        }
+    }
+
+    // SQL expressions can represent exponents outside the DB4 writer's
+    // supported field range. Check before modifying the working document.
+    pub(super) fn field_bytes(self) -> Result<[u8; 34], String> {
+        let n = match self {
+            Self::Decimal(d) => return Ok(d.to_native()),
+            Self::Binary(n) => n,
+        };
+        let bytes = n.to_native();
+        let value = Decimal::from_native(&bytes)?;
+        if !n.is_zero() && value.coefficient == 0 {
+            return Err("LongDouble precision underflow".into());
+        }
+        Ok(bytes)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decimal {
     pub coefficient: i128,
@@ -15,7 +86,11 @@ impl Decimal {
         let mut exponent = 0i64;
         let mut numerator = self.coefficient.unsigned_abs();
         let mut denominator = 10u128.pow(self.scale);
-        if numerator != 0 {
+        if numerator == 1 << 127 && denominator == 1 {
+            // The normalizing divisor would be 2^128.
+            fraction[1] = 128;
+            exponent = 128;
+        } else if numerator != 0 {
             while numerator >= denominator {
                 denominator *= 2;
                 exponent += 1;
@@ -330,7 +405,7 @@ impl Decimal {
                         .checked_pow(power)
                         .and_then(|p| self.coefficient.checked_mul(p))
                     {
-                        break a / other.coefficient;
+                        break a.checked_div(other.coefficient).ok_or_else(overflow)?;
                     }
                     if scale == 0 || scale + other.scale == self.scale {
                         return Err(overflow());
@@ -342,7 +417,7 @@ impl Decimal {
             _ => return Err("unsupported LongDouble operator".into()),
         };
         let result = result.normalize();
-        if result.scale > 28 {
+        if result.scale > 28 || result.coefficient == i128::MIN {
             return Err(overflow());
         }
         Ok(result)

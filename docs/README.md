@@ -4,9 +4,11 @@
 
 [Лицензия и состав поставки](RIGHTS.md) — что входит в Codex-AIs, какие прикладные компоненты нужны отдельно и как проверить комплект перед распространением.
 
-Выпуск [**0.53**](https://github.com/Hannabiann/codex-AIs/releases/tag/v0.53). [Список изменений](../CHANGELOG.md) · [Скачать 0.53 для Windows x64](https://github.com/Hannabiann/codex-AIs/releases/download/v0.53/codex-AIs.exe).
+Выпуск [**0.54**](https://github.com/Hannabiann/codex-AIs/releases/tag/v0.54). [Список изменений](../CHANGELOG.md) · [Скачать 0.54 для Windows x64](https://github.com/Hannabiann/codex-AIs/releases/download/v0.54/codex-AIs.exe).
 
-[Исполнение KS в 0.53 и проверка на двух комплектах](KS_0.53.md). Исправлены [открытие главной страницы и создание статистической карточки на комплектах 8679 и 9057](STATCARD_0.53.md). О настройке почтовых уведомлений и проверке фонового задания см. [Mail и Message в KS](KS_MAIL_0.53.md). [Состав комплекта файлов](RELEASE_PACKAGING_0.53.md).
+[Исполнение KS, запросы K-SQL и проверка JIT](KS_0.54.md) · [Выбор режима SQL](BUILD_AND_RUN.md#режим-sql-в-054) · [Файлы выпуска и проверка контрольных сумм](RELEASE_PACKAGING_0.54.md).
+
+[Исполнение KS в 0.53 и проверка на двух комплектах](KS_0.53.md). Исправлены [открытие главной страницы и создание статистической карточки на комплектах 8679 и 9057](STATCARD_0.53.md). О настройке почтовых уведомлений и проверке фонового задания см. [Mail и Message в KS](KS_MAIL_0.53.md). [Файлы 0.53](RELEASE_PACKAGING_0.53.md).
 
 В 0.52 добавлена [проверка и очистка свободных файлов блокировки DB4](RECOVERY_0.52.md).
 

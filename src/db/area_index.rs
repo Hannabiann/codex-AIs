@@ -131,7 +131,9 @@ fn intersects(area: u32, lower: Option<Key>, upper: Option<Key>) -> bool {
     lower.map_or(true, |k| k.0 <= area) && upper.map_or(true, |k| area <= k.0)
 }
 
-struct Walk {
+struct Walk<'a> {
+    // If supplied, advance along this ordered list as segments are decoded.
+    wanted: Option<&'a [u32]>,
     index: (u16, u16),
     area: u32,
     oid_range: Option<(u32, u32)>,
@@ -141,9 +143,15 @@ struct Walk {
     seen: HashSet<u32>,
     oids: Vec<u32>,
 }
-impl Walk {
+impl Walk<'_> {
     fn intersects(&self, lower: Option<Key>, upper: Option<Key>) -> bool {
         if !intersects(self.area, lower, upper) { return false; }
+        if let Some(wanted) = self.wanted {
+            // The child contains segment *starts* between the separators.
+            // A segment can still cover a requested OID after its first key.
+            let i = lower.map_or(0, |lo| wanted.partition_point(|&id| (self.area, id) <= lo));
+            return wanted.get(i).is_some_and(|&id| upper.is_none_or(|hi| (self.area, id) < hi));
+        }
         self.oid_range.is_none_or(|(lo, hi)| {
             lower.is_none_or(|k| k <= (self.area, hi))
                 && upper.is_none_or(|k| k > (self.area, lo))
@@ -159,11 +167,23 @@ impl Walk {
             return append_segment(entry.bytes, &mut self.oids, self.limit);
         };
         if entry.key.1 > hi { return Ok(()); }
+        if let Some(ids) = &mut self.wanted {
+            *ids = &ids[ids.partition_point(|&id| id < entry.key.1)..];
+            if ids.is_empty() { return Ok(()); }
+        }
         // A segment can start before lo and still contain lo. Validate the
         // complete delta sequence, but count only matches toward the row limit.
         let mut segment = Vec::new();
         append_segment(entry.bytes, &mut segment, 255)?;
         for oid in segment.into_iter().filter(|id| (lo..=hi).contains(id)) {
+            if let Some(ids) = &mut self.wanted {
+                while ids.first().is_some_and(|&id| id < oid) {
+                    *ids = &ids[1..];
+                }
+                let Some((&id, rest)) = ids.split_first() else { break };
+                if id != oid { continue; }
+                *ids = rest;
+            }
             if self.oids.last().is_some_and(|last| *last >= oid) {
                 return Err("unordered/overlapping area OID segments".into());
             }
@@ -183,6 +203,7 @@ impl Walk {
         lower: Option<Key>,
         upper: Option<Key>,
     ) -> Result<(), String> {
+        crate::execution::check()?;
         if depth >= 32 || self.seen.len() >= 4096 || !self.seen.insert(id) {
             return Err("compressed link index depth/node budget/cycle".into());
         }
@@ -246,6 +267,48 @@ impl MainKey {
         if root != 0 { visit(self, root, (area,attr), 0, None, None, &mut HashSet::new(), &mut pairs)?; }
         Ok(Some(pairs))
     }
+    /// OIDs alone do not identify an area. A union may include point keys
+    /// supplied by an IN list or by a masked range endpoint. Verify them
+    /// before merging with hits that already came from a typed index.
+    pub(in crate::db) fn area_subset(
+        &mut self, area: u16, sorted: &[u32],
+    ) -> Result<Vec<u32>, String> {
+        if sorted.is_empty() { return Ok(Vec::new()); }
+        // Resolved links and nested selections can contain millions of
+        // OIDs. Intersect them with the compressed area index in one walk
+        // instead of seeking to the start of every document in every volume.
+        // Point lookups and older volumes still use the MainKey prefix.
+        if sorted.len() > 64 && u16at(&self.header, 5) == 0x614 {
+            let span = (sorted[0], sorted[sorted.len() - 1]);
+            let (hits, overflow) = self.candidates_page(
+                (0xffff, 1), u32::from(area), sorted.len(), Some(span), Some(sorted),
+            )?;
+            if overflow { return Err("area intersection exceeds input size".into()); }
+            return Ok(hits);
+        }
+        let mut hits = Vec::new();
+        for batch in sorted.chunks(1024) {
+            crate::execution::check()?;
+            let mut entries = self.lookup_many(batch)?;
+            self.scan_scalar_prefixes(&mut entries, |_, entry, first| {
+                if first.len() < 13 || first[4] != b'C' || u16at(first, 5) != entry.checksum {
+                    return Err(format!("MainKey/record header mismatch for OID {}", entry.oid));
+                }
+                // The count includes repeated fields. As in parse_record_prefix,
+                // every nonzero u16 is valid, including counts above 4096.
+                if u32at(first, 0) < 6 || u16at(first, 9) == 0 {
+                    return Err(format!("invalid C-record prefix for OID {}", entry.oid));
+                }
+                if u16at(first, 7) == area {
+                    hits.push(entry.oid);
+                }
+                Ok(true)
+            })?;
+        }
+        hits.sort_unstable();
+        Ok(hits)
+    }
+
     /// Seek the native area-membership index by (area, first segment OID).
     pub fn area_oid_range(&mut self, area: u16, lower: u32, upper: u32, limit: usize) -> Result<Vec<u32>, String> {
         if lower > upper { return Ok(vec![]); }
@@ -274,7 +337,7 @@ impl MainKey {
             }
             let at = self.record_offset(entry)?;
             let prefix = self.read(at, 13)?;
-            if u32at(&prefix, 0) < 6 || !(1..=4096).contains(&u16at(&prefix, 9)) {
+            if u32at(&prefix, 0) < 6 || u16at(&prefix, 9) == 0 {
                 return Err("invalid legacy C-record prefix".into());
             }
             if u16at(&prefix, 7) == area {
@@ -350,6 +413,26 @@ impl MainKey {
         limit: usize,
         oid_range: Option<(u32, u32)>,
     ) -> Result<Option<Vec<u32>>, String> {
+        let (oids, overflow) = self.candidates_page(index, key, limit, oid_range, None)?;
+        Ok((!overflow).then_some(oids))
+    }
+
+    /// A bounded probe is enough to prove that the area has a visible row.
+    /// The caller must fall back to the ordinary query if all these OIDs
+    /// are shadowed. Never use the prefix as a complete set of matches.
+    pub(in crate::db) fn area_prefix(&mut self, area: u16) -> Result<Option<(Vec<u32>, bool)>, String> {
+        if u16at(&self.header, 5) != 0x614 { return Ok(None); }
+        self.candidates_page((0xffff, 1), area as u32, 64, Some((0, u32::MAX)), None).map(Some)
+    }
+
+    fn candidates_page(
+        &mut self,
+        index: (u16, u16),
+        key: u32,
+        limit: usize,
+        oid_range: Option<(u32, u32)>,
+        wanted: Option<&[u32]>,
+    ) -> Result<(Vec<u32>, bool), String> {
         let h = self.header;
         let version = u16at(&h, 5);
         if version != 0x614 {
@@ -360,6 +443,7 @@ impl MainKey {
         let root = self.index_root(index, "compressed link")?
             .ok_or("compressed link index root missing")?;
         let mut walk = Walk {
+            wanted,
             index,
             area: key,
             oid_range,
@@ -372,7 +456,7 @@ impl MainKey {
         if root != 0 {
             walk.visit(self, root, 0, None, None)?;
         }
-        Ok((!walk.overflow).then_some(walk.oids))
+        Ok((walk.oids, walk.overflow))
     }
 
     pub fn validate_area_member(&mut self, oid: u32, area: u16) -> Result<(), String> {
@@ -381,7 +465,7 @@ impl MainKey {
             .ok_or_else(|| format!("compressed link index points to absent/deleted OID {oid}"))?;
         let at = self.record_offset(entry)?;
         let h = self.read(at, 13)?;
-        if u32at(&h, 0) < 6 || !(1..=4096).contains(&u16at(&h, 9)) {
+        if u32at(&h, 0) < 6 || u16at(&h, 9) == 0 {
             return Err(format!("invalid C-record prefix for OID {oid}"));
         }
         if u16at(&h, 7) != area {

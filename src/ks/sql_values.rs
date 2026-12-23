@@ -1,5 +1,5 @@
 //! JDBC scalar conversions verified against the native KS ResultSet.
-use super::{runtime::decimal::Decimal, host::api_error};
+use super::{runtime::decimal::SqlNumber, host::api_error};
 
 pub(super) fn conversion(target: &str) -> String {
     api_error(668, &format!("Ошибка выполнения SQL 22018 \nНевозможное преобразование: {target}"))
@@ -35,39 +35,6 @@ pub(super) fn integer(text: &str) -> u32 {
     if negative { value.wrapping_neg() } else { value }
 }
 
-pub(super) fn decimal(text: &str) -> Result<[u8; 34], String> {
-    // SQL's conversion is stricter than the KS LongDouble constructor:
-    // whitespace/trailing characters are errors; scientific notation is valid.
-    if text.is_empty() { return Ok(Decimal::parse("")?.to_native()); }
-    let invalid = || api_error(102, "");
-    let (mantissa, exponent) = match text.find(['e', 'E']) {
-        Some(i) => {
-            let e = &text[i + 1..];
-            let digits = e.strip_prefix(['+', '-']).unwrap_or(e);
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) { return Err(invalid()); }
-            (&text[..i], e.parse::<i32>().map_err(|_| "SQL LongDouble exponent outside supported precision")?)
-        }
-        None => (text, 0),
-    };
-    let unsigned = mantissa.strip_prefix(['+', '-']).unwrap_or(mantissa);
-    let mut points = 0;
-    let mut digits = 0;
-    for b in unsigned.bytes() {
-        if b.is_ascii_digit() { digits += 1; }
-        else if b == b'.' { points += 1; }
-        else { return Err(invalid()); }
-    }
-    if digits == 0 || points > 1 { return Err(invalid()); }
-    let scale = unsigned.find('.').map_or(0, |p| unsigned.len() - p - 1) as i64 - i64::from(exponent);
-    // Do not turn an implementation precision limit into a native syntax error.
-    if !(-38..=28).contains(&scale) { return Err("SQL LongDouble outside supported precision".into()); }
-    let mut expanded = unsigned.replace('.', "");
-    if scale < 0 { expanded.extend(std::iter::repeat_n('0', -scale as usize)); }
-    else if scale > 0 {
-        let scale = scale as usize;
-        if expanded.len() <= scale { expanded = "0".repeat(scale + 1 - expanded.len()) + &expanded; }
-        expanded.insert(expanded.len() - scale, '.');
-    }
-    if mantissa.starts_with('-') { expanded.insert(0, '-'); }
-    Ok(Decimal::parse(&expanded)?.to_native())
+pub(super) fn decimal(text: &str) -> Result<SqlNumber, String> {
+    SqlNumber::from_string(text).map_err(|_| api_error(102, ""))
 }

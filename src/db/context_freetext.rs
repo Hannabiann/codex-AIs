@@ -37,29 +37,18 @@ pub(super) fn ordered_ids(result: &free_text::ResultData, order: &[(String, bool
     rows.into_iter().map(|(id, _)| id).collect()
 }
 
-// IN can bind to a tree of equalities. Only a union of explicit identities
-// is guaranteed to have passed the SQL cursor's per-record area check.
-fn oid_list(p: &P) -> bool {
-    match p {
-        P::None
-        | P::Oid(_)
-        | P::Set {
-            attribute: None, ..
-        } => true,
-        P::Or(a, b) => oid_list(a) && oid_list(b),
-        _ => false,
-    }
-}
-
+// IN may bind to a tree of equalities. A native range can also have an
+// isolated endpoint. In either case the complete set is restricted by OID.
 // All at the root also denotes a subquery whose statistics cover the whole
 // area. Never use the smaller candidate set as its frequency denominator.
 fn oid_filter(p: &P) -> bool {
     match p {
-        P::OidRange { .. } => true,
+        P::None | P::Oid(_) | P::OidRange { .. } | P::Set { attribute: None, .. } => true,
+        P::Or(a, b) => oid_filter(a) && oid_filter(b),
         P::And(a, b) => {
             (matches!(**a, P::All) || oid_filter(a)) && (matches!(**b, P::All) || oid_filter(b))
         }
-        _ => oid_list(p),
+        _ => false,
     }
 }
 

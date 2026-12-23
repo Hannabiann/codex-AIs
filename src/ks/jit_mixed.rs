@@ -412,8 +412,8 @@ pub(super) fn sql_call(
         [] => &[],
         [i] if matches!(i.op, 3 | 0x56 | 0x34 | 0x25) => {
             arg = match i.op {
-                3 => Arg::Number(i.number as f64),
-                0x56 => Arg::Number(i.integer as f64),
+                3 => Arg::Integer(i.number),
+                0x56 => Arg::Integer(i.integer as i32),
                 0x34 => Arg::String(&i.text),
                 _ => Arg::Null,
             };

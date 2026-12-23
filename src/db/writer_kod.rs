@@ -7,7 +7,7 @@ pub(crate) fn executable(area: u16) -> bool {
 
 // A registry definition can carry compiled code in a text attribute while
 // keeping its ordinary word-index profile. Leave its XML, HTML and CSS alone.
-fn program_fields(area: u16) -> &'static [u16] {
+pub(crate) fn program_fields(area: u16) -> &'static [u16] {
     match area {
         900 | 901 => &[3, 7],
         1002 => &[7],

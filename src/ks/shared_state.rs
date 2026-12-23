@@ -136,7 +136,7 @@ impl Runtime<'_> {
         else {
             return Err("KS directory is not an object".into());
         };
-        let local = shared_graph::Local::new(graph.clone(), &self.scopes[0], &directory);
+        let local = shared_graph::Local::new(graph.clone(), &self.scopes[0], &directory, self.sql_properties.clone());
         if let Some(db) = &self.dbhost {
             for (id, base) in self.dbobjects.borrow().iter() {
                 local.remember_database(*id, base);

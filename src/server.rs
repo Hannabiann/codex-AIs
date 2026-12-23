@@ -1564,6 +1564,7 @@ pub async fn run_server(engine: Arc<Db4Engine>, port: u16) -> std::io::Result<()
     if shutdown::requested() { return Ok(()); }
     let settings = Arc::new(crate::settings::Store::load()?);
     crate::ks_policy::initialize(settings.active.ks_execution)?;
+    settings.active.sql_semantics.initialize()?;
     crate::settings::initialize_jit(settings.active.ks_jit)?;
     crate::settings::initialize_browser(settings.active.browser_controls)?;
     crate::runtime_logs::start_rotation(settings.active.log_retention_days)?;

@@ -592,9 +592,13 @@ impl Db4Engine {
         };
         let residual = |ids| self.residual_matches(v, area, p, ids);
         let mut ids = match p {
+            P::Number { .. } => residual(universe()?)?,
             P::None => vec![],
             P::All => universe()?,
-            P::Oid(oid) => vec![*oid],
+            P::Oid(oid) => match restriction {
+                Some(_) => vec![*oid],
+                None => self.with_reader(v, |tree| tree.area_subset(area.id, &[*oid]))?,
+            },
             P::OidRange { lower, upper } => {
                 if let Some(ids) = restriction {
                     ids.iter().copied().filter(|id| (*lower..=*upper).contains(id)).collect()
@@ -605,7 +609,10 @@ impl Db4Engine {
             P::Set {
                 attribute: None,
                 ids,
-            } => ids.as_ref().clone(),
+            } => match restriction {
+                Some(_) => ids.as_ref().clone(),
+                None => self.with_reader(v, |tree| tree.area_subset(area.id, ids))?,
+            },
             P::And(_, _) => {
                 fn flatten<'a>(p: &'a P, out: &mut Vec<&'a P>) {
                     if let P::And(a, b) = p {

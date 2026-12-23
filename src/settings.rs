@@ -25,6 +25,53 @@ pub(crate) fn browser_controls() -> bool {
     BROWSER_CONTROLS.get().copied().unwrap_or(false)
 }
 
+/// One SQL dialect per server. A prepared expression and its later execution
+/// must agree even when different workers reuse the same plan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SqlSemantics {
+    #[default]
+    Kodweb,
+    Exact,
+}
+
+static SQL_SEMANTICS: OnceLock<SqlSemantics> = OnceLock::new();
+
+impl SqlSemantics {
+    pub(crate) fn initialize(self) -> std::io::Result<()> {
+        SQL_SEMANTICS
+            .set(self)
+            .map_err(|_| std::io::Error::other("SQL semantics already initialized"))?;
+        eprintln!("SQL semantics: {}", self.text());
+        Ok(())
+    }
+
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "kodweb" => Ok(Self::Kodweb),
+            "exact" => Ok(Self::Exact),
+            _ => Err("Для режима SQL допустимы только kodweb и exact".into()),
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Kodweb => "kodweb",
+            Self::Exact => "exact",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Kodweb => "Как в kodweb",
+            Self::Exact => "Точные вычисления",
+        }
+    }
+}
+
+pub(crate) fn kodweb_sql() -> bool {
+    SQL_SEMANTICS.get().copied().unwrap_or_default() == SqlSemantics::Kodweb
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub connections: usize,
@@ -41,6 +88,7 @@ pub struct Settings {
     pub ks_execution: crate::ks_policy::Mode,
     pub ks_jit: bool,
     pub browser_controls: bool,
+    pub sql_semantics: SqlSemantics,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -59,10 +107,11 @@ impl Default for Settings {
             ks_execution: crate::ks_policy::Mode::Optimized,
             ks_jit: false,
             browser_controls: false,
+            sql_semantics: SqlSemantics::default(),
         }
     }
 }
-const FIELDS: [(&str, &str, usize, usize); 14] = [
+const FIELDS: [(&str, &str, usize, usize); 15] = [
     ("connections", "Одновременные HTTP-соединения", 8, 4096),
     ("queue", "Ожидающие запросы KS", 1, 256),
     ("header_seconds", "Чтение HTTP-заголовков, секунд", 1, 300),
@@ -82,6 +131,7 @@ const FIELDS: [(&str, &str, usize, usize); 14] = [
     ("ks_execution", "Исполнение KS", 0, 0),
     ("ks_jit", "JIT-компиляция KS", 0, 1),
     ("browser_controls", "Поддержка старых элементов форм", 0, 1),
+    ("sql_semantics", "Режим SQL", 0, 0),
 ];
 impl Settings {
     /// Active connections retain their configured limit. An additional bounded
@@ -104,6 +154,7 @@ impl Settings {
             self.ks_execution.text().into(),
             u8::from(self.ks_jit).to_string(),
             u8::from(self.browser_controls).to_string(),
+            self.sql_semantics.text().into(),
         ]
     }
     fn from_pairs(pairs: &[(String, String)]) -> Result<Self, String> {
@@ -111,6 +162,7 @@ impl Settings {
         let mut workers = crate::worker_config::Mode::Auto;
         let mut listen_scope = crate::listen_config::Scope::All;
         let mut ks_execution = crate::ks_policy::Mode::Optimized;
+        let mut sql_semantics = SqlSemantics::default();
         let mut seen = HashSet::new();
         for (key, value) in pairs {
             let Some(index) = FIELDS.iter().position(|f| f.0 == key) else {
@@ -125,6 +177,10 @@ impl Settings {
             }
             if key == "listen_scope" {
                 listen_scope = crate::listen_config::Scope::parse(value)?;
+                continue;
+            }
+            if key == "sql_semantics" {
+                sql_semantics = SqlSemantics::parse(value)?;
                 continue;
             }
             if key == "ks_execution" {
@@ -164,6 +220,7 @@ impl Settings {
             ks_execution,
             ks_jit: values[12] == 1,
             browser_controls: values[13] == 1,
+            sql_semantics,
         })
     }
     fn parse(text: &str) -> Result<Self, String> {
@@ -192,6 +249,7 @@ impl Settings {
             ("ks_execution", Self::default().ks_execution.text().into()),
             ("ks_jit", u8::from(Self::default().ks_jit).to_string()),
             ("browser_controls", u8::from(Self::default().browser_controls).to_string()),
+            ("sql_semantics", SqlSemantics::default().text().into()),
             (
                 "keep_alive_seconds",
                 Self::default().keep_alive_seconds.to_string(),

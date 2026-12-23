@@ -1,7 +1,7 @@
 //! Scalar expressions used in the SELECT list. The host evaluates them
 //! when a getter reads a row. A missing marker in a predicate is different:
 //! the cursor cannot even be opened until its value has been supplied.
-use super::{Parser, Token};
+use super::{Issue, Parser, Token};
 use crate::db::schema::Area;
 use crate::ks::{
     database::DatabaseHost,
@@ -26,7 +26,7 @@ enum Op {
     Logic(Logic),
     Predicate(PredicateOp),
     Arithmetic(char),
-    Function(String),
+    Function,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,10 +41,34 @@ enum Logic {
 #[derive(Debug, Clone, PartialEq)]
 enum PredicateOp {
     Compare(super::Comparison),
-    IsNull,
-    Like,
-    Between,
-    In(usize),
+    IsNull(bool),
+    Like(bool),
+    Between(bool),
+    In(usize, bool),
+}
+
+impl PredicateOp {
+    fn label(&self) -> &'static str {
+        use super::Comparison::*;
+        match self {
+            Self::Compare(op) => match op {
+                Eq => "=",
+                Ne => "!=",
+                Lt => "<",
+                Le => "<=",
+                Gt => ">",
+                Ge => ">=",
+            },
+            Self::IsNull(false) => "ISNULL",
+            Self::IsNull(true) => "ISNOTNULL",
+            Self::Like(false) => "Like",
+            Self::Like(true) => "Not Like",
+            Self::Between(false) => "Between",
+            Self::Between(true) => "Not Between",
+            Self::In(_, false) => "IN",
+            Self::In(_, true) => "NOT IN",
+        }
+    }
 }
 
 fn invalid() -> String {
@@ -57,46 +81,93 @@ fn syntax() -> String {
     "SQL expression expected".to_owned()
 }
 
-impl Parser {
-    /// Recognize literal-only predicates using the same operand grammar
-    /// as the SELECT list. Leave comparisons with fields to the index binder.
-    pub(super) fn constant_condition(&mut self) -> Result<Option<super::Predicate>, String> {
-        let tail = &self.tokens[self.at + 1..];
-        let Some(op) = tail.first() else {
-            return Ok(None);
-        };
-        let candidate = match op.0 {
-            '=' | '<' | '>' => {
-                let skip = 1 + usize::from(tail.get(1).is_some_and(|t| matches!(t.0, '=' | '>')));
-                tail.get(skip).is_some_and(|t| matches!(t.0, 'n' | '\''))
+impl Parser<'_> {
+
+    // WHERE uses the same precedence, overflow and division rules as the
+    // SELECT list. Only expressions independent of the row can supply an
+    // index key. Keep references until the schema has been checked.
+    pub(super) fn where_operand(&mut self, area: &str) -> Result<super::Operand, String> {
+        use super::Operand;
+        let start = self.at;
+        let mut code = Vec::new();
+        let mut qualifiers = Vec::new();
+        self.calc(&mut qualifiers, &mut code, 0, 0)?;
+        for q in qualifiers {
+            if !self.matches_area(&self.tokens[q].1, area) {
+                return Err(api_error(102, ""));
             }
-            'w' => {
-                matches!(op.1.as_str(), "IS" | "IN" | "BETWEEN")
-                    || op.1 == "NOT"
-                        && tail
-                            .get(1)
-                            .is_some_and(|t| matches!(t.1.as_str(), "IN" | "BETWEEN"))
+        }
+        let mut real = self.tokens[start..self.at].iter().filter(|t| !matches!(t.0,'('|')'));
+        if let Some(t) = real.next() {
+            if real.next().is_none() && t.0 != '?' && !matches!(code.as_slice(), [Op::Function]) {
+                return self.operand_token(t);
             }
-            _ => false,
-        };
-        if !candidate {
-            return Ok(None);
         }
-        let saved = self.at;
-        let mut out = Vec::new();
-        self.condition(&mut Vec::new(), &mut out, 0)?;
-        if out
-            .iter()
-            .any(|v| matches!(v, Op::Field(_) | Op::Oid | Op::Function(_) | Op::Marker))
-        {
-            self.at = saved;
-            return Ok(None);
+        let mut values = Vec::new();
+        let mut fields = Vec::new();
+        let mut invalid_op = None;
+        let mut function = false;
+        for instruction in code {
+            match instruction {
+                Op::Integer(n) => values.push(Some(Scalar::Integer(n))),
+                Op::Decimal(n) => values.push(Some(Scalar::Decimal(n))),
+                Op::Text(t) => values.push(Some(Scalar::Text(t))),
+                Op::Field(name) => {
+                    if !matches!(name.as_str(), "KODEKS_NAME" | "OBJECT" | "FREETEXT_RANK") {
+                        fields.push(name);
+                    }
+                    values.push(None);
+                }
+                Op::Oid => {
+                    fields.push("OID".to_string());
+                    values.push(None);
+                }
+                Op::Function => function = true,
+                Op::Arithmetic(op) if !function && invalid_op.is_none() => {
+                    let b = values.pop().ok_or_else(syntax)?;
+                    let a = values.pop().ok_or_else(syntax)?;
+                    let constant = match (a,b) {
+                        (Some(Scalar::Text(a)),Some(Scalar::Text(b))) if op == '+' => {
+                            Some(Scalar::arithmetic(op,Scalar::Text(a),Scalar::Text(b))?)
+                        }
+                        (Some(a @ (Scalar::Integer(_) | Scalar::Decimal(_))),
+                         Some(b @ (Scalar::Integer(_) | Scalar::Decimal(_)))) => {
+                            Some(Scalar::arithmetic(op, a, b)?)
+                        }
+                        _ => {
+                            invalid_op = Some(match op {
+                                '+' => "+",
+                                '-' => "-",
+                                '*' => "*",
+                                '/' => "/",
+                                _ => return Err(syntax()),
+                            });
+                            None
+                        }
+                    };
+                    values.push(constant);
+                }
+                Op::Arithmetic(_) => (),
+                Op::Marker | Op::Logic(_) | Op::Predicate(_) | Op::Boolean(_) => return Err(syntax()),
+            }
         }
-        let comparison = match out.last() {
-            Some(Op::Predicate(PredicateOp::Compare(op))) => Some(*op),
-            _ => None,
+        if function {
+            return Ok(Operand::Function(fields));
+        }
+        if let Some(op) = invalid_op {
+            return Ok(Operand::Invalid(op,fields));
+        }
+        if !fields.is_empty() {
+            return Ok(Operand::Field(fields.pop().ok_or_else(syntax)?,false));
+        }
+        let (kind, text, folded) = match values.pop().flatten().ok_or_else(syntax)? {
+            Scalar::Integer(n) => ('n', n.to_string(), None),
+            Scalar::Decimal(n) => ('n', n.ks_text(), Some(n)),
+            Scalar::Text(s) => ('\'', s, None),
+            _ => return Err(syntax()),
         };
-        Ok(Some(super::Predicate::ConstantCondition { comparison }))
+        // The original driver marks folded values at the empty start span.
+        Ok(Operand::Literal(Token::at(kind, text, 0, 0), folded))
     }
     pub(super) fn is_expression(&self) -> bool {
         let tokens = &self.tokens[self.at..];
@@ -130,7 +201,7 @@ impl Parser {
 
     pub(super) fn expression(
         &mut self,
-        qualifiers: &mut Vec<String>,
+        qualifiers: &mut Vec<usize>,
     ) -> Result<Arc<Expression>, String> {
         let mut out = Vec::new();
         self.logical(qualifiers, &mut out, 0)?;
@@ -142,7 +213,7 @@ impl Parser {
     // parenthesized condition is parsed as an independent expression.
     fn logical(
         &mut self,
-        q: &mut Vec<String>,
+        q: &mut Vec<usize>,
         out: &mut Vec<Op>,
         depth: usize,
     ) -> Result<(), String> {
@@ -165,7 +236,7 @@ impl Parser {
 
     fn condition(
         &mut self,
-        q: &mut Vec<String>,
+        q: &mut Vec<usize>,
         out: &mut Vec<Op>,
         depth: usize,
     ) -> Result<(), String> {
@@ -191,13 +262,11 @@ impl Parser {
                 self.calc(q, out, 0, depth)?;
                 out.push(Op::Predicate(PredicateOp::Compare(compare)));
             } else if self.kw("IS") {
-                if self.kw("NOT") {
-                    negations += 1;
-                }
+                let invert = self.kw("NOT");
                 if !self.kw("NULL") {
                     return Err(syntax());
                 }
-                out.push(Op::Predicate(PredicateOp::IsNull));
+                out.push(Op::Predicate(PredicateOp::IsNull(invert)));
             } else {
                 let invert = self.kw("NOT");
                 if self.kw("IN") {
@@ -215,22 +284,19 @@ impl Parser {
                             return Err(syntax());
                         }
                     }
-                    out.push(Op::Predicate(PredicateOp::In(count)));
+                    out.push(Op::Predicate(PredicateOp::In(count, invert)));
                 } else if self.kw("BETWEEN") {
                     self.calc(q, out, 0, depth)?;
                     if !self.kw("AND") {
                         return Err(syntax());
                     }
                     self.calc(q, out, 0, depth)?;
-                    out.push(Op::Predicate(PredicateOp::Between));
+                    out.push(Op::Predicate(PredicateOp::Between(invert)));
                 } else if self.kw("LIKE") {
                     self.calc(q, out, 0, depth)?;
-                    out.push(Op::Predicate(PredicateOp::Like));
+                    out.push(Op::Predicate(PredicateOp::Like(invert)));
                 } else if invert {
                     return Err(syntax());
-                }
-                if invert {
-                    negations += 1;
                 }
             }
         }
@@ -242,7 +308,7 @@ impl Parser {
     // during evaluation, cloning, cache lookup and drop.
     fn calc(
         &mut self,
-        qualifiers: &mut Vec<String>,
+        qualifiers: &mut Vec<usize>,
         out: &mut Vec<Op>,
         min_precedence: u8,
         depth: usize,
@@ -250,39 +316,37 @@ impl Parser {
         if self.depth + depth > 32 {
             return Err("SQL nesting limit".into());
         }
-        let Token(kind, mut text) = self.tokens.get(self.at).ok_or_else(syntax)?.clone();
+        let start = self.at;
+        let Token(kind, mut text, _) = self
+            .tokens
+            .get(start)
+            .ok_or_else(|| self.operand_expected(start))?
+            .clone();
         self.at += 1;
         match kind {
             '?' => out.push(Op::Marker),
             '\'' => out.push(Op::Text(text)),
             'n' => {
-                if !text.starts_with('-') && self.sym('.') {
-                    let Some(Token('n', fraction)) = self.tokens.get(self.at) else {
-                        return Err(syntax());
-                    };
-                    if fraction.starts_with('-') {
-                        return Err(syntax());
-                    }
-                    self.at += 1;
-                    text.push('.');
-                    text.push_str(fraction);
-                    out.push(Op::Decimal(
-                        Decimal::parse(&text)
-                            .and_then(SqlNumber::from_decimal)
-                            .map_err(|_| syntax())?,
-                    ));
-                } else {
-                    let n = text.parse::<i64>().map_err(|_| syntax())?;
-                    if !((i32::MIN as i64)..=u32::MAX as i64).contains(&n) {
-                        return Err(syntax());
-                    }
-                    out.push(Op::Integer(n as i32));
+                // Only the canonical spelling of a signed 32-bit integer
+                // is an integer constant. E.g. 01, 1. and 1E0 are decimals.
+                if text == "-" {
+                    // A minus before a dot leaves the dot in the input.
+                    return Err(self.syntax_at(self.at, Issue::InvalidList));
                 }
+                let integer = text.parse::<i32>().ok().filter(|_| {
+                    let digits = text.strip_prefix('-').unwrap_or(&text);
+                    digits.len() == 1 || !digits.starts_with('0')
+                });
+                out.push(if let Some(n) = integer {
+                    Op::Integer(n)
+                } else {
+                    Op::Decimal(SqlNumber::parse(&text).map_err(|_| syntax())?)
+                });
             }
             '(' => {
                 self.logical(qualifiers, out, depth + 1)?;
                 if !self.sym(')') {
-                    return Err("SQL closing parenthesis missing".into());
+                    return Err(self.syntax_at(start, Issue::CloseParen));
                 }
             }
             'w' if matches!(
@@ -302,7 +366,7 @@ impl Parser {
                     | "AS"
             ) =>
             {
-                return Err(syntax())
+                return Err(self.operand_expected(start))
             }
             'w' if self.sym('(') => {
                 // Functions unknown to the SQL driver are diagnosed at the
@@ -318,14 +382,14 @@ impl Parser {
                         }
                     }
                 }
-                out.push(Op::Function(text));
+                out.push(Op::Function);
             }
             'w' | '"' => {
                 let mut quoted = kind == '"';
                 if self.sym('.') {
-                    qualifiers.push(text);
+                    qualifiers.push(self.at - 2);
                     quoted = self.tokens.get(self.at).is_some_and(|t| t.0 == '"');
-                    text = self.id()?;
+                    text = self.projection_field()?;
                 }
                 out.push(if !quoted && text == "OID" {
                     Op::Oid
@@ -333,7 +397,7 @@ impl Parser {
                     Op::Field(text)
                 });
             }
-            _ => return Err(syntax()),
+            _ => return Err(self.operand_expected(start)),
         }
         while let Some(op) = self.tokens.get(self.at).map(|t| t.0) {
             let precedence = match op {
@@ -357,6 +421,10 @@ enum Scalar {
     Decimal(SqlNumber),
     Text(String),
     Boolean(bool),
+    // A repeated field adds a count after its values on the SQL stack.
+    // A single unsupported type (e.g. a date) adds just one operand.
+    List,
+    NonNumeric,
     Null,
 }
 
@@ -371,6 +439,9 @@ impl Scalar {
 
     fn arithmetic(op: char, a: Self, b: Self) -> Result<Self, String> {
         Ok(match (a, b) {
+            // With a list on the right, the top two operands are its
+            // count and last item. An earlier NULL is not reached.
+            (_, Self::List) => return Err(Issue::arithmetic_type_error(op)),
             (Self::Null, _) | (_, Self::Null) => Self::Null,
             (Self::Text(mut a), Self::Text(b)) if op == '+' => {
                 if a.len().saturating_add(b.len()) > 16 * 1024 * 1024 {
@@ -386,33 +457,36 @@ impl Scalar {
                 '/' => a.checked_div(b).ok_or_else(invalid)?,
                 _ => return Err(invalid()),
             }),
-            (a, b) => {
+            (a @ (Self::Integer(_) | Self::Decimal(_)),
+             b @ (Self::Integer(_) | Self::Decimal(_))) => {
                 let a = a.number()?;
                 let b = b.number()?;
-                Self::Decimal(a.arithmetic(op, b).ok_or_else(invalid)?)
+                Self::Decimal(a.arithmetic(op, b).ok_or_else(|| {
+                    if crate::settings::kodweb_sql() || (op == '/' && b.is_zero()) {
+                        api_error(102, "")
+                    } else {
+                        invalid()
+                    }
+                })?)
             }
+            _ => return Err(Issue::arithmetic_type_error(op)),
         })
     }
 
     fn into_result(self, method: &str) -> Result<ResultValue, String> {
         use ResultValue as V;
         if matches!(self, Self::Null) {
-            return Ok(V::Null);
-        }
-        if let Self::Boolean(value) = self {
-            return match method {
-                "getObject" => Ok(V::BoxedBool(value)),
-                "_getInt" | "_getString" | "_getDate" | "_getLongDouble" | "_getObject" => {
-                    Ok(V::UndefinedElement)
-                }
-                _ => Err(conversion("Boolean")),
-            };
+            return Ok(match method {
+                "getStream" | "getAsciiStream" => V::EmptyStream,
+                _ => V::Null,
+            });
         }
         if method.starts_with('_') {
             return Ok(match (method, self) {
+                (_, Self::Boolean(_)) => V::UndefinedElement,
                 ("_getInt", Self::Integer(n)) => V::IntArray(vec![n]),
                 ("_getString", Self::Text(t)) => V::StringArray(vec![t]),
-                ("_getLongDouble", Self::Decimal(d)) => V::DecimalArray(vec![d.to_native()]),
+                ("_getLongDouble", Self::Decimal(d)) => V::NumericExpression(d, true),
                 _ => V::Null,
             });
         }
@@ -429,16 +503,19 @@ impl Scalar {
                 Self::Decimal(d) => d.ks_text(),
                 _ => return Err(conversion("String")),
             }),
-            "getLongDouble" => V::Decimal(match self {
-                Self::Text(t) => decimal(&t)?,
-                n => n.number()?.to_native(),
-            }),
+            "getLongDouble" => match self {
+                Self::Text(t) => V::NumericExpression(decimal(&t)?, false),
+                Self::Boolean(_) => return Err(conversion("Long double")),
+                n => V::NumericExpression(n.number()?, false),
+            },
             "getObject" => match self {
-                Self::Decimal(d) => V::Decimal(d.to_native()),
+                Self::Boolean(b) => V::BoxedBool(b),
+                Self::Decimal(d) => V::NumericExpression(d, false),
                 Self::Text(t) => V::String(t),
                 _ => return Err(conversion("Object")),
             },
             "getDate" => return Err(conversion("Date")),
+            "getAsciiStream" | "getStream" => return Err(conversion("Stream")),
             _ => return Err(conversion("Object")),
         })
     }
@@ -486,7 +563,15 @@ impl Expression {
                 }
                 // Comparisons are legal projections in the native parser.
                 // Its JDBC host reports 668 on a getter, not at prepare or execute.
-                Op::Predicate(_) => return Err(conversion("Object")),
+                Op::Predicate(op) => {
+                    return Err(api_error(
+                        668,
+                        &format!(
+                            "Ошибка выполнения SQL HY000 \nОперация не поддерживается: {}",
+                            op.label()
+                        ),
+                    ))
+                }
                 Op::Decimal(d) => Scalar::Decimal(*d),
                 Op::Text(s) => Scalar::Text(s.clone()),
                 Op::Oid => Scalar::Integer(oid as i32),
@@ -496,10 +581,10 @@ impl Expression {
                     Self::field(record, area, name)?
                 }
                 Op::Marker => return Err(api_error(609, "Index out of range")),
-                Op::Function(name) => {
+                Op::Function => {
                     return Err(api_error(
                         668,
-                        &format!("Ошибка выполнения SQL HY000 \nНеизвестная функция: {name}"),
+                        "Ошибка выполнения SQL HY000 \nНеизвестная функция",
                     ))
                 }
                 Op::Arithmetic(op) => {
@@ -525,20 +610,18 @@ impl Expression {
             .find(|field| field.name == name)
             .ok_or_else(invalid)?
             .id;
-        Ok(
-            match record
-                .fields
-                .iter()
-                .rev()
-                .find(|f| f.id == attr)
-                .map(|f| &f.value)
-            {
-                Some(Value::Integer(v)) => Scalar::Integer(*v as i32),
-                Some(Value::String(bytes)) => Scalar::Text(crate::db::decode(bytes)),
-                Some(Value::Decimal(bytes)) => Scalar::Decimal(SqlNumber::from_native(bytes)?),
-                None => Scalar::Null,
-                _ => return Err(conversion("Number")),
-            },
-        )
+        let mut values = record.fields.iter().filter(|f| f.id == attr);
+        let Some(first) = values.next() else { return Ok(Scalar::Null) };
+        // Scalar getters choose the last entry. Arithmetic instead
+        // distinguishes a list from either of its elements.
+        if values.next().is_some() {
+            return Ok(Scalar::List);
+        }
+        Ok(match &first.value {
+            Value::Integer(v) => Scalar::Integer(*v as i32),
+            Value::String(bytes) => Scalar::Text(crate::db::decode(bytes)),
+            Value::Decimal(bytes) => Scalar::Decimal(SqlNumber::from_native(bytes)?),
+            _ => Scalar::NonNumeric,
+        })
     }
 }

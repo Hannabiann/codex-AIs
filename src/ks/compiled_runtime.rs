@@ -1,6 +1,21 @@
 use super::*;
 use crate::ks::compiled::Program;
 
+// Named and indexed calls use different KS dispatch on host objects.
+// Keep this distinction until the reference is read, called or deleted.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Access {
+    Named,
+    Indexed,
+    InvalidDelete,
+}
+
+impl Access {
+    pub(super) fn new(indexed: bool, invalid_delete: bool) -> Self {
+        if invalid_delete {Self::InvalidDelete} else if indexed {Self::Indexed} else {Self::Named}
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum Cell<'p> {
     Value(Value),
@@ -10,7 +25,7 @@ pub(super) enum Cell<'p> {
     Name(&'p str),
     // Preserve the delete-specific type check before converting a subscript
     // to a property name. Reads of that same subscript can still be valid.
-    Member(Value, String, bool),
+    Member(Value, String, Access),
     Enumerator(Enumeration),
 }
 impl Cell<'_> {
@@ -199,11 +214,14 @@ impl Runtime<'_> {
                     receiver = context;
                     value
                 }
-                Cell::Member(base, key, _) => self.member_for_call(base.clone(), key.clone())?,
-                _ => target.value(self)?,
+                Cell::Member(base, key, access) => self.invoked_member(base, key, *access == Access::Indexed)?,
+                _ => {
+                    let value = target.value(self)?;
+                    if Self::invalid_call_value(&value) { return Err(Fault::api(7021, "")); }
+                    value
+                }
             };
-            if matches!(&callable, Value::Function(_)) && matches!(&receiver,
-                Some(Value::Array(_) | Value::Document(..) | Value::EditDocument(_) | Value::TempDocument(_))) {
+            if matches!(&callable, Value::Function(_)) && receiver.as_ref().is_some_and(Self::implicit_receiver) {
                 receiver = None;
             }
             match callable {
@@ -303,6 +321,7 @@ impl Runtime<'_> {
                     }
                     3 => push = Some(Value::integer(i.number as i64)),
                     0x3f => push = Some(Value::real(i.real)),
+                    0x50 | 0x51 => return Err(Fault::api(600, "Unsupported command")),
                     0x56 => push = Some(Value::integer(i.integer)),
                     4..=8 | 0xc..=0x14 | 0x16..=0x18 | 0x4c..=0x4f => {
                         let b = pop(&mut stack)?.into_value(self)?;
@@ -437,8 +456,8 @@ impl Runtime<'_> {
                         let base = pop(&mut stack)?.into_value(self)?;
                         let invalid_delete = Self::invalid_array_delete(&base, &key);
                         let key = if i.op == 0x31 { self.indexed_key(&base, key)? }
-                            else { Self::checked_property_key(&base, key)? };
-                        stack.push(Cell::Member(base, key, invalid_delete));
+                            else { Self::property_key(&base, key) };
+                        stack.push(Cell::Member(base, key, Access::new(i.op == 0x31, invalid_delete)));
                     }
                     0x32 => {
                         let object = pop(&mut stack)?.into_value(self)?;
@@ -459,8 +478,8 @@ impl Runtime<'_> {
                     0x41 => {
                         push = Some(match pop(&mut stack)? {
                             Cell::Name(name) => self.eval(&Expr::Unary("delete".into(), Box::new(Expr::Name(name.to_owned()))))?,
-                            Cell::Member(base, key, invalid) => {
-                                if invalid { return Err(boxed_scalar::mismatch()); }
+                            Cell::Member(base, key, access) => {
+                                if access == Access::InvalidDelete { return Err(boxed_scalar::mismatch()); }
                                 self.delete_member(base, key)?
                             },
                             _ => return Err("compiled delete requires a reference".into()),

@@ -9,6 +9,8 @@ mod context_preview;
 mod context_links;
 #[path = "context_text.rs"]
 mod context_text;
+#[path = "context_cursor.rs"]
+mod context_cursor;
 #[path = "context_freetext.rs"]
 mod context_freetext;
 use super::{fields::Record, schema::Schema, Db4Engine, RecordLookup, VirtualDir};
@@ -101,6 +103,12 @@ fn conflict_text<'a>(
         .join("; ");
     format!("DataBase({scope}) schema conflict: {conflict}; definitions in volume order: [{definitions}]")
 }
+#[derive(Clone, Default)]
+struct QueryRows {
+    ids: Vec<u32>,
+    join: crate::ks::host::JoinState,
+}
+
 pub struct Contexts<E> {
     writable: std::collections::BTreeSet<String>,
     user_administration: bool,
@@ -119,7 +127,7 @@ pub struct Contexts<E> {
     record_mounts: RefCell<ClockCache<(u32, u32), Option<u32>>>,
     timings: Timings,
     schemas: RefCell<BTreeMap<u32, std::sync::Arc<Schema>>>,
-    queries: RefCell<BTreeMap<(u32, String), Vec<u32>>>,
+    queries: RefCell<BTreeMap<(u32, String), QueryRows>>,
     sql_links: RefCell<context_links::LinkCache>,
     object_pages: RefCell<BTreeMap<(u32, String), crate::ks::database::ObjectCursor>>,
     records: RefCell<RecordCache>,
@@ -797,14 +805,12 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         // Numeric DB4 indexes retain the original digits. Unlike text indexes,
         // no case folding destroys the projected value. Preserve every row and
         // stable OID tie order; only avoid loading unrelated document streams.
-        if crate::ks::sql_join::parse(sql)?.is_some() {
-            return Ok(None);
-        }
-        let mut q = crate::ks::sql::parse(sql)?;
+        // A multi-area SELECT needs the join planner in select_data().
+        let Ok(mut q) = crate::ks::sql::parse(sql) else { return Ok(None); };
         let [Column::Field(name)] = q.projection.0.as_slice() else {
             return Ok(None);
         };
-        if q.order.len() != 1 || q.order[0].0 != *name {
+        if q.order.len() != 1 || q.order[0].0 != *name || q.predicate.has_subquery() {
             return Ok(None);
         }
         let schema = self.shared_schema(scope)?;
@@ -948,7 +954,7 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
             area: Some(area.id),
             oids: ids,
             cells,
-            fulltext: Default::default(),
+            ..Default::default()
         }))
     }
     fn reserve_document(&mut self, scope: u32, area: u16) -> Result<u32, String> {
@@ -1440,9 +1446,47 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
             .cloned()
             .unwrap_or_default())
     }
+    fn ordered_rows(
+        &self,
+        scope: u32,
+        area: &super::schema::Area,
+        order: &[(Option<u16>, bool)],
+        records: Vec<(u32, Record)>,
+    ) -> Result<Vec<u32>, String> {
+        self.sort_records(scope, area, order, records, &BTreeMap::new(), false)
+    }
     fn query(&self, scope: u32, sql: &str) -> Result<Vec<u32>, String> {
         self.refresh_writes();
         self.query_select(scope, &crate::ks::sql::parse(sql)?)
+    }
+    fn query_plan(
+        &self, scope: u32, q: &crate::ks::sql::Select,
+    ) -> Result<crate::ks::host::QueryData, String> {
+        let rows = self.query_select_mode(scope, q, false)?;
+        Ok(crate::ks::host::QueryData { oids: rows.ids, join: rows.join, ..Default::default() })
+    }
+    fn has_area_row(&self, scope: u32, area: u16, sql: &str) -> Result<bool, String> {
+        self.refresh_writes();
+        // Do not enumerate a large unfiltered join input just to decide
+        // whether execute() opened a cursor. Release the index reader before
+        // checking each candidate with the usual mount/tombstone precedence.
+        let mut fallback = false;
+        for mount in self.mounts(scope)?.iter().rev() {
+            if !mount.schema.areas.contains_key(&area) { continue; }
+            let prefix = if let Some(v) = self.engine.volume_id(&mount.key)? {
+                self.engine.with_reader(v, |tree| tree.area_prefix(area))?
+            } else if let Some(v) = self.extra.volume_id(&mount.key)? {
+                self.extra.with_reader(v, |tree| tree.area_prefix(area))?
+            } else { None };
+            let Some((ids, more)) = prefix else { fallback = true; continue; };
+            fallback |= more;
+            for id in ids {
+                if self.attributes(scope, id)?.is_some_and(|record| record.0.area == area) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(fallback && !self.query(scope, sql)?.is_empty())
     }
     fn select_list(&self,sql:&str,list:&crate::ks::host::BoundList)->Result<crate::ks::host::QueryData,String>{
         use crate::ks::sql::Predicate;
@@ -1478,11 +1522,11 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
             );
         }
         q.fields(area)?;
-        let oids=self.query_select_mode(list.scope,&q,true)?;
+        let QueryRows { ids: oids, join } = self.query_select_mode(list.scope, &q, true)?;
         let cells = Vec::new();
         let key=(list.scope,format!("{q:?}"));
         let fulltext=self.fulltext.borrow().get(&key).cloned().unwrap_or_default();
-        Ok(crate::ks::host::QueryData{area:Some(area.id),oids,cells,fulltext})
+        Ok(crate::ks::host::QueryData{area:Some(area.id),oids,cells,fulltext,join})
     }
 }
 impl<E: Deref<Target = Db4Engine>> Contexts<E> {
@@ -1498,6 +1542,21 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                 Some(ids) => Ok(ids),
                 None => Ok(self.extra.indexed_volume(&mount.key, area, predicate)?.unwrap_or_default()),
             }
+        })
+    }
+    // Hyperlinks are indexed globally in each volume. Resolve overlays
+    // first, then apply the SELECT area's normal membership test.
+    fn hyperlink_sources(
+        &self, scope: u32, area: u16, target: u32, label: Option<&str>,
+    ) -> Result<Vec<u32>, String> {
+        self.merge_indexed_query(scope, area, None, |mount| {
+            crate::execution::check()?;
+            for db in [&*self.engine, &self.extra] {
+                if let Some(v) = db.volume_id(&mount.key)? {
+                    return db.with_reader(v, |reader| reader.hyperlink_sources(target, label));
+                }
+            }
+            Err("hyperlink volume is not mounted".into())
         })
     }
     fn merge_indexed_query(
@@ -1602,16 +1661,19 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         Ok(live)
     }
     fn query_select(&self, scope: u32, q: &crate::ks::sql::Select) -> Result<Vec<u32>, String> {
-        self.query_select_mode(scope, q, false)
+        Ok(self.query_select_mode(scope, q, false)?.ids)
     }
-    fn query_select_mode(&self, scope: u32, q: &crate::ks::sql::Select, bound_list: bool) -> Result<Vec<u32>, String> {
+    fn query_select_mode(
+        &self, scope: u32, q: &crate::ks::sql::Select, bound_list: bool,
+    ) -> Result<QueryRows, String> {
         self.refresh_writes();
         let key = (scope, if bound_list {format!("list:{q:?}")} else {format!("{q:?}")});
         if let Some(ids) = self.queries.borrow().get(&key) {
             return Ok(ids.clone());
         }
         let started = std::time::Instant::now();
-        let result = self.query_select_uncached(scope, q, bound_list);
+        let mut join = crate::ks::host::JoinState::Regular;
+        let result = self.query_select_uncached(scope, q, bound_list, &mut join);
         if started.elapsed().as_millis() >= 500
             && std::env::var_os("KODEKS_PROFILE").is_some_and(|v| v == "1")
         {
@@ -1622,19 +1684,21 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             );
         }
         let mut ids = result?;
+        if !ids.is_empty() { join = crate::ks::host::JoinState::Regular; }
         if q.distinct && ids.len() > 1 {
             self.distinct_ids(scope, q, &mut ids)?;
         }
+        let rows = QueryRows { ids, join };
         let mut cache = self.queries.borrow_mut();
         // Admission budget in compact u32 identities, not a result-row limit.
         // One full P-area list fits without rebuilding the sort on every page.
         if cache.len() < 512
-            && cache.values().map(Vec::len).sum::<usize>() + ids.len()
+            && cache.values().map(|r| r.ids.len()).sum::<usize>() + rows.ids.len()
                 <= 64 * 1024 * 1024 / std::mem::size_of::<u32>()
         {
-            cache.insert(key, ids.clone());
+            cache.insert(key, rows.clone());
         }
-        Ok(ids)
+        Ok(rows)
     }
     /// K5 DISTINCT keeps the first row for each scalar value of the *first*
     /// projected column, even when later columns differ. Pick representatives
@@ -1651,7 +1715,8 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         let area = schema.area(&q.area).ok_or("SQL DISTINCT area missing")?;
         let columns = q.projection.resolve(area);
         let column = columns.0.first().ok_or("SQL DISTINCT column missing")?;
-        // A single-area result already contains at most one row per OID.
+        // DISTINCT on a pseudo-column preserves the native order positions,
+        // including nonconsecutive entries for the same object.
         if matches!(column, Column::Oid | Column::Object) {
             return Ok(());
         }
@@ -1688,11 +1753,190 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         ids.truncate(kept);
         Ok(())
     }
+    fn sort_records(
+        &self,
+        scope: u32,
+        area: &super::schema::Area,
+        order: &[(Option<u16>, bool)],
+        live: Vec<(u32, Record)>,
+        ranks: &BTreeMap<u32, u32>,
+        bound_list: bool,
+    ) -> Result<Vec<u32>, String> {
+        if order.is_empty() {
+            return Ok(live.into_iter().map(|(id, _)| id).collect());
+        }
+        // The implementation chooses an index walk per volume at 50 selected rows
+        // (or at 10% density). Its link keys are big-endian; the small
+        // in-memory sorter compares the stored little-endian link bytes.
+        // MultiIndex merges those byte keys unchanged. Preserve this native
+        // ordering, including mixed old/current volumes, without scanning
+        // bodies or building an index for the entire database.
+        let mut link_sort_keys = BTreeMap::new();
+        if let Some((Some(attr), _)) = order.first() {
+            if area.fields.get(attr).is_some_and(|f| f.kind == 5) {
+                let mut groups = BTreeMap::<u32, (Vec<u32>, &Mount)>::new();
+                for (oid, _) in &live {
+                    if let Some((_, mount)) = self.record_mount(scope, *oid)? {
+                        groups
+                            .entry(mount.volume.id)
+                            .or_insert_with(|| (Vec::new(), mount))
+                            .0
+                            .push(*oid);
+                    }
+                }
+                for (_, (ids, mount)) in groups {
+                    let indexed = mount
+                        .schema
+                        .areas
+                        .get(&area.id)
+                        .and_then(|a| a.fields.get(attr))
+                        .is_some_and(|f| f.flags & 1 != 0);
+                    let dense = if indexed && ids.len() <= 49 {
+                        let mut tree = super::mainkey::MainKey::open(std::path::Path::new(
+                            &mount.volume.name,
+                        ))?;
+                        tree.small_area(area.id, 499)?.is_some_and(|all| all.len() / 10 <= ids.len())
+                    } else {
+                        false
+                    };
+                    let indexed_order = indexed && (ids.len() > 49 || dense);
+                    for oid in ids {
+                        link_sort_keys.insert(oid, indexed_order);
+                    }
+                }
+            }
+        }
+        use super::sort_key::Key;
+        let key = |id: u32, value: Option<&super::fields::Value>, attr: Option<u16>| {
+            let Some(attr) = attr else {
+                return Key::Number(id);
+            };
+            if attr == u16::MAX {
+                return Key::Number(ranks.get(&id).copied().unwrap_or(0));
+            }
+            use super::fields::Value as F;
+            match value {
+                Some(F::Integer(n)) => {
+                    if order.first().is_some_and(|(first, _)| *first == Some(attr)) {
+                        if let Some(indexed) = link_sort_keys.get(&id) {
+                            return Key::Text(
+                                if *indexed {
+                                    n.to_be_bytes()
+                                } else {
+                                    n.to_le_bytes()
+                                }
+                                .to_vec(),
+                            );
+                        }
+                    }
+                    Key::Number(*n)
+                }
+                _ => Key::field(value, area.fields.get(&attr).is_some_and(|f| f.kind == 3), bound_list),
+            }
+        };
+        // The leading index contributes one position per distinct value.
+        // Later sort fields break ties, without multiplying the result.
+        // Avoid a set and key copies on the common single-valued path.
+        let mut sorted = Vec::with_capacity(live.len());
+        for (id, r) in live {
+            crate::execution::check()?;
+            if sorted.len() >= crate::ks::sql::MAX_INDEX_CANDIDATES {
+                return Err("SQL sort position limit".into());
+            }
+            let keys: Vec<_> = order.iter().map(|(attr, _)| {
+                key(id, attr.and_then(|attr| r.fields.iter().find(|f| f.id == attr)).map(|f| &f.value), *attr)
+            }).collect();
+            let Some((Some(attr), _)) = order.first() else {
+                sorted.push((id, keys));
+                continue;
+            };
+            let mut fields = r.fields.iter().filter(|f| f.id == *attr);
+            fields.next();
+            if let Some(second) = fields.next() {
+                let mut variants = std::collections::BTreeSet::from([keys[0].clone()]);
+                for f in std::iter::once(second).chain(fields) {
+                    variants.insert(key(id, Some(&f.value), Some(*attr)));
+                }
+                if variants.len() > crate::ks::sql::MAX_INDEX_CANDIDATES - sorted.len() {
+                    return Err("SQL sort position limit".into());
+                }
+                for value in variants {
+                    let mut variant = keys.clone();
+                    variant[0] = value;
+                    sorted.push((id, variant));
+                }
+            } else {
+                sorted.push((id, keys));
+            }
+        }
+        sorted.sort_by(|(_, a), (_, b)| {
+            for ((_, desc), (ak, bk)) in order.iter().zip(a.iter().zip(b)) {
+                let c = ak.compare(bk, *desc);
+                if !c.is_eq() { return c; }
+            }
+            std::cmp::Ordering::Equal
+        });
+        let mut ids: Vec<_> = sorted.into_iter().map(|(id, _)| id).collect();
+        // The native cursor suppresses consecutive occurrences of the same
+        // object, including occurrences under different sort keys. Repeats
+        // separated by another object must retain their navigation positions.
+        ids.dedup();
+        Ok(ids)
+    }
+    fn subquery_driver(q: &crate::ks::sql::Select) -> crate::ks::sql::Select {
+        use crate::ks::host::{Column, Projection};
+        crate::ks::sql::Select {
+            area: q.area.clone(),
+            predicate: q.predicate.without_subqueries().without_context(),
+            projection: Projection::new(vec![Column::Oid]),
+            distinct: false,
+            order: Vec::new(),
+            order_kinds: Vec::new(),
+        }
+    }
+
+    // Compare all values of a multivalued slot. Materialize just one set
+    // of keys, then intersect with the other side in attribute-only batches.
+    fn scalar_semijoin(
+        &self, scope: u32, outer: (&[u32], &super::schema::Field),
+        inner: (&[u32], &super::schema::Field),
+    ) -> Result<crate::ks::sql::Predicate, String> {
+        use crate::ks::{sql, sql_join::field_values};
+        let mut keys = std::collections::BTreeSet::new();
+        for batch in inner.0.chunks(4096) {
+            crate::execution::check()?;
+            self.visit_attributes(scope, batch, |_, record, _| {
+                keys.extend(field_values(&record.0, inner.1)?);
+                if keys.len() > sql::MAX_SQL_ROWS {
+                    return Err("SQL subquery value limit".into());
+                }
+                Ok(())
+            })?;
+        }
+        let mut matched = Vec::new();
+        if !keys.is_empty() {
+            for batch in outer.0.chunks(4096) {
+                crate::execution::check()?;
+                self.visit_attributes(scope, batch, |id, record, _| {
+                    if field_values(&record.0, outer.1)?.iter().any(|v| keys.contains(v)) {
+                        matched.push(id);
+                        if matched.len() > sql::MAX_SQL_ROWS {
+                            return Err("SQL subquery row limit".into());
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(sql::Predicate::oid_set("OID", &matched))
+    }
+
     fn query_select_uncached(
         &self,
         scope: u32,
         q: &crate::ks::sql::Select,
         bound_list: bool,
+        join: &mut crate::ks::host::JoinState,
     ) -> Result<Vec<u32>, String> {
         let _measure = Measure::new(&self.timings.query);
         if ["KODEKS_TRACE_SQL", "KODEKS_TRACE_SQL_REQUEST"]
@@ -1714,12 +1958,12 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         // A standalone FREETEXT has already resolved visibility and area.
         // The cursor can project fields lazily. Rank/OID ordering itself
         // does not need to fetch documents or construct scalar sort keys.
-        if let crate::ks::sql::Predicate::FreeText(text) = &q.predicate {
+        if let crate::ks::sql::Predicate::FreeText(text, rules) = &q.predicate {
             if q.order.iter().all(|(name, _)| {
                 name.eq_ignore_ascii_case("FREETEXT_RANK") || name.eq_ignore_ascii_case("OID")
             }) {
                 let mut result = self.free_text_search(
-                    scope, area.id, text, None, &crate::ks::sql::BoundPredicate::All,
+                    scope, area.id, text, rules.as_deref(), None, &crate::ks::sql::BoundPredicate::All,
                 )?;
                 if result.ranks.len() > crate::ks::sql::MAX_SQL_ROWS {
                     return Err("SQL materialized row limit".into());
@@ -1731,10 +1975,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             }
         }
         let driving_ids = if q.predicate.has_subquery() {
-            let mut driving = q.clone();
-            driving.predicate = q.predicate.without_subqueries().without_context();
-            driving.projection = crate::ks::host::Projection::new(vec![crate::ks::host::Column::Oid]);
-            driving.order.clear();
+            let driving = Self::subquery_driver(q);
             if driving.predicate.bind(area)?.index_cost() <= 2 {
                 match self.query_select(scope, &driving) {
                     Ok(ids) if ids.len() <= 4096 => Some(ids),
@@ -1748,7 +1989,31 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         } else {
             None
         };
-        let predicate = q.predicate.resolve(&|outer_field, nested| {
+        let predicate = q.predicate.resolve(&mut |outer_field, nested| {
+            use crate::ks::{host::Column, sql::Predicate};
+            if let Some(outer) = area.fields.values()
+                .find(|f| outer_field != "OID" && f.name == outer_field && f.kind != 5)
+            {
+                let [Column::Field(name)] = nested.projection.0.as_slice() else {
+                    return Err("IN subquery column has incompatible type".into());
+                };
+                let inner = schema.area(&nested.area)
+                    .and_then(|a| a.fields.values().find(|f| f.name == *name && f.kind == outer.kind))
+                    .ok_or("IN subquery column has incompatible type")?;
+                let source = self.query_select(scope, nested)?;
+                if source.is_empty() { return Ok(Predicate::None); }
+                let fallback;
+                let targets = match driving_ids.as_deref() {
+                    Some(ids) => ids,
+                    None => {
+                        fallback = self.query_select(scope, &Self::subquery_driver(q))?;
+                        &fallback
+                    }
+                };
+                if targets.is_empty() { return Ok(Predicate::None); }
+                *join = crate::ks::host::JoinState::NoMatches;
+                return self.scalar_semijoin(scope, (targets, outer), (&source, inner));
+            }
             let mut restricted = nested.clone();
             if let Some(driving) = &driving_ids {
                 let projected = match nested.projection.0.as_slice() {
@@ -1809,38 +2074,50 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                     if links.len() > crate::ks::sql::MAX_SQL_ROWS { return Err("subquery link limit".into()); }
                     Ok(())
                 })?;
-                Ok(links.into_iter().collect())
+                Ok(Predicate::oid_set(outer_field, &links.into_iter().collect::<Vec<_>>()))
             } else {
-                Ok(ids)
+                if ids.len() > crate::ks::sql::MAX_SQL_ROWS {
+                    return Err("SQL subquery row limit".into());
+                }
+                Ok(Predicate::oid_set(outer_field, &ids))
             }
         })?;
+        if predicate.has_empty_context() {
+            self.check_context_cursor(scope, area, &predicate)?;
+        }
         let fulltext = RefCell::new(super::free_text::ResultData::default());
         let predicate = if predicate.has_context() {
-            let mut driving = q.clone();
-            driving.predicate = predicate.without_context();
-            driving.order.clear();
-            driving.projection = crate::ks::host::Projection::new(vec![crate::ks::host::Column::Oid]);
-            let restriction = if driving.predicate.bind(area)?.index_cost() < 100000 {
-                match self.query_select(scope, &driving) {
-                    Ok(ids) => Some(ids.into_iter().collect::<std::collections::BTreeSet<_>>()),
-                    Err(e) if e.contains("limit") => None,
-                    Err(e) => return Err(e),
+            // Hyperlinks have a direct target/bookmark index. Only a
+            // word search benefits from a separate query of candidate OIDs.
+            let mut restriction = None;
+            let mut residual = crate::ks::sql::BoundPredicate::All;
+            if predicate.needs_text_filter() {
+                let mut driving = q.clone();
+                driving.predicate = predicate.without_context();
+                driving.order.clear();
+                driving.order_kinds.clear();
+                driving.projection = crate::ks::host::Projection::new(vec![crate::ks::host::Column::Oid]);
+                let filter = driving.predicate.bind_in(area, Some(&self.root))?;
+                if filter.index_cost() < 100000 {
+                    match self.query_select(scope, &driving) {
+                        Ok(ids) => restriction = Some(ids.into_iter().collect::<std::collections::BTreeSet<_>>()),
+                        Err(e) if e.contains("limit") => {}
+                        Err(e) => return Err(e),
+                    }
                 }
-            } else {
-                None
-            };
-            predicate.resolve_context(&|s, intelligent| {
-                if intelligent {
+                if !q.predicate.has_subquery() { residual = filter; }
+            }
+            use crate::ks::sql::Search;
+            predicate.resolve_context(&|search| match search {
+                Search::Hyperlink(target, label) => self.hyperlink_sources(scope, area.id, target, label),
+                Search::FreeText(s, rules) => {
                     let result = self.free_text_search(
                         scope,
                         area.id,
                         s,
+                        rules,
                         restriction.as_ref(),
-                        &if q.predicate.has_subquery() {
-                            crate::ks::sql::BoundPredicate::All
-                        } else {
-                            driving.predicate.bind_in(area, Some(&self.root))?
-                        },
+                        &residual,
                     )?;
                     let ids = result.ranks.keys().copied().collect();
                     let mut all = fulltext.borrow_mut();
@@ -1850,7 +2127,8 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                     }
                     all.statistics.extend(result.statistics);
                     Ok(ids)
-                } else {
+                }
+                Search::Contains(s) => {
                     // CONTAINS(*) searches document text. The word index also
                     // holds titles, which are queried separately by KODEKS_NAME.
                     if !area.fields.values().any(|f| f.kind == 4 || f.flags & 32 != 0) {
@@ -1962,107 +2240,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             }
             order.push((Some(f.id), *descending));
         }
-        // The implementation chooses an index walk per volume at 50 selected rows
-        // (or at 10% density). Its link keys are big-endian; the small
-        // in-memory sorter compares the stored little-endian link bytes.
-        // MultiIndex merges those byte keys unchanged. Preserve this native
-        // ordering, including mixed old/current volumes, without scanning
-        // bodies or building an index for the entire database.
-        let mut link_sort_keys = BTreeMap::new();
-        if let Some((Some(attr), _)) = order.first() {
-            if area.fields.get(attr).is_some_and(|f| f.kind == 5) {
-                let mut groups = BTreeMap::<u32, (Vec<u32>, &Mount)>::new();
-                for (oid, _) in &live {
-                    if let Some((_, mount)) = self.record_mount(scope, *oid)? {
-                        groups
-                            .entry(mount.volume.id)
-                            .or_insert_with(|| (Vec::new(), mount))
-                            .0
-                            .push(*oid);
-                    }
-                }
-                for (_, (ids, mount)) in groups {
-                    let indexed = mount
-                        .schema
-                        .areas
-                        .get(&area.id)
-                        .and_then(|a| a.fields.get(attr))
-                        .is_some_and(|f| f.flags & 1 != 0);
-                    let dense = if indexed && ids.len() <= 49 {
-                        let mut tree = super::mainkey::MainKey::open(std::path::Path::new(
-                            &mount.volume.name,
-                        ))?;
-                        tree.small_area(area.id, 499)?.is_some_and(|all| all.len() / 10 <= ids.len())
-                    } else {
-                        false
-                    };
-                    let indexed_order = indexed && (ids.len() > 49 || dense);
-                    for oid in ids {
-                        link_sort_keys.insert(oid, indexed_order);
-                    }
-                }
-            }
-        }
-        use super::sort_key::Key;
-        let key = |id: u32, value: Option<&super::fields::Value>, attr: Option<u16>| {
-            let Some(attr) = attr else {
-                return Key::Number(id);
-            };
-            if attr == u16::MAX {
-                return Key::Number(fulltext.ranks.get(&id).copied().unwrap_or(0));
-            }
-            use super::fields::Value as F;
-            match value {
-                Some(F::Integer(n)) => {
-                    if order.first().is_some_and(|(first, _)| *first == Some(attr)) {
-                        if let Some(indexed) = link_sort_keys.get(&id) {
-                            return Key::Text(
-                                if *indexed {
-                                    n.to_be_bytes()
-                                } else {
-                                    n.to_le_bytes()
-                                }
-                                .to_vec(),
-                            );
-                        }
-                    }
-                    Key::Number(*n)
-                }
-                _ => Key::field(value, area.fields.get(&attr).is_some_and(|f| f.kind == 3), bound_list),
-            }
-        };
-        // KODEKS_DOCLIST retains a row for each distinct leading sort value.
-        // The same document can therefore occupy two positions in the native
-        // result. Keep positions intact for its toolbar and page counters.
-        let mut sorted = Vec::new();
-        for (id, r) in live {
-            crate::execution::check()?;
-            let keys: Vec<_> = order.iter().map(|(attr, _)| {
-                key(id, attr.and_then(|attr| r.fields.iter().find(|f| f.id == attr)).map(|f| &f.value), *attr)
-            }).collect();
-            let mut variants = std::collections::BTreeSet::new();
-            if bound_list {
-                if let Some((Some(attr), _)) = order.first() {
-                    for f in r.fields.iter().filter(|f| f.id == *attr) {
-                        variants.insert(key(id, Some(&f.value), Some(*attr)));
-                    }
-                }
-            }
-            if variants.is_empty() {sorted.push((id, keys));}
-            else {for value in variants {let mut k=keys.clone();k[0]=value;sorted.push((id,k));}}
-        }
-        sorted.sort_by(|(_, a), (_, b)| {
-            for ((_, desc), (ak, bk)) in order.iter().zip(a.iter().zip(b)) {
-                let c = ak.compare(bk, *desc);
-                if !c.is_eq() { return c; }
-            }
-            std::cmp::Ordering::Equal
-        });
-        let mut ids: Vec<_> = sorted.into_iter().map(|(id, _)| id).collect();
-        // The native cursor suppresses consecutive occurrences of the same
-        // object, including occurrences under different sort keys. Repeats
-        // separated by another object must retain their navigation positions.
-        if bound_list {ids.dedup();}
+        let ids = self.sort_records(scope, area, &order, live, &fulltext.ranks, bound_list)?;
         if std::env::var_os("KODEKS_PROFILE").is_some_and(|v| v == "1")
             && _measure.start.elapsed().as_millis() > 100
         {
@@ -2099,9 +2277,14 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         scope: u32,
         area: u16,
         text: &str,
+        rules: Option<&crate::ks::sql::FreeTextLinks>,
         restriction: Option<&std::collections::BTreeSet<u32>>,
         statistics_filter: &crate::ks::sql::BoundPredicate,
     ) -> Result<super::free_text::ResultData, String> {
+        let rules = match rules {
+            Some(rules) => Some(rules.resolve(self.shared_schema(scope)?.as_ref(), "")?),
+            None => None,
+        };
         let terms = super::free_text::terms(text)?;
         let selected = self.selected_postings(scope, area, &terms, restriction, statistics_filter)?;
         let mut result = match &selected {
@@ -2122,10 +2305,10 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                     )?;
                     Ok(hits.ranks)
                 },
-                |combined| self.add_link_weights(scope, combined),
+                |combined| self.add_link_weights(scope, combined, rules),
             )?;
         } else {
-            self.add_link_weights(scope, &mut result)?;
+            self.add_link_weights(scope, &mut result, rules)?;
         }
         result.statistics.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         Ok(result)
@@ -2300,7 +2483,9 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         Ok(result)
     }
 
-    fn add_link_weights(&self, scope: u32, result: &mut super::free_text::ResultData) -> Result<(), String> {
+    fn add_link_weights(
+        &self, scope: u32, result: &mut super::free_text::ResultData, rules: Option<[u16; 3]>,
+    ) -> Result<(), String> {
         // The strongest 39 hits contribute one eighth of
         // their raw weight to matching documents referenced by their fields.
         let mut strongest = result
@@ -2315,7 +2500,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
             strongest.truncate(39);
         }
         strongest.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (id, score) in strongest {
+        for &(id, score) in &strongest {
             if score < 8 {
                 continue;
             }
@@ -2328,6 +2513,53 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                             }
                         }
                     }
+                }
+            }
+        }
+        if let Some([area, from, to]) = rules {
+            self.add_indirect_weights(scope, &mut result.ranks, &strongest, area, from, to)?;
+        }
+        Ok(())
+    }
+
+    // The optional FREETEXT arguments describe a second set of edges:
+    // a row in the specified area maps its first nonzero source reference
+    // to all its target references. Only existing hits receive weight.
+    fn add_indirect_weights(
+        &self, scope: u32, ranks: &mut BTreeMap<u32, u32>, strongest: &[(u32, u32)],
+        area: u16, from: u16, to: u16,
+    ) -> Result<(), String> {
+        use crate::ks::sql::BoundPredicate;
+        use super::fields::Value;
+        if ranks.len() < 2 || strongest.is_empty() {
+            return Ok(());
+        }
+        let schema = self.shared_schema(scope)?;
+        let Some(definition) = schema.areas.get(&area) else { return Ok(()) };
+        if ![from, to].iter().all(|id| definition.fields.get(id).is_some_and(|f| f.kind == 5)) {
+            return Ok(());
+        }
+        let mut sources = strongest.iter().map(|&(id,_)| id).collect::<Vec<_>>();
+        sources.sort_unstable();
+        let filter = BoundPredicate::Set {
+            attribute: Some(from), ids: std::sync::Arc::new(sources),
+        };
+        let candidates = self.indexed_query(scope, area, &filter, None)?;
+        // Evaluate in row order, even when the winning records are in
+        // different volumes. Repeated edges contribute independently.
+        for oid in candidates {
+            crate::execution::check()?;
+            let Some(record) = self.attributes(scope, oid)? else { continue };
+            if record.0.area != area { continue; }
+            let links = |id| record.0.fields.iter().filter_map(move |f| match f.value {
+                Value::Integer(n) if f.id == id && f.wire_type == 5 && n != 0 => Some(n),
+                _ => None,
+            });
+            let Some(source) = links(from).next() else { continue };
+            for target in links(to).filter(|&id| id != source) {
+                let contribution = ranks.get(&source).copied().unwrap_or(0) / 8;
+                if let Some(rank) = ranks.get_mut(&target) {
+                    *rank = rank.saturating_add(contribution);
                 }
             }
         }

@@ -75,7 +75,11 @@ impl Reachable {
                 Value::WritableField(f) => self.scope(f.doc.borrow().scope, runtime),
                 Value::List(l) | Value::ListMethod(l, _) => self.scope(l.borrow().scope, runtime),
                 Value::FormTab(t) | Value::FormTabMethod(t) => { self.scope(t.scope, runtime); self.object(&t.form); }
+                Value::ReadStream(s) | Value::ReadStreamMethod(s, _) => self.object(&s.properties),
                 Value::Host(h) | Value::HostMethod(h, _) => {
+                    if let Some(fields) = runtime.sql_properties.find(&h) {
+                        self.object(&fields);
+                    }
                     if let Some(p) = runtime.row_documents.live(&h) {
                         self.object(p);
                     }
@@ -137,8 +141,7 @@ impl Reachable {
                 | Value::TextStream(_)
                 | Value::RichStream(_)
                 | Value::StreamMethod(_, _)
-                | Value::ReadStream(_)
-                | Value::ReadStreamMethod(_, _)
+
                 | Value::Date(_)
                 | Value::Definition(_)
                 | Value::RecordImage(_)
@@ -169,6 +172,7 @@ impl Runtime<'_> {
         }
         live.pending.extend(self.caught.iter().cloned());
         live.drain(self);
+        self.sql_properties.retain(&live.objects);
         self.row_documents.prune();
         // Document properties may reference the same document, another handle
         // or a closure. Break unreachable cycles only after request roots have

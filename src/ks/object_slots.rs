@@ -115,7 +115,29 @@ impl Runtime<'_> {
     // reference, even for a read. Direct member lookup (0x2f) does not.
     // Host objects and arrays retain their own indexing conventions.
     pub(super) fn indexed_key(&self, base: &Value, key: Value) -> Result<String, Fault> {
+        // 0x31 requires an object before interpreting the subscript, even
+        // when that subscript evaluates to a valid identifier. A literal
+        // name encoded by 0x2f instead raises 7010 on property access.
+        if matches!(base, Value::Null) { return Err(Fault::api(7002,"")); }
         if matches!(&key, Value::String(_)) {
+            if let Value::Host(h @ super::super::host::Handle::Rows(_)) = base {
+                let name = Self::property_key(base, key);
+                if !sql_properties::row_builtin(&name) && name != "FreeTextStatistic" {
+                    if let Some(fields) = self.sql_properties.properties(h) {
+                        sql_properties::reserve(&fields,&name)?;
+                    }
+                }
+                return Ok(name);
+            }
+            if let Value::ReadStream(s) = base {
+                if s.borrow().sql.is_some() {
+                    let name = Self::property_key(base, key);
+                    if !sql_stream::builtin(&name) && name != "toString" {
+                        sql_properties::reserve(&s.properties,&name)?;
+                    }
+                    return Ok(name);
+                }
+            }
             if let Value::Object(object) | Value::ReadOnlyObject(object) = base {
                 let (catalog, request) = {
                     let fields = object.borrow();
@@ -123,7 +145,7 @@ impl Runtime<'_> {
                      matches!(fields.get("\0typename"), Some(Value::String(t)) if t.borrow().as_str() == "Request"))
                 };
                 if catalog.is_some() || request {
-                    let name = Self::checked_property_key(base, key)?;
+                    let name = Self::property_key(base, key);
                     if !name.contains('\0') && !builtin(&name) && name != "toString"
                         && !object.borrow().contains_key(&name)
                         && !(web_request::directory_type(object).is_some()
@@ -145,7 +167,7 @@ impl Runtime<'_> {
             }
         }
         let Value::Object(object) = base else {
-            return Self::checked_property_key(base, key);
+            return Ok(Self::property_key(base, key));
         };
         shared_graph::refresh(object)?;
         {
@@ -161,7 +183,7 @@ impl Runtime<'_> {
                         Some(Value::Object(root)) if Rc::ptr_eq(root, object));
                 drop(fields);
                 let reserve = connection && matches!(&key, Value::String(_));
-                let name = Self::checked_property_key(base, key)?;
+                let name = Self::property_key(base, key);
                 if reserve
                     && !name.contains('\0')
                     && !builtin(&name)
@@ -214,7 +236,7 @@ impl Runtime<'_> {
 
     pub(super) fn expression_key(&mut self, base: &Value, expr: &Expr) -> Result<String, Fault> {
         if let Some(name) = expr.member_name() {
-            return Self::checked_property_key(base, Value::String(name.to_owned().into()));
+            return Ok(Self::property_key(base, Value::String(name.to_owned().into())));
         }
         let key = self.eval(expr)?;
         self.indexed_key(base, key)

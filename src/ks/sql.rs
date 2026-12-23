@@ -1,6 +1,11 @@
 //! Parsed, bounded read-only SELECT subset. Never accepts an unparsed suffix.
+use super::runtime::decimal::SqlNumber;
+use super::sql_errors::Issue;
 use super::host::{Column, Projection};
 use std::sync::Arc;
+#[path = "sql_search.rs"]
+mod search;
+pub(crate) use search::{FreeTextLinks, Search};
 #[path = "sql_field_contains.rs"]
 mod field_contains;
 #[path = "sql_expression.rs"]
@@ -11,6 +16,14 @@ pub(crate) use field_contains::list_context_error;
 /// Check the KS context expression even when the area has no full-text fields.
 pub(crate) fn validate_context(text: &str) -> Result<(), String> {
     field_contains::parse(text, None).map(|_| ())
+}
+
+// Bound only after the index operation. The statement owns the original
+// SQL, including the whitespace and quoting needed by the diagnostic.
+pub(crate) const CURSOR_NOT_TYPE: &str = "SQL comparison type mismatch for NOT";
+
+pub(crate) fn context_stack_error() -> String {
+    super::host::api_error(604, "")
 }
 
 pub const MAX_SQL_ROWS: usize = 1_000_000;
@@ -38,6 +51,17 @@ impl Comparison {
             Self::Ge => Self::Le,
         }
     }
+    fn negated(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+        }
+    }
+
     pub fn accepts(self, c: std::cmp::Ordering) -> bool {
         match self {
             Self::Eq => c.is_eq(),
@@ -144,29 +168,82 @@ fn canonical_date(s: &str, kind: u16) -> Result<String, String> {
         parts.get(6).copied().unwrap_or(0)
     ))
 }
+/// Keep the original literal type and byte offsets until statement binding.
+/// Values in the bound query never borrow the SQL source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiteralType {
+    Number,
+    String,
+    Date,
+    Timestamp,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Literal {
+    pub kind: LiteralType,
+    start: u16,
+    end: u16,
+    pub name_alias: bool,
+}
+
+impl Literal {
+    pub(super) fn accepts(self, kind: u16) -> bool {
+        matches!((self.kind, kind),
+            (LiteralType::Number, 13) | (LiteralType::String, 2 | 3) |
+            (LiteralType::Date, 1 | 12) | (LiteralType::Timestamp, 12))
+    }
+
+    pub(super) fn span(self) -> std::ops::Range<usize> {
+        usize::from(self.start)..usize::from(self.end)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Predicate {
     None,
     // K5 accepts standalone logical literals at prepare time but does
     // not evaluate them as ordinary row predicates.
     Boolean,
+    // A scalar by itself is a legal expression but has no result cursor.
+    Bare { field: Option<String>, literal: Option<Literal> },
+    // OBJECT and FREETEXT_RANK are supplied by the cursor, not by an
+    // attribute slot. Preserve IS [NOT] NULL until prefix NOT is checked.
+    PseudoNull(bool),
     // K5 parses a comparison with no field but cannot use it as a search
     // condition. A simple equality/range fails during optimization; other
     // forms (including <> and prefix NOT) fail when opening the cursor.
-    ConstantCondition { comparison: Option<Comparison> },
+    ConstantCondition { comparison: Option<Comparison>, operator: &'static str },
     Contains(String),
-    FieldContains {field: String, text: String, name_alias: bool},
-    FreeText(String),
+    FieldContains {
+        field: String, text: String, name_alias: bool, literal: Literal,
+        // KODEKS_NAME = '...' uses a word mask but is still a scalar
+        // comparison when NOT is pushed to the leaves of the syntax tree.
+        comparison: bool,
+    },
+    FreeText(String, Option<Box<FreeTextLinks>>),
+    Hyperlinked(u32, Option<String>),
     // Function syntax and referenced fields bind during prepare. K5 reports
     // an unknown scalar function at execution (even with an empty result).
-    UnknownFunction { name: String, fields: Vec<String> },
+    UnknownFunction { fields: Vec<String> },
+    InvalidOperand { operator: &'static str, fields: Vec<String>, literal: Option<Literal> },
     Compare {
         field: String,
         op: Comparison,
         value: String,
-        kind: Option<u16>,
+        literal: Literal,
+        // A computed key does not necessarily survive the round trip
+        // through the shorter KS display string. Kept only for expressions.
+        folded: Option<Box<SqlNumber>>,
     },
-    InQuery(String, Box<Select>),
+    // Preserve the spelling of NOT IN, distinct from NOT (x IN (...)).
+    // Literal membership and a prefix NOT have different type checks.
+    // Keep the original operator until after expression validation.
+    InList {
+        field: Option<String>,
+        arms: Box<Predicate>,
+        negated: bool,
+    },
+    InQuery(String, Box<Select>, bool),
     Set {
         field: String,
         ids: Arc<Vec<u32>>,
@@ -187,6 +264,7 @@ pub enum Predicate {
         value: String,
         like: bool,
         negated: bool,
+        literal: Literal,
     },
     And(Box<Predicate>, Box<Predicate>),
     Between(Box<Predicate>, Box<Predicate>, bool),
@@ -208,6 +286,11 @@ pub enum BoundPredicate {
         kind: u16,
         op: Comparison,
         value: String,
+    },
+    Number {
+        attribute: u16,
+        op: Comparison,
+        value: SqlNumber,
     },
     Not(Box<BoundPredicate>),
     Oid(u32),
@@ -242,6 +325,51 @@ impl BoundPredicate {
         else if lower == upper { Self::Oid(lower) }
         else { Self::OidRange { lower, upper } }
     }
+    fn oid_comparison(op: Comparison, value: u32) -> Self {
+        use Comparison::*;
+        match op {
+            Eq => Self::Oid(value),
+            Ne => Self::Not(Box::new(Self::Oid(value))),
+            // The original one-sided cursor always reads the lower-bound
+            // slot, even when the comparison only filled the upper slot.
+            Lt | Le if crate::settings::kodweb_sql() => Self::All,
+            Gt if crate::settings::kodweb_sql() => Self::oid_range(value.wrapping_add(1), u32::MAX),
+            Ge => Self::oid_range(value, u32::MAX),
+            Le => Self::oid_range(0, value),
+            Gt => value.checked_add(1).map_or(Self::None, |lo| Self::oid_range(lo, u32::MAX)),
+            Lt => value.checked_sub(1).map_or(Self::None, |hi| Self::oid_range(0, hi)),
+        }
+    }
+
+    fn oid_between(lower: u32, upper: u32, negated: bool) -> Self {
+        if !crate::settings::kodweb_sql() {
+            let range = Self::oid_range(lower, upper);
+            return if negated { Self::Not(Box::new(range)) } else { range };
+        }
+        // Native NOT BETWEEN sets *two* bounds on the same cursor. The
+        // endpoints are DWORDs; e.g. decrementing zero gives the last OID.
+        let (lo, hi) = if negated {
+            (upper.wrapping_add(1), lower.wrapping_sub(1))
+        } else {
+            (lower, upper)
+        };
+        if lo > hi {
+            return Self::None;
+        }
+        // A range ends in one 32-bit index word. The original mask fills
+        // in lower bits only for odd words. In even words, keep the bit
+        // at hi and all earlier whole words. Use ordinary indexed ranges
+        // so intersection, full-text search and row checks see the same set.
+        if hi & 32 != 0 || hi & 31 == 0 {
+            return Self::oid_range(lo, hi);
+        }
+        let last_word = hi & !31;
+        if lo >= last_word {
+            return Self::Oid(hi);
+        }
+        Self::Or(Box::new(Self::oid_range(lo, last_word - 1)), Box::new(Self::Oid(hi)))
+    }
+
     fn oid_interval(&self) -> Option<(u32, u32)> {
         match self {
             Self::None => Some((1, 0)),
@@ -261,6 +389,7 @@ impl BoundPredicate {
     pub(crate) fn scalar_only(&self) -> bool {
         match self {
             Self::None | Self::All | Self::Oid(_) | Self::OidRange { .. } | Self::Set { .. } | Self::Link { .. } => true,
+            Self::Number { .. } => true,
             Self::Between { kind, .. } | Self::Compare { kind, .. }
             | Self::IsNull { kind, .. } | Self::Text { kind, .. } => matches!(kind, 1 | 2 | 3 | 5 | 12 | 13),
             Self::Not(p) => p.scalar_only(),
@@ -370,6 +499,10 @@ impl BoundPredicate {
                 value,
             } => values(*attribute, *kind)
                 .any(|f| comparison_matches(f, *kind, *op, value)),
+            Self::Number { attribute, op, value } => values(*attribute, 13).any(|f| {
+                matches!(&f.value, F::Decimal(bytes)
+                    if SqlNumber::from_native(bytes).is_ok_and(|n| op.accepts(n.cmp(*value))))
+            }),
             Self::Not(p) => !p.matches_record(area, oid, r),
             Self::All => true,
             Self::Oid(expected) => oid == *expected,
@@ -421,11 +554,6 @@ fn comparison_matches(
         // An OID restriction can move this check from the index to the record.
         return matches!(&f.value, F::String(v) if op.accepts(crate::db::compare_text_to(value)(v)));
     }
-    if let F::Decimal(bytes) = &f.value {
-        return super::runtime::decimal::Decimal::from_native(bytes)
-            .and_then(|a| a.cmp(super::runtime::decimal::Decimal::parse(value)?))
-            .is_ok_and(|c| op.accepts(c));
-    }
     let text = match &f.value {
         F::String(v) => crate::db::decode(v),
         F::Date(v) => format!(
@@ -455,25 +583,45 @@ fn comparison_matches(
 }
 
 impl Predicate {
-    fn contains_like(&self) -> bool {
+    // A prefix NOT on these operators acts on the cursor result, not
+    // on the indexed key. NOT IN etc. are distinct, infix operators.
+    pub(crate) fn post_cursor_not(&self) -> bool {
+        matches!(self, Self::InList { .. } | Self::Between(..) | Self::Text { like: true, .. }
+            | Self::IsNull { .. } | Self::PseudoNull(_) | Self::Hyperlinked(..)
+            | Self::Contains(_) | Self::FieldContains { comparison: false, .. })
+    }
+
+    // Never descend into another SELECT: it opens its own cursor.
+    pub(crate) fn has_empty_context(&self) -> bool {
         match self {
-            Self::Text { like, .. } => *like,
-            Self::And(a, b) | Self::Or(a, b) => a.contains_like() || b.contains_like(),
-            Self::Not(p) => p.contains_like(),
+            Self::Contains(text) | Self::FieldContains { text, .. } => text.is_empty(),
+            Self::And(a, b) | Self::Or(a, b) => a.has_empty_context() || b.has_empty_context(),
+            Self::Not(p) => p.has_empty_context(),
             _ => false,
         }
     }
     pub fn has_context(&self) -> bool {
+        self.uses_search(true)
+    }
+
+    pub(crate) fn needs_text_filter(&self) -> bool {
+        self.uses_search(false)
+    }
+
+    fn uses_search(&self, include_hyperlinks: bool) -> bool {
         match self {
-            Self::Contains(_) | Self::FreeText(_) => true,
-            Self::And(a, b) | Self::Or(a, b) => a.has_context() || b.has_context(),
-            Self::Not(p) => p.has_context(),
+            Self::Contains(_) | Self::FreeText(..) => true,
+            Self::Hyperlinked(..) => include_hyperlinks,
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.uses_search(include_hyperlinks) || b.uses_search(include_hyperlinks)
+            }
+            Self::Not(p) => p.uses_search(include_hyperlinks),
             _ => false,
         }
     }
     pub fn without_context(&self) -> Self {
         match self {
-            Self::Contains(_) | Self::FreeText(_) => Self::All,
+            Self::Contains(_) | Self::FreeText(..) | Self::Hyperlinked(..) => Self::All,
             Self::Not(p) if p.has_context() => Self::All,
             Self::And(a, b) => {
                 Self::And(Box::new(a.without_context()), Box::new(b.without_context()))
@@ -486,12 +634,13 @@ impl Predicate {
     }
     pub fn resolve_context(
         &self,
-        query: &dyn Fn(&str, bool) -> Result<Vec<u32>, String>,
+        query: &dyn Fn(Search<'_>) -> Result<Vec<u32>, String>,
     ) -> Result<Self, String> {
         Ok(match self {
             Self::Contains(s) if s.is_empty() => Self::None,
-            Self::Contains(s) => Self::oid_set("OID", &query(s, false)?),
-            Self::FreeText(s) => Self::oid_set("OID", &query(s, true)?),
+            Self::Contains(s) => Self::oid_set("OID", &query(Search::Contains(s))?),
+            Self::FreeText(s, rules) => Self::oid_set("OID", &query(Search::FreeText(s, rules.as_deref()))?),
+            Self::Hyperlinked(id, label) => Self::oid_set("OID", &query(Search::Hyperlink(*id, label.as_deref()))?),
             Self::And(a, b) => Self::And(
                 Box::new(a.resolve_context(query)?),
                 Box::new(b.resolve_context(query)?),
@@ -548,38 +697,85 @@ impl Predicate {
     }
     pub fn resolve(
         &self,
-        query: &dyn Fn(&str, &Select) -> Result<Vec<u32>, String>,
+        query: &mut dyn FnMut(&str, &Select) -> Result<Self, String>,
     ) -> Result<Self, String> {
         Ok(match self {
-            Self::InQuery(field, nested) => {
-                let mut ids = query(field, nested)?;
-                ids.sort_unstable();
-                ids.dedup();
-                if ids.len() > MAX_SQL_ROWS {
-                    return Err("SQL subquery row limit".into());
-                }
-                Self::oid_set(field, &ids)
-            }
+            Self::InQuery(field, nested, _) => query(field, nested)?,
             Self::And(a, b) => Self::And(Box::new(a.resolve(query)?), Box::new(b.resolve(query)?)),
             Self::Or(a, b) => Self::Or(Box::new(a.resolve(query)?), Box::new(b.resolve(query)?)),
             Self::Not(p) => Self::Not(Box::new(p.resolve(query)?)),
             p => p.clone(),
         })
     }
+    fn oid_value(&self) -> Result<Option<(Comparison, u32)>, String> {
+        let Self::Compare { field, op, literal, value, .. } = self else { return Ok(None); };
+        if !field.eq_ignore_ascii_case("OID") {
+            return Ok(None);
+        }
+        if literal.kind != LiteralType::Number {
+            return Err("SQL OID comparison requires an integer".into());
+        }
+        Ok(Some((*op, value.parse().map_err(|_| "SQL OID literal invalid")?)))
+    }
+
+    // A prefix NOT is applied to the comparison before the index cursor
+    // is created. Complementing its final set is not equivalent for OID.
+    fn bind_negated(
+        &self,
+        area: &crate::db::schema::Area,
+        root: Option<&std::path::Path>,
+    ) -> Result<BoundPredicate, String> {
+        use BoundPredicate as Bound;
+        if crate::settings::kodweb_sql() {
+            if let Some((op, value)) = self.oid_value()? {
+                return Ok(Bound::oid_comparison(op.negated(), value));
+            }
+            match self {
+                Self::Not(p) => return p.bind_in(area, root),
+                Self::And(a, b) => return Ok(Bound::Or(
+                    Box::new(a.bind_negated(area, root)?),
+                    Box::new(b.bind_negated(area, root)?),
+                )),
+                Self::Or(a, b) => return Ok(Bound::and(
+                    a.bind_negated(area, root)?, b.bind_negated(area, root)?,
+                )),
+                _ => {}
+            }
+        }
+        // All scalar comparisons on the unquoted name map to the same
+        // name mask, including an inequality obtained from prefix NOT.
+        if matches!(self, Self::FieldContains { comparison: true, .. }) {
+            return self.bind_in(area, root);
+        }
+        let inner = self.bind_in(area, root)?;
+        // Negation acts on the operator before the field's occurrences
+        // are scanned. A missing amount does not match either comparison.
+        if let Bound::Number { attribute, op, value } = inner {
+            return Ok(Bound::Number { attribute, op: op.negated(), value });
+        }
+        if matches!(inner, Bound::Between { kind: 2, .. }) {
+            return Err("SQL comparison type mismatch for NOT BETWEEN".into());
+        }
+        Ok(Bound::Not(Box::new(inner)))
+    }
+
     pub fn bind(&self, area: &crate::db::schema::Area) -> Result<BoundPredicate, String> {
         self.bind_in(area, None)
     }
     pub(crate) fn bind_in(&self, area: &crate::db::schema::Area, root: Option<&std::path::Path>) -> Result<BoundPredicate, String> {
         Ok(match self {
             Self::Boolean => return Err(super::host::api_error(600, "")),
+            Self::Bare { .. } => return Err(super::sql_errors::not_a_search()),
+            Self::PseudoNull(negated) => if *negated { BoundPredicate::All } else { BoundPredicate::None },
             Self::ConstantCondition { .. } => return Err("SQL comparison type mismatch for constant".into()),
             Self::Not(p) if matches!(p.as_ref(), Self::IsNull { .. }) =>
                 return Err("SQL comparison type mismatch for NOT IS NULL".into()),
             Self::Or(a,b) if matches!(**a, Self::Boolean) != matches!(**b, Self::Boolean) =>
                 return Err("SQL comparison type mismatch for OR".into()),
-            Self::UnknownFunction {name, ..} => return Err(super::host::api_error(668,
-                &format!("Ошибка выполнения SQL HY000 \nНеизвестная функция: {name}"))),
-            Self::FieldContains {field,text,name_alias} => {
+            Self::UnknownFunction {..} => return Err(super::host::api_error(668,
+                "Ошибка выполнения SQL HY000 \nНеизвестная функция")),
+            Self::InvalidOperand {operator,..} => return Err(format!("SQL comparison type mismatch for {operator}")),
+            Self::FieldContains {field,text,name_alias,..} => {
                 let definition=if *name_alias {area.fields.get(&1)} else {area.fields.values().find(|f|f.name==*field)}
                     .ok_or_else(||format!("SQL field {field} absent"))?;
                 if !matches!(definition.kind,2|3){return Err("CONTAINS field must be a string".into());}
@@ -606,63 +802,62 @@ impl Predicate {
                     ids: ids.clone(),
                 }
             }
-            Self::Contains(_) | Self::FreeText(_) => {
+            Self::Contains(_) | Self::FreeText(..) | Self::Hyperlinked(..) => {
                 return Err("context search must be resolved before binding".into())
             }
             Self::Compare {
                 field,
                 op,
                 value,
-                kind,
+                literal,
+                folded,
             } => {
-                if field.eq_ignore_ascii_case("OID") {
-                    if kind.is_some() { return Err("SQL OID comparison requires an integer".into()); }
-                    let value: u32 = value.parse().map_err(|_| "SQL OID literal invalid")?;
-                    return Ok(match op {
-                        Comparison::Eq => BoundPredicate::Oid(value),
-                        Comparison::Ne => BoundPredicate::Not(Box::new(BoundPredicate::Oid(value))),
-                        Comparison::Ge => BoundPredicate::oid_range(value, u32::MAX),
-                        Comparison::Le => BoundPredicate::oid_range(0, value),
-                        Comparison::Gt => value.checked_add(1).map_or(BoundPredicate::None, |lo| BoundPredicate::oid_range(lo, u32::MAX)),
-                        Comparison::Lt => value.checked_sub(1).map_or(BoundPredicate::None, |hi| BoundPredicate::oid_range(0, hi)),
-                    });
+                if let Some((op, value)) = self.oid_value()? {
+                    return Ok(BoundPredicate::oid_comparison(op, value));
                 }
                 let f = area
                     .fields
                     .values()
                     .find(|f| f.name == *field)
                     .ok_or_else(|| format!("SQL field {field} absent"))?;
-                if !matches!(f.kind, 1 | 2 | 3 | 12 | 13)
-                    || kind.is_some_and(|k| k != f.kind && !(k == 1 && f.kind == 12))
-                {
-                    return Err(format!(
-                        "SQL comparison type mismatch for {field}: field={}, literal={kind:?}",
-                        f.kind
-                    ));
+                // Numeric equality is a link lookup only when the field is
+                // actually a reference. Amounts retain the original decimal.
+                if f.kind == 5 && *op == Comparison::Eq && literal.kind == LiteralType::Number {
+                    return Ok(BoundPredicate::Link {
+                        attribute: f.id,
+                        oid: Token::link_value(value)?,
+                    });
                 }
-                // K5 permits a DATE literal for a Timestamp field, at
-                // midnight. The reverse conversion (Timestamp to DATE) fails.
-                let value = if f.kind == 12 && *kind == Some(1) {
+                if !literal.accepts(f.kind) {
+                    return Err(format!("SQL comparison type mismatch for {field}"));
+                }
+                if f.kind == 13 {
+                    let value = match folded {
+                        Some(number) => **number,
+                        None => SqlNumber::parse(value)?,
+                    };
+                    return Ok(BoundPredicate::Number { attribute: f.id, op: *op, value });
+                }
+                // A DATE bound on a Timestamp denotes midnight.
+                let value = if f.kind == 12 && literal.kind == LiteralType::Date {
                     format!("{value} 00:00:00.000")
-                } else { value.clone() };
+                } else {
+                    value.clone()
+                };
                 BoundPredicate::Compare {
                     attribute: f.id,
                     kind: f.kind,
                     op: *op,
-                    value: value.clone(),
+                    value,
                 }
+            }
+            Self::InList { arms, negated, .. } => {
+                if *negated { arms.bind_negated(area, root)? } else { arms.bind_in(area, root)? }
             }
             Self::InQuery(..) => return Err("SQL subquery must be resolved before binding".into()),
-            Self::Not(p) if p.contains_like() => return Err("SQL comparison type mismatch for NOT LIKE".into()),
-            Self::Not(p) => {
-                let inner = p.bind_in(area, root)?;
-                // K5 treats a prefix NOT on a text range as a type error at
-                // execute(), but the infix form "field NOT BETWEEN" works.
-                if matches!(inner, BoundPredicate::Between { kind: 2, .. }) {
-                    return Err("SQL comparison type mismatch for NOT BETWEEN".into());
-                }
-                BoundPredicate::Not(Box::new(inner))
-            }
+            Self::Not(p) if matches!(p.as_ref(), Self::Text { like: true, .. }) =>
+                return Err("SQL comparison type mismatch for NOT LIKE".into()),
+            Self::Not(p) => p.bind_negated(area, root)?,
             Self::All => BoundPredicate::All,
             // OID is a pseudo-column, not a nullable attribute. K5's
             // IS NULL tests for a stored attribute slot, absent for OID.
@@ -702,14 +897,13 @@ impl Predicate {
                 BoundPredicate::and(a.bind_in(area, root)?, b.bind_in(area, root)?)
             }
             Self::Between(a, b, negated) => {
+                if let (Some((Comparison::Ge, lo)), Some((Comparison::Le, hi))) =
+                    (a.oid_value()?, b.oid_value()?)
+                {
+                    return Ok(BoundPredicate::oid_between(lo, hi, *negated));
+                }
                 let a = a.bind_in(area, root)?;
                 let b = b.bind_in(area, root)?;
-                let range = |value| if *negated {
-                    BoundPredicate::Not(Box::new(value))
-                } else { value };
-                if a.oid_interval().is_some() && b.oid_interval().is_some() {
-                    return Ok(range(BoundPredicate::and(a, b)));
-                }
                 let BoundPredicate::Compare {
                     attribute,
                     kind,
@@ -731,15 +925,20 @@ impl Predicate {
                 if attribute != other || kind != other_kind {
                     return Err("SQL BETWEEN bound types differ".into());
                 }
-                range(BoundPredicate::Between {
-                    attribute,
-                    kind,
-                    lower,
-                    upper,
-                })
+                // The native NOT BETWEEN operator on a field runs two
+                // inclusive comparisons. Both endpoints match, absent fields
+                // match neither, and different occurrences may satisfy each arm.
+                if *negated {
+                    BoundPredicate::Or(
+                        Box::new(BoundPredicate::Compare { attribute, kind, op: Comparison::Le, value: lower }),
+                        Box::new(BoundPredicate::Compare { attribute, kind, op: Comparison::Ge, value: upper }),
+                    )
+                } else {
+                    BoundPredicate::Between { attribute, kind, lower, upper }
+                }
             }
             Self::Or(a, b) => BoundPredicate::Or(Box::new(a.bind_in(area, root)?), Box::new(b.bind_in(area, root)?)),
-            Self::Text { field, value, like, negated } => {
+            Self::Text { field, value, like, negated, .. } => {
                 if field.eq_ignore_ascii_case("OID") {
                     if *like { return Err("SQL comparison type mismatch for OID LIKE".into()); }
                     return Ok(BoundPredicate::Oid(
@@ -791,6 +990,14 @@ pub struct Select {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OrderKind { Field, Name, Rank, Number }
+
+pub(super) struct OrderItem {
+    pub qualifier: Option<String>,
+    pub field: String,
+    pub kind: OrderKind,
+    pub descending: bool,
+}
+
 impl Select {
     /// Validate even when the WHERE condition produces no rows.
     pub fn fields(
@@ -819,26 +1026,253 @@ impl Select {
     }
 }
 #[derive(Clone, Debug)]
-pub(super) struct Token(pub char, pub String);
+pub(super) struct Token(pub char, pub String, std::ops::Range<u16>);
+
 impl Token {
+    fn at(kind: char, text: String, start: usize, end: usize) -> Self {
+        // The lexer rejects statements above 16 KiB. Keeping the two
+        // offsets next to the tag avoids enlarging every token on x64.
+        Self(kind, text, start as u16..end as u16)
+    }
+
+    pub(super) fn span(&self) -> std::ops::Range<usize> {
+        usize::from(self.2.start)..usize::from(self.2.end)
+    }
+
+    fn literal(&self, name_alias: bool) -> Literal {
+        let quoted = self.0 == '\'';
+        let inset = u16::from(quoted && self.2.end > self.2.start);
+        Literal {
+            kind: if quoted { LiteralType::String } else { LiteralType::Number },
+            start: self.2.start + inset,
+            end: self.2.end - inset,
+            name_alias,
+        }
+    }
+
+    fn integer(&self) -> Result<u32, String> {
+        Self::link_value(&self.1)
+    }
+
+    // Compare an unsigned, integral object number to a decimal literal.
+    // Keep the fractional tail, even beyond LongDouble precision. In exact
+    // mode 5 < 5.01 and 5 <> 5.01 are both true. Rounding to an integer
+    // before binding would make both comparisons false.
+    fn exact_oid(&self, op: Comparison) -> Result<Predicate, String> {
+        use Comparison::*;
+        let text = self.1.as_str();
+        let magnitude = text.strip_prefix('-').unwrap_or(text);
+        let (mantissa, exponent) = match magnitude.split_once(['e', 'E']) {
+            Some((m, e)) => (m, e.parse::<i32>().map_err(|_| "SQL numeric literal invalid")?),
+            None => (magnitude, 0),
+        };
+        let point = mantissa.find('.').unwrap_or(mantissa.len());
+        let digits = mantissa.bytes().filter(|&b| b != b'.');
+        let mut integer = 0u32;
+        let mut fraction = false;
+        let mut above = false;
+        let mut left = point as i64 + i64::from(exponent);
+        for d in digits {
+            if !d.is_ascii_digit() {
+                return Err("SQL numeric literal invalid".into());
+            }
+            if left <= 0 {
+                fraction |= d != b'0';
+            } else if let Some(v) = integer.checked_mul(10)
+                .and_then(|v| v.checked_add(u32::from(d - b'0')))
+            {
+                integer = v;
+            } else {
+                above = true;
+            }
+            left -= 1;
+        }
+        // No allocation or loop proportional to the exponent.
+        if left > 0 && integer != 0 {
+            match u32::try_from(left).ok().and_then(|p| 10u32.checked_pow(p))
+                .and_then(|p| integer.checked_mul(p))
+            {
+                Some(n) => integer = n,
+                None => above = true,
+            }
+        }
+        above |= integer == u32::MAX && fraction;
+        let below = text.starts_with('-') && (above || integer != 0 || fraction);
+        let (op, oid) = if below || above {
+            let order = if below { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+            return Ok(if op.accepts(order) { Predicate::All } else { Predicate::None });
+        } else if fraction {
+            match op {
+                Eq => return Ok(Predicate::None),
+                Ne => return Ok(Predicate::All),
+                Lt | Le => (Le, integer),
+                Gt | Ge => (Ge, integer + 1),
+            }
+        } else {
+            (op, integer)
+        };
+        let field = "OID".to_string();
+        if matches!(op, Eq | Ne) {
+            let p = Predicate::Link { field, oid };
+            Ok(if op == Ne { Predicate::Not(Box::new(p)) } else { p })
+        } else {
+            Ok(Predicate::Compare { field, op, value: oid.to_string(), literal: self.literal(false), folded: None })
+        }
+    }
+
+    fn link_value(text: &str) -> Result<u32, String> {
+        if let Ok(n) = text.parse::<i64>() {
+            if (i32::MIN as i64..=u32::MAX as i64).contains(&n) {
+                return Ok(n as u32);
+            }
+        }
+        // A decimal in a link predicate is converted before the lookup.
+        // Do not use f64 or truncate before comparing an OID boundary.
+        let n = super::runtime::decimal::SqlNumber::parse(text)?;
+        Ok(super::sql_values::long_double_integer(&n.to_native()))
+    }
+
+    // Quoting protects an identifier. Reserved words are case sensitive,
+    // so an alias such as "order" must also survive JOIN detection.
+    pub(super) fn is_identifier(&self) -> bool {
+        self.0 == '"' || (self.0 == 'w' && !matches!(self.1.as_str(),
+            "SELECT" | "ALL" | "DISTINCT" | "FROM" | "WHERE" | "ORDER" | "BY" |
+            "ASC" | "DESC" | "OR" | "AND" | "IS" | "NOT" | "FALSE" | "TRUE" |
+            "BETWEEN" | "LIKE" | "UPDATE" | "SET" | "DELETE" | "NULL" | "JOIN" |
+            "CROSS" | "INNER" | "OUTER" | "UNION" | "LEFT" | "RIGHT" | "FULL" |
+            "NATURAL" | "ON" | "USING" | "AS" | "OID" | "OBJECT" | "CONTAINS" |
+            "HYPERLINKED" | "FREETEXT" | "FREETEXT_RANK" | "KODEKS_WHERE_COND" |
+            "KODEKS_NAME" | "KODEKS_DOCLIST" | "IN" | "CREATE" | "TABLE" | "INDEX" |
+            "TEXTINDEX" | "VERSION53" | "COMPRESSED" | "DATE" | "VARCHAR" |
+            "VARCHARNUMBER" | "BINARY" | "TIMESTAMP" | "DOUBLE" | "TEXT" |
+            "OID_TYPE" | "OID_TYPE_ARRAY" | "ALTER" | "ADD" | "DROP" | "MODIFY" |
+            "NOSORT" | "HIDDEN" | "REFERENCES" | "INSERT" | "INTO" | "VALUES" |
+            "ATTRIBUTES" | "PROTECT"))
+    }
+
     pub(super) fn alias_name(&self) -> Result<String, String> {
-        if self.0 == '"' || (self.0 == 'w' && !matches!(
-            self.1.as_str(), "OID" | "OBJECT" | "KODEKS_NAME" | "FREETEXT_RANK" |
-            "FROM" | "WHERE" | "SELECT" | "AS" | "ORDER" | "BY" | "ALL" | "DISTINCT"
-        )) {
+        if self.is_identifier() && !self.1.is_empty() {
             Ok(self.1.clone())
         } else {
             Err("SQL identifier expected".into())
         }
     }
 }
-struct Parser {
+// A predicate term reduces to a field or to an index key. Invalid
+// operations retain their referenced names for prepare-time resolution.
+#[derive(Clone)]
+enum Operand {
+    Field(String, bool),
+    Pseudo,
+    Literal(Token, Option<SqlNumber>),
+    Date(Literal, String),
+    Invalid(&'static str, Vec<String>),
+    Function(Vec<String>),
+}
+
+impl Operand {
+    fn references(self, fields: &mut Vec<String>) {
+        match self {
+            Self::Field(name, false) => fields.push(name),
+            Self::Function(names) | Self::Invalid(_, names) => fields.extend(names),
+            _ => {}
+        }
+    }
+
+    fn location(&self) -> Option<Literal> {
+        match self {
+            Self::Literal(t, _) => Some(t.literal(false)),
+            Self::Date(literal, _) => Some(*literal),
+            _ => None,
+        }
+    }
+
+    // For a non-scalar list operand, resolve every referenced column
+    // once. Expanding the left expression into every IN arm would multiply
+    // the storage for its arguments by the length of the list.
+    fn invalid_list(self, values: Vec<Self>) -> Predicate {
+        let operator = match &self {
+            Self::Function(_) => None,
+            Self::Invalid(op, _) => Some(*op),
+            Self::Field(_, true) => Some("NAME"),
+            Self::Pseudo => Some("Pseudo field"),
+            _ => unreachable!(),
+        };
+        let mut fields = Vec::new();
+        self.references(&mut fields);
+        for value in values { value.references(&mut fields); }
+        if let Some(operator) = operator {
+            Predicate::InvalidOperand { operator, fields, literal: None }
+        } else {
+            Predicate::UnknownFunction { fields }
+        }
+    }
+
+    fn unresolved(a: Self, b: Self) -> Predicate {
+        if (matches!(a, Self::Pseudo) && b.location().is_some())
+            || (matches!(b, Self::Pseudo) && a.location().is_some())
+        {
+            return Predicate::InvalidOperand {
+                operator: "Pseudo field", fields: Vec::new(), literal: b.location(),
+            };
+        }
+        let invalid = match (&a, &b) {
+            (Self::Function(_), _) | (_, Self::Function(_)) => None,
+            (Self::Invalid(op, _), _) | (_, Self::Invalid(op, _)) => Some(*op),
+            _ => Some("Two fields condition"),
+        };
+        let mut fields = Vec::new();
+        a.references(&mut fields);
+        b.references(&mut fields);
+        match invalid {
+            None => Predicate::UnknownFunction { fields },
+            Some(operator) => Predicate::InvalidOperand { operator, fields, literal: None },
+        }
+    }
+
+    fn comparison(self, op: Comparison, rhs: Self) -> Result<Predicate, String> {
+        use Operand::*;
+        let (field, alias, op, value) = match (self, rhs) {
+            (Field(f, alias), value @ (Literal(..) | Date(..))) => (f, alias, op, value),
+            (value @ (Literal(..) | Date(..)), Field(f, alias)) => (f, alias, op.reversed(), value),
+            (Function(ref names), Literal(..)) | (Literal(..), Function(ref names)) if names.is_empty() => {
+                return Ok(Predicate::ConstantCondition {comparison: Some(op), operator: "!="});
+            }
+            (Literal(..) | Date(..), Literal(..) | Date(..)) => {
+                return Ok(Predicate::ConstantCondition { comparison: Some(op), operator: "!=" });
+            }
+            (a, b) => return Ok(Self::unresolved(a, b)),
+        };
+        match value {
+            Date(literal, value) => Ok(Predicate::Compare {field, op, value, literal, folded: None}),
+            Literal(t, _) if alias && t.0 == '\'' => Parser::mask(field, alias, &t, false, true),
+            Literal(t, folded) => Parser::scalar_comparison(field, op, &t, alias, folded),
+            _ => unreachable!(),
+        }
+    }
+
+    fn like(self, rhs: Self, negated: bool) -> Result<Predicate, String> {
+        use Operand::*;
+        match (self, rhs) {
+            (Field(f, alias), Literal(t, _)) | (Literal(t, _), Field(f, alias)) =>
+                Parser::mask(f, alias, &t, negated, false),
+            (Literal(..), Literal(..)) => Ok(Predicate::ConstantCondition {
+                comparison: None, operator: if negated { "Not Like" } else { "Like" },
+            }),
+            (a, b) => Ok(Self::unresolved(a, b)),
+        }
+    }
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    schema: Option<&'a crate::db::schema::Schema>,
     tokens: Vec<Token>,
     at: usize,
     depth: usize,
     table_alias: Option<String>,
 }
-impl Parser {
+impl Parser<'_> {
     fn kw(&mut self, s: &str) -> bool {
         if self
             .tokens
@@ -853,6 +1287,54 @@ impl Parser {
             false
         }
     }
+    // The native cursor reports a zero-length token at the start of the
+    // preceding operator if a clause ends before an operand is supplied.
+    fn syntax_at(&self, i: usize, message: Issue) -> String {
+        let span = self.tokens.get(i).map(|t| {
+            let span = t.span();
+            if t.0 != '\'' { return span; }
+            let start = span.start + 1;
+            // String diagnostics point inside the quotes. An empty token
+            // uses the lexer's two-character placeholder width.
+            let width = if t.1.is_empty() { 2 } else { t.1.chars().count() };
+            let end = self.source[start..].char_indices().nth(width)
+                .map_or(self.source.len(), |(at, _)| start + at);
+            start..end
+        }).unwrap_or_else(|| {
+            let last = self.tokens.last();
+            let at = last.map_or(0, |t| t.span().start + usize::from(t.0 == '\''));
+            // EOF retains the preceding token's quote delimiters.
+            let width = if last.is_some_and(|t| t.0 == '"') { 2 } else { 0 };
+            let end = self.source[at..].char_indices().nth(width)
+                .map_or(self.source.len(), |(offset, _)| at + offset);
+            at..end
+        });
+        super::sql_errors::syntax(self.source, span, message)
+    }
+
+    fn expected(&self, i: usize, message: Issue) -> String {
+        if self.tokens.get(i).is_some_and(|t| t.0 == 'w' && t.1 == "FROM") {
+            let mut at = i.saturating_sub(1);
+            if at > 0 && matches!(self.tokens[at].0, '>' | '<' | '=')
+                && matches!(self.tokens[at-1].0, '>' | '<' | '=') { at -= 1; }
+            let start = self.tokens[at].span().start;
+            super::sql_errors::syntax(self.source, start..start, message)
+        } else { self.syntax_at(i, message) }
+    }
+
+    fn operand_expected(&self, i: usize) -> String {
+        self.expected(i, Issue::MissingOperator)
+    }
+
+    fn projection_field(&mut self) -> Result<String, String> {
+        if let Some(t) = self.tokens.get(self.at) {
+            if t.0 == '"' || (t.0 == 'w' && !matches!(t.1.as_str(),"AS"|"FROM"|"NULL"|"WHERE"|"SELECT"|"ORDER")) {
+                return self.id();
+            }
+        }
+        Err(self.expected(self.at, Issue::MissingField))
+    }
+
     fn sym(&mut self, c: char) -> bool {
         if self.tokens.get(self.at).is_some_and(|t| t.0 == c) {
             self.at += 1;
@@ -869,50 +1351,109 @@ impl Parser {
         self.at += 1;
         Ok(t.1.clone())
     }
-    fn alias(&mut self) -> Result<Option<String>, String> {
+    fn alias(&mut self, projection: bool) -> Result<Option<String>, String> {
         if !self.kw("AS") {
             return Ok(None);
         }
-        let name = self.tokens.get(self.at).ok_or("SQL identifier missing")?.alias_name()?;
-        self.at += 1;
-        Ok(Some(name))
+        let at = self.at;
+        if projection && self.tokens.get(at).is_some_and(|t| t.0 == 'w' && t.1 == "FROM") {
+            if self.tokens.get(at + 1).is_some_and(|t| t.0 == 'w' && t.1 == "FROM") {
+                return Err(self.syntax_at(at + 1, Issue::MissingTable));
+            }
+            return Err(self.expected(at, Issue::MissingAlias));
+        }
+        self.require_identifier(at, Issue::MissingAlias)?;
+        self.id().map(Some)
     }
+
+    fn require_identifier(&self, at: usize, message: Issue) -> Result<(), String> {
+        match self.tokens.get(at) {
+            Some(t) if t.0 == '"' && t.1.is_empty() => Err(self.syntax_at(at, Issue::EmptyName)),
+            Some(t) if t.is_identifier() => Ok(()),
+            _ => Err(self.syntax_at(at, message)),
+        }
+    }
+
+    fn order_field(&mut self, first: bool) -> Result<(Option<String>, String, OrderKind), String> {
+        let missing = Issue::OrderKeys;
+        if let Some(t) = self.tokens.get(self.at) {
+            let kind = match (t.0, t.1.as_str()) {
+                ('n', _) => Some(OrderKind::Number),
+                ('w', "KODEKS_NAME") => Some(OrderKind::Name),
+                ('w', "FREETEXT_RANK") => Some(OrderKind::Rank),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                self.at += 1;
+                return Ok((None, t.1.clone(), kind));
+            }
+        }
+        self.require_identifier(self.at, if first { missing } else { Issue::ExtraComma })?;
+        let field = self.id()?;
+        if self.sym('.') {
+            // A dot must be followed by an actual field identifier. Report
+            // that token before attempting to resolve the table or alias.
+            if self.kw("FREETEXT_RANK") {
+                return Err(super::host::api_error(102, ""));
+            }
+            self.require_identifier(self.at, missing)?;
+            return Ok((Some(field), self.id()?, OrderKind::Field));
+        }
+        Ok((None, field, OrderKind::Field))
+    }
+
+    // Both single-area statements and joins consume the same grammar.
+    // Bind each item before reading the next separator or suffix.
+    fn ordering(&mut self, mut bind: impl FnMut(&Self, OrderItem) -> Result<(), String>) -> Result<(), String> {
+        if !self.kw("ORDER") { return Ok(()); }
+        if !self.kw("BY") {
+            return Err(self.syntax_at(self.at, Issue::MissingBy));
+        }
+        for n in 0..16 {
+            let (qualifier, field, kind) = self.order_field(n == 0)?;
+            let reverse = self.kw("DESC");
+            if !reverse { self.kw("ASC"); }
+            // The default rank order is best match first. DESC reverses it.
+            let descending = if kind == OrderKind::Rank { !reverse } else { reverse };
+            bind(self, OrderItem { qualifier, field, kind, descending })?;
+            if !self.sym(',') { return Ok(()); }
+        }
+        Err("SQL ordering limit".into())
+    }
+
     fn matches_area(&self, name: &str, area: &str) -> bool {
         name == area || self.table_alias.as_deref() == Some(name)
     }
-    fn field_name(&mut self, area: &str) -> Result<String, String> {
-        let mut field = self.id()?;
-        if self.sym('.') {
-            if !self.matches_area(&field, area) { return Err("SQL qualifier does not match FROM".into()); }
-            field = self.id()?;
-            // A qualified KODEKS_NAME is accepted inside CONTAINS, but
-            // rejected at prepare time in a scalar predicate.
-            if self.is_name_alias() { return Err(super::host::api_error(102, "")); }
+    fn qualified_operand(&mut self, area: &str) -> Result<Operand, String> {
+        let qualifier = self.id()?;
+        if !self.matches_area(&qualifier, area) || !self.sym('.') {
+            return Err(super::host::api_error(102, ""));
         }
-        if field == "OID" && self.tokens[self.at - 1].0 == '"' {
-            return Err("SQL identifier expected".into());
+        let t = self.tokens.get(self.at).ok_or("SQL identifier missing")?;
+        if !matches!(t.0, 'w' | '"') { return Err("SQL identifier expected".into()); }
+        // Only OBJECT and OID may be qualified as scalar pseudo-fields.
+        if t.0 == 'w' && matches!(t.1.as_str(), "KODEKS_NAME" | "FREETEXT_RANK") {
+            return Err(super::host::api_error(102, ""));
         }
-        Ok(field)
+        self.at += 1;
+        self.operand_token(t)
     }
-    fn is_name_alias(&self) -> bool {
-        matches!(&self.tokens[self.at - 1], Token('w', word) if word == "KODEKS_NAME")
-    }
-    fn mask(field: String, name_alias: bool, token: &Token, negated: bool) -> Result<Predicate, String> {
-        if token.0 != '\'' {
+    fn mask(field: String, name_alias: bool, token: &Token, negated: bool, comparison: bool) -> Result<Predicate, String> {
+        if !matches!(token.0, '\'' | 'n') {
             return Err("SQL predicate requires a string literal or link OID".into());
         }
         // The unquoted pseudo-field is a context query on the primary
         // attribute. Quoted and ordinary column names use the entire value.
-        if name_alias {
-            Ok(Predicate::FieldContains { field, text: token.1.clone(), name_alias })
+        if name_alias && token.0 == '\'' {
+            Ok(Predicate::FieldContains { field, text: token.1.clone(), name_alias, literal: token.literal(name_alias), comparison })
         } else {
-            Ok(Predicate::Text { field, value: token.1.clone(), like: true, negated })
+            Ok(Predicate::Text {
+                field, value: token.1.clone(), like: true, negated,
+                literal: token.literal(name_alias),
+            })
         }
     }
     fn comparison_operator(&mut self) -> Result<Comparison, String> {
-        if self.tokens.get(self.at).is_some_and(|t| "+-*/".contains(t.0)) {
-            return Err("SQL arithmetic comparison is not implemented".into());
-        }
         Ok(if self.sym('=') {
             Comparison::Eq
         } else if self.sym('<') {
@@ -925,62 +1466,210 @@ impl Parser {
             return Err("SQL comparison expected".into());
         })
     }
-    fn function_argument(&mut self, area: &str, fields: &mut Vec<String>) -> Result<(), String> {
-        self.function_operand(area, fields)?;
-        while self.tokens.get(self.at).is_some_and(|t| "+-*/".contains(t.0)) {
-            self.at += 1;
-            self.function_operand(area, fields)?;
+    fn check_column(&self, area: &str, field: &str) -> Result<(), String> {
+        if let Some(area) = self.schema.and_then(|schema| schema.area(area)) {
+            super::sql_errors::field(area, field, self.source)?;
         }
         Ok(())
     }
-    fn function_operand(&mut self, area: &str, fields: &mut Vec<String>) -> Result<(), String> {
-        if self.sym('(') {
-            self.depth += 1;
-            if self.depth > 32 { return Err("SQL nesting limit".into()); }
-            self.function_argument(area, fields)?;
-            self.depth -= 1;
-            if !self.sym(')') { return Err("SQL closing parenthesis missing".into()); }
-            return Ok(());
+
+    fn operand_token(&self, t: &Token) -> Result<Operand, String> {
+        match t.0 {
+            'n' | '\'' => Ok(Operand::Literal(t.clone(), None)),
+            'w' if t.1 == "KODEKS_NAME" => Ok(Operand::Field(t.1.clone(), true)),
+            'w' if t.1 == "OID" => Ok(Operand::Field(t.1.clone(), false)),
+            'w' if matches!(t.1.as_str(), "OBJECT" | "FREETEXT_RANK") => Ok(Operand::Pseudo),
+            '"' if t.1 == "OID" => Err(super::sql_errors::unknown_at(self.source, &t.1, t.span())),
+            _ if t.is_identifier() => Ok(Operand::Field(t.1.clone(), false)),
+            _ => Err(self.operand_expected(self.at.saturating_sub(1))),
         }
-        if self.tokens.get(self.at).is_some_and(|t| matches!(t.0, 'n' | '\'')) {
-            self.at += 1;
-            return Ok(());
-        }
-        let name = self.field_name(area)?;
-        if self.sym('(') { self.function_arguments(area, fields) }
-        else { fields.push(name); Ok(()) }
     }
-    fn function_arguments(&mut self, area: &str, fields: &mut Vec<String>) -> Result<(), String> {
-        let start = fields.len();
-        self.depth += 1;
-        if self.depth > 32 { return Err("SQL nesting limit".into()); }
-        if !self.sym(')') {
-            loop {
-                self.function_argument(area, fields)?;
-                if !self.sym(',') { break; }
+
+    // A group followed by an operator is a scalar operand, whereas
+    // (a = 1 AND b = 2) starts a nested predicate with its own precedence.
+    fn grouped_operand(&self) -> bool {
+        let mut depth = 0;
+        for (n, t) in self.tokens.iter().enumerate().skip(self.at) {
+            match t.0 {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.tokens.get(n + 1).is_some_and(|t|
+                            matches!(t.0, '<' | '>' | '=' | '+' | '-' | '*' | '/') ||
+                            t.0 == 'w' && matches!(t.1.as_str(),"IS" | "LIKE" | "IN" | "NOT" | "BETWEEN"));
+                    }
+                }
+                _ => {}
             }
-            if !self.sym(')') { return Err("SQL closing parenthesis missing".into()); }
         }
-        self.depth -= 1;
-        if fields.len() == start {
-            return Err(super::host::api_error(668, "Ошибка выполнения SQL HY000 \nОбщая ошибка: Optimize"));
-        }
-        Ok(())
+        false
     }
-    fn function_predicate(&mut self, name: String, area: &str) -> Result<Predicate, String> {
-        let mut fields = Vec::new();
-        self.function_arguments(area, &mut fields)?;
+
+    fn operand(&mut self, area: &str) -> Result<Operand, String> {
+        if self.sym('{') {
+            let (literal, value) = self.date_literal()?;
+            return Ok(Operand::Date(literal, value));
+        }
+        let at = self.at;
+        let tok = self.tokens.get(at).ok_or_else(|| self.operand_expected(at))?;
+        // A point after a numeric token is a trailing token, not a
+        // qualifier. Let the enclosing group report its own delimiter.
+        let qualified = tok.0 != 'n' && self.tokens.get(at+1).is_some_and(|t| t.0 == '.');
+        let after = at + if qualified {3} else {1};
+        let next = self.tokens.get(after).map(|t| t.0);
+        if tok.0 == 'w' && matches!(tok.1.as_str(), "KODEKS_WHERE_COND" | "KODEKS_DOCLIST") {
+            return Err(self.operand_expected(at));
+        }
+        if tok.0 == '(' || matches!(next, Some('+' | '-' | '*' | '/' | '(')) {
+            return self.where_operand(area);
+        }
+        // Do not allocate an expression program for the common indexed case.
+        if qualified {
+            return self.qualified_operand(area);
+        }
+        self.at += 1;
+        self.operand_token(&self.tokens[at])
+    }
+
+    fn relation(&mut self, area: &str) -> Result<Predicate, String> {
+        let lhs = self.operand(area)?;
         if self.kw("IS") {
-            self.kw("NOT");
-            if !self.kw("NULL") { return Err("SQL IS requires NULL or NOT NULL".into()); }
-        } else if self.tokens.get(self.at).is_some_and(|t| "=<>".contains(t.0)) {
-            self.comparison_operator()?;
-            self.function_argument(area, &mut fields)?;
+            let negated = self.kw("NOT");
+            if !self.kw("NULL") {
+                return Err("SQL IS requires NULL or NOT NULL".into());
+            }
+            return Ok(match lhs {
+                Operand::Pseudo => Predicate::PseudoNull(negated),
+                Operand::Field(field, name_alias) => Predicate::IsNull { field, name_alias, negated },
+                Operand::Invalid(operator, fields) => Predicate::InvalidOperand { operator, fields, literal: None },
+                Operand::Function(fields) => Predicate::UnknownFunction {fields},
+                _ => Predicate::ConstantCondition {
+                    comparison: None, operator: if negated {"ISNOTNULL"} else {"ISNULL"},
+                },
+            });
         }
-        if fields.is_empty() {
-            return Err(super::host::api_error(668, "Ошибка выполнения SQL HY000 \nОбщая ошибка: Optimize"));
+        let negated = self.kw("NOT");
+        if self.kw("IN") {
+            if !self.sym('(') {
+                return Err("SQL IN requires a literal list".into());
+            }
+            let p = if self.tokens.get(self.at).is_some_and(|t| t.0 == 'w' && t.1.eq_ignore_ascii_case("SELECT")) {
+                let Operand::Field(field, _) = lhs else {return Err(self.operand_expected(self.at))};
+                let mut query = self.select()?;
+                if query.projection.0.len() > 1 {
+                    return Err(super::host::api_error(609, "Index out of range"));
+                }
+                if !matches!(query.projection.0.as_slice(), [Column::Oid] | [Column::Field(_)]) {
+                    return Err("SQL IN subquery requires a single column".into());
+                }
+                // K5 binds a nested field by its result label. The identity
+                // column retains its own type regardless of an AS label.
+                let result_label = query.projection.label(0);
+                if let ([Column::Field(name)], Some(label)) =
+                    (query.projection.0.as_mut_slice(), result_label)
+                {
+                    if let Some(area) = self.schema.and_then(|s| s.area(&query.area)) {
+                        super::sql_errors::field(area, name, self.source)?;
+                        if !area.fields.values().any(|f| f.name == label) {
+                            let end = self.source.char_indices().nth(label.chars().count())
+                                .map_or(self.source.len(), |(at, _)| at);
+                            return Err(super::sql_errors::unknown_at(self.source, &label, 0..end));
+                        }
+                    }
+                    *name = label;
+                }
+                if !self.sym(')') {return Err("SQL IN subquery closing parenthesis missing".into());}
+                Predicate::InQuery(field, Box::new(query), negated)
+            } else {
+                let mut items = Vec::new();
+                loop {
+                    if items.len() >= 10000 {return Err("SQL IN value limit".into());}
+                    items.push(self.operand(area)?);
+                    if !self.sym(',') {break;}
+                }
+                if !self.sym(')') {return Err(self.syntax_at(self.at, Issue::CloseParen));}
+                if matches!(lhs, Operand::Invalid(..) | Operand::Function(_) | Operand::Pseudo | Operand::Field(_, true)) {
+                    return Ok(lhs.invalid_list(items));
+                }
+                let mut values = Vec::with_capacity(items.len());
+                for value in items {
+                    let p = match (&lhs, &value) {
+                        (Operand::Literal(..), Operand::Literal(..)) => Predicate::ConstantCondition {
+                            comparison: None, operator: "Condition without fields",
+                        },
+                        _ => lhs.clone().comparison(Comparison::Eq,value)?,
+                    };
+                    values.push(p);
+                }
+                // Build a balanced tree so a bounded IN list cannot exhaust stack depth.
+                fn combine(mut p: Vec<Predicate>) -> Predicate {
+                    if p.len() == 1 {return p.pop().unwrap();}
+                    let right = p.split_off(p.len() / 2);
+                    Predicate::Or(Box::new(combine(p)), Box::new(combine(right)))
+                }
+                let field = match lhs {
+                    Operand::Field(name, false) => Some(name),
+                    _ => None,
+                };
+                return Ok(Predicate::InList {
+                    field,
+                    arms: Box::new(combine(values)),
+                    negated,
+                });
+            };
+            return Ok(if negated {Predicate::Not(Box::new(p))} else {p});
         }
-        Ok(Predicate::UnknownFunction {name, fields})
+        if self.kw("BETWEEN") {
+            let lower = self.operand(area)?;
+            if !self.kw("AND") {return Err("SQL BETWEEN requires AND".into());}
+            let upper = self.operand(area)?;
+            if matches!(lhs, Operand::Pseudo) {
+                return Ok(lhs.invalid_list(vec![lower, upper]));
+            }
+            if matches!((&lhs,&lower,&upper),
+                (Operand::Literal(..),Operand::Literal(..),Operand::Literal(..))) {
+                return Ok(Predicate::ConstantCondition {comparison: None, operator: "BETWEEN"});
+            }
+            let lo = lhs.clone().comparison(Comparison::Ge,lower)?;
+            let hi = lhs.comparison(Comparison::Le,upper)?;
+            // Out-of-domain exact OID endpoints are constant predicates.
+            if matches!(lo, Predicate::None | Predicate::All)
+                || matches!(hi, Predicate::None | Predicate::All)
+            {
+                let p = Predicate::And(Box::new(lo), Box::new(hi));
+                return Ok(if negated { Predicate::Not(Box::new(p)) } else { p });
+            }
+            return Ok(Predicate::Between(Box::new(lo),Box::new(hi),negated));
+        }
+        if self.kw("LIKE") {
+            return lhs.like(self.operand(area)?,negated);
+        }
+        if negated {return Err("SQL comparison expected".into());}
+        if self.tokens.get(self.at).is_some_and(|t|matches!(t.0,'='|'<'|'>')) {
+            let op = self.comparison_operator()?;
+            return lhs.comparison(op,self.operand(area)?);
+        }
+        match lhs {
+            Operand::Invalid(operator, fields) => Ok(Predicate::InvalidOperand { operator, fields, literal: None }),
+            Operand::Function(fields) => Ok(Predicate::UnknownFunction {fields}),
+            _ if self.tokens.get(self.at).is_none_or(|t|
+                t.0 == ')' || t.0 == 'w' && matches!(t.1.as_str(), "AND" | "OR" | "ORDER")
+            ) => {
+                let literal = lhs.location();
+                let field = if let Operand::Field(name, false) = lhs {Some(name)} else {None};
+                Ok(Predicate::Bare { field, literal })
+            }
+            Operand::Literal(t, _) if self.tokens.get(self.at).is_some_and(|v| matches!(v.0, 'n' | '.')) =>
+                Ok(Predicate::Bare { field: None, literal: Some(t.literal(false)) }),
+            _ if self.tokens.get(self.at).is_some_and(|t| t.0 == 'n') => {
+                if let Operand::Field(field, false) = &lhs {
+                    self.check_column(area, field)?;
+                }
+                Err(self.syntax_at(self.at, Issue::EmptyName))
+            }
+            _ => Err("SQL comparison expected".into()),
+        }
     }
     fn predicate(&mut self, area: &str) -> Result<Predicate, String> {
         let mut p = self.and(area)?;
@@ -1002,212 +1691,47 @@ impl Parser {
             return Err("SQL nesting limit".into());
         }
         let p = if self.kw("CONTAINS") {
-            if !self.sym('(') {
-                return Err("CONTAINS requires parentheses".into());
-            }
-            let mut name_alias = false;
-            let field=if self.sym('*'){None}else{
-                name_alias = self.tokens.get(self.at).is_some_and(|t| t.0 == 'w' && t.1 == "KODEKS_NAME");
-                let first=self.id()?;
-                if self.sym('.') {
-                    if !self.matches_area(&first, area) { return Err("CONTAINS area mismatch".into()); }
-                    name_alias = self.tokens.get(self.at).is_some_and(|t| t.0 == 'w' && t.1 == "KODEKS_NAME");
-                    if self.sym('*'){None}else{Some(self.id()?)}
-                }else{Some(first)}
-            };
-            if !self.sym(',') {
-                return Err("CONTAINS query missing".into());
-            }
-            let t = self.tokens.get(self.at).ok_or("CONTAINS text missing")?;
-            if t.0 != '\'' {
-                return Err("CONTAINS expects a string".into());
-            }
-            let text = t.1.clone();
-            self.at += 1;
-            if !self.sym(')') {
-                return Err("CONTAINS closing parenthesis missing".into());
-            }
-            if let Some(field)=field {Predicate::FieldContains{field,text,name_alias}}else{Predicate::Contains(text)}
+            self.contains(area)?
         } else if self.kw("FREETEXT") {
-            if !self.sym('(') {
-                return Err("FREETEXT requires parentheses".into());
-            }
-            let t = self.tokens.get(self.at).ok_or("FREETEXT text missing")?;
-            if t.0 != '\'' {
-                return Err("FREETEXT expects a string".into());
-            }
-            let text = t.1.clone();
-            self.at += 1;
-            if !self.sym(')') {
-                return Err("FREETEXT closing parenthesis missing".into());
-            }
-            Predicate::FreeText(text)
+            self.free_text()?
+        } else if self.kw("HYPERLINKED") {
+            self.hyperlink()?
         } else if self.kw("TRUE") || self.kw("FALSE") {
             Predicate::Boolean
         } else if self.kw("NOT") {
-            Predicate::Not(Box::new(self.atom(area)?))
-        } else if self.sym('(') {
-            let p = self.predicate(area)?;
-            if !self.sym(')') {
-                return Err("SQL closing parenthesis missing".into());
+            match self.atom(area)? {
+                Predicate::Not(inner) if !matches!(*inner, Predicate::InQuery(..)) => *inner,
+                other => Predicate::Not(Box::new(other)),
             }
-            p
-        } else if self.sym('{') {
-            let (kind, value) = self.date_literal()?;
-            let op = self.comparison_operator()?.reversed();
-            let field = self.field_name(area)?;
-            Predicate::Compare { field, op, value, kind: Some(kind) }
-        } else if self.tokens.get(self.at).is_some_and(|t| matches!(t.0, 'n' | '\'')) {
-            if let Some(condition) = self.constant_condition()? {
-                self.depth -= 1;
-                return Ok(condition);
-            }
-            let literal = self.tokens[self.at].clone();
+        } else if self.tokens.get(self.at).is_some_and(|t| t.0 == '(') && !self.grouped_operand() {
+            let start = self.at;
             self.at += 1;
-            let negated = self.kw("NOT");
-            if self.kw("LIKE") {
-                let field = self.field_name(area)?;
-                self.depth -= 1;
-                return Self::mask(field, self.is_name_alias(), &literal, negated);
-            }
-            if negated { return Err("SQL comparison expected".into()); }
-            let op = self.comparison_operator()?.reversed();
-            let field = self.field_name(area)?;
-            if self.sym('(') {
-                let p = self.function_predicate(field, area)?;
-                self.depth -= 1;
-                return Ok(p);
-            }
-            if self.is_name_alias() && literal.0 == '\'' {
-                self.depth -= 1;
-                return Self::mask(field, true, &literal, false);
-            }
-            // Normalize literal < column to column > literal before binding,
-            // retaining the same index and value-type checks in both orders.
-            Self::scalar_comparison(field, op, &literal)?
+            let p = self.predicate(area)?;
+            if !self.sym(')') { return Err(self.syntax_at(start, Issue::CloseParen)); }
+            p
         } else {
-            let field = self.field_name(area)?;
-            let name_alias = self.is_name_alias();
-            if self.sym('(') {
-                let p = self.function_predicate(field, area)?;
-                self.depth -= 1;
-                return Ok(p);
-            }
-            if self.kw("IS") {
-                let negated = self.kw("NOT");
-                if !self.kw("NULL") {
-                    return Err("SQL IS requires NULL or NOT NULL".into());
-                }
-                self.depth -= 1;
-                return Ok(Predicate::IsNull { field, name_alias, negated });
-            }
-            let negated = self.kw("NOT");
-            if self.kw("IN") {
-                if !self.sym('(') {
-                    return Err("SQL IN requires a literal list".into());
-                }
-                if self
-                    .tokens
-                    .get(self.at)
-                    .is_some_and(|t| t.0 == 'w' && t.1.eq_ignore_ascii_case("SELECT"))
-                {
-                    let query = self.select()?;
-                    if query.projection.0.len() > 1 {
-                        return Err(super::host::api_error(609, "Index out of range"));
-                    }
-                    if !matches!(
-                        query.projection.0.as_slice(),
-                        [Column::Oid] | [Column::Field(_)]
-                    ) {
-                        return Err("SQL IN subquery requires a single OID/link column".into());
-                    }
-                    if !self.sym(')') {
-                        return Err("SQL IN subquery closing parenthesis missing".into());
-                    }
-                    self.depth -= 1;
-                    let p = Predicate::InQuery(field, Box::new(query));
-                    return Ok(if negated {
-                        Predicate::Not(Box::new(p))
-                    } else {
-                        p
-                    });
-                }
-                let mut values = Vec::new();
-                loop {
-                    if values.len() >= 10000 {
-                        return Err("SQL IN value limit".into());
-                    }
-                    let t = self.tokens.get(self.at).ok_or("SQL literal missing")?;
-                    self.at += 1;
-                    values.push(Self::literal_value(field.clone(), t)?);
-                    if !self.sym(',') {
-                        break;
-                    }
-                }
-                if !self.sym(')') {
-                    return Err("SQL IN closing parenthesis missing".into());
-                }
-                // Build a balanced tree so a bounded IN list cannot exhaust stack depth.
-                fn combine(mut p: Vec<Predicate>) -> Predicate {
-                    if p.len() == 1 {
-                        return p.pop().unwrap();
-                    }
-                    let right = p.split_off(p.len() / 2);
-                    Predicate::Or(Box::new(combine(p)), Box::new(combine(right)))
-                }
-                self.depth -= 1;
-                let p = combine(values);
-                return Ok(if negated {
-                    Predicate::Not(Box::new(p))
-                } else {
-                    p
-                });
-            }
-            if self.kw("BETWEEN") {
-                let lower = self.comparison_literal(field.clone(), Comparison::Ge, area)?;
-                if !self.kw("AND") {
-                    return Err("SQL BETWEEN requires AND".into());
-                }
-                let upper = self.comparison_literal(field, Comparison::Le, area)?;
-                self.depth -= 1;
-                return Ok(Predicate::Between(Box::new(lower), Box::new(upper), negated));
-            }
-            if self.kw("LIKE") {
-                let token = self.tokens.get(self.at).ok_or("SQL literal missing")?;
-                self.at += 1;
-                Self::mask(field, name_alias, token, negated)?
-            } else {
-                if negated { return Err("SQL comparison expected".into()); }
-                let op = self.comparison_operator()?;
-                if name_alias && self.tokens.get(self.at).is_some_and(|t| t.0 == '\'') {
-                    self.at += 1;
-                    self.depth -= 1;
-                    return Self::mask(field, true, &self.tokens[self.at - 1], false);
-                }
-                self.comparison_literal(field, op, area)?
-            }
+            self.relation(area)?
         };
         self.depth -= 1;
         Ok(p)
     }
-    fn literal_value(field: String, t: &Token) -> Result<Predicate, String> {
-        Ok(if t.0 == 'n' {
+    fn literal_value(field: String, t: &Token, name_alias: bool, folded: Option<SqlNumber>) -> Result<Predicate, String> {
+        Ok(if t.0 == 'n' && field == "OID" {
             Predicate::Link {
                 field,
                 // DB4 link fields also use signed DWORD sentinels, notably -1
                 // for an unassigned basis in the native maintenance queries.
-                oid: {
-                    let n: i64 = t.1.parse().map_err(|_| "SQL link integer invalid")?;
-                    if !(i32::MIN as i64..=u32::MAX as i64).contains(&n) {
-                        return Err("SQL link integer outside DWORD range".into());
-                    }
-                    n as u32
-                },
+                oid: t.integer()?,
+            }
+        } else if t.0 == 'n' {
+            Predicate::Compare {
+                field, op: Comparison::Eq, value: t.1.clone(), literal: t.literal(name_alias), folded: folded.map(Box::new),
             }
         } else if t.0 == '\'' {
             Predicate::Text {
                 field,
                 value: t.1.clone(),
+                literal: t.literal(name_alias),
                 like: false,
                 negated: false,
             }
@@ -1215,7 +1739,7 @@ impl Parser {
             return Err("SQL predicate requires a string literal or link OID".into());
         })
     }
-    fn date_literal(&mut self) -> Result<(u16, String), String> {
+    fn date_literal(&mut self) -> Result<(Literal, String), String> {
         let kind = if self.kw("d") {
             1
         } else if self.kw("ts") {
@@ -1228,32 +1752,24 @@ impl Parser {
             return Err("SQL date must be quoted".into());
         }
         let value = canonical_date(&t.1, kind)?;
+        let mut literal = t.literal(false);
+        literal.kind = if kind == 1 { LiteralType::Date } else { LiteralType::Timestamp };
         self.at += 1;
         if !self.sym('}') {
             return Err("SQL date escape closing brace missing".into());
         }
-        Ok((kind, value))
+        Ok((literal, value))
     }
-    fn comparison_literal(&mut self, field: String, op: Comparison, area: &str) -> Result<Predicate, String> {
-        if self.sym('{') {
-            let (kind, value) = self.date_literal()?;
-            return Ok(Predicate::Compare { field, op, value, kind: Some(kind) });
+    fn scalar_comparison(
+        field: String, op: Comparison, t: &Token, name_alias: bool, folded: Option<SqlNumber>,
+    ) -> Result<Predicate, String> {
+        if field == "OID" && t.0 == 'n' && !crate::settings::kodweb_sql()
+            && t.1.parse::<u32>().is_err()
+        {
+            return t.exact_oid(op);
         }
-        if self.tokens.get(self.at).is_some_and(|t| t.0 == 'w')
-            && self.tokens.get(self.at + 1).is_some_and(|t| t.0 == '(') {
-            let name = self.id()?;
-            self.sym('(');
-            let mut p = self.function_predicate(name, area)?;
-            if let Predicate::UnknownFunction {fields, ..} = &mut p { fields.push(field); }
-            return Ok(p);
-        }
-        let t = self.tokens.get(self.at).ok_or("SQL comparison literal missing")?;
-        self.at += 1;
-        Self::scalar_comparison(field, op, t)
-    }
-    fn scalar_comparison(field: String, op: Comparison, t: &Token) -> Result<Predicate, String> {
         if matches!(op, Comparison::Eq | Comparison::Ne) {
-            let p = Self::literal_value(field, t)?;
+            let p = Self::literal_value(field, t, name_alias, folded)?;
             return Ok(if op == Comparison::Ne {
                 Predicate::Not(Box::new(p))
             } else {
@@ -1263,12 +1779,13 @@ impl Parser {
         if !matches!(t.0, '\'' | 'n') {
             return Err("SQL comparison literal expected".into());
         }
-        let value = t.1.clone();
+        let value = if t.0 == 'n' && field == "OID" { t.integer()?.to_string() } else { t.1.clone() };
         Ok(Predicate::Compare {
             field,
             op,
             value,
-            kind: None,
+            literal: t.literal(name_alias),
+            folded: folded.map(Box::new),
         })
     }
 }
@@ -1276,235 +1793,334 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
     if sql.len() > 16384 {
         return Err("SQL statement limit".into());
     }
-    let mut chars = sql.chars().peekable();
+    let compatible = crate::settings::kodweb_sql();
+    let mut chars = sql.char_indices().peekable();
     let mut tokens: Vec<Token> = Vec::new();
     let mut parentheses = 0usize;
-    while let Some(c) = chars.next() {
+    while let Some((at,c)) = chars.next() {
         if c.is_whitespace() {
-            // Multi-character comparison operators must be contiguous.
-            // Keep this in the lexer so SELECT and WHERE agree about it.
             if tokens.last().is_some_and(|t| matches!(t.0, '<' | '>')) {
-                while chars.peek().is_some_and(|next| next.is_whitespace()) {
-                    chars.next();
-                }
-                if chars.peek().is_some_and(|next| matches!(next, '=' | '>')) {
+                while chars.next_if(|(_,c)| c.is_whitespace()).is_some() {}
+                if chars.peek().is_some_and(|(_,c)| matches!(c, '=' | '>')) {
                     return Err("SQL comparison expected".into());
                 }
             }
             continue;
         }
-        if c == '\'' || c == '"' {
+        let token = if c == '\'' || c == '"' {
             let mut s = String::new();
             loop {
                 match chars.next() {
-                    // An identifier at end of input consumes the rest of
-                    // the token, including in FROM. Its validity is checked
-                    // by the parser/binder. An unfinished string is error 609.
+                    // An unfinished identifier consumes the rest of the
+                    // statement. An unfinished string is error 609.
                     None if c == '"' => break,
                     None => return Err("unterminated SQL quote".into()),
-                    Some(v) if v == c => {
-                        if chars.peek() == Some(&c) {
-                            chars.next();
-                            s.push(c);
-                        } else {
-                            break;
-                        }
+                    Some((_,v)) if v == c => {
+                        if chars.next_if(|&(_,next)| next == c).is_none() {break;}
+                        s.push(c);
                     }
-                    Some(v) => s.push(v),
+                    Some((_,v)) => s.push(v),
                 }
             }
-            tokens.push(Token(c, s));
-        } else if c.is_alphabetic() || c == '_' {
-            let mut s = c.to_string();
-            while chars
-                .peek()
-                .is_some_and(|v| v.is_alphanumeric() || *v == '_')
-            {
-                s.push(chars.next().unwrap());
-            }
-            tokens.push(Token('w', s));
-        } else if c.is_ascii_digit() || c == '-' && chars.peek().is_some_and(char::is_ascii_digit) {
-            let mut s = c.to_string();
-            while chars.peek().is_some_and(|v| v.is_ascii_digit()) {
-                s.push(chars.next().unwrap());
-            }
-            tokens.push(Token('n', s));
-        } else if "*.=;(),<>{}+-/?".contains(c) {
-            // Alternative comparison spellings require adjacent characters.
-            // Keep spaced '= >' invalid, as in the native lexer.
-            if c == '=' && chars.peek().is_some_and(|c| matches!(c, '<' | '>')) {
-                let direction = chars.next().unwrap();
-                tokens.push(Token(direction, direction.to_string()));
-                tokens.push(Token('=', "=".into()));
-                if tokens.len() > 4096 { return Err("SQL token limit".into()); }
-                continue;
-            }
-            if c == '(' {
-                parentheses += 1;
-            } else if c == ')' {
-                // K5 stops at an unmatched closing parenthesis. Its suffix is
-                // not another condition, including any trailing ORDER BY.
-                // Both SELECT parsers still validate the complete prefix;
-                // quoted text and balanced lists/subqueries are unaffected.
-                if parentheses == 0 {
+            Token::at(c,s,at,chars.peek().map_or(sql.len(),|p|p.0))
+        } else if c.is_alphabetic() || c == '_' || c == '@' {
+            // The lexer treats a sign following a non-initial E/e as part
+            // of the same word, even inside an unquoted identifier.
+            let mut exponent = false;
+            while let Some(&(_, ch)) = chars.peek() {
+                if !ch.is_alphanumeric() && !matches!(ch, '_' | '@' | '!')
+                    && !(exponent && matches!(ch, '+' | '-'))
+                {
                     break;
                 }
-                parentheses -= 1;
+                exponent = matches!(ch, 'e' | 'E');
+                chars.next();
             }
-            tokens.push(Token(c, c.to_string()));
+            let end = chars.peek().map_or(sql.len(),|p|p.0);
+            Token::at('w',sql[at..end].into(),at,end)
+        } else if c.is_ascii_digit() || c == '-'
+            && chars.peek().is_some_and(|(_, d)| d.is_ascii_digit() || *d == '.')
+            && (compatible || tokens.last().is_none_or(|t| !matches!(t.0, 'n' | ')' | '"')))
+        {
+            // Native signed tokens stop at a point. In exact mode keep a
+            // signed fraction intact, and distinguish the binary minus
+            // following a numeric operand even without surrounding spaces.
+            let mut point = c != '-' || !compatible;
+            let mut exponent_sign = false;
+            let mut invalid = false;
+            while let Some(&(_,v)) = chars.peek() {
+                match v {
+                    '.' if !point => break,
+                    '+' | '-' if !exponent_sign => break,
+                    'e' | 'E' | '.' | '+' | '-' => point = false,
+                    '0'..='9' => {}
+                    v if v.is_whitespace() || "\"%&'()*,/;<=>?|{}".contains(v) => break,
+                    _ => invalid = true,
+                }
+                exponent_sign = matches!(v,'e'|'E');
+                chars.next();
+            }
+            let end = chars.peek().map_or(sql.len(),|p|p.0);
+            if invalid {
+                return Err(super::sql_errors::syntax(sql,at..end,Issue::InvalidDigit));
+            }
+            Token::at('n',sql[at..end].into(),at,end)
         } else {
-            return Err(format!("unsupported SQL character {c:?}"));
-        }
-        if tokens.len() > 4096 {
-            return Err("SQL token limit".into());
-        }
+            // Alternative comparison spellings require adjacent characters.
+            if c == '=' && chars.peek().is_some_and(|(_,v)| matches!(v, '<' | '>')) {
+                let (_,direction) = chars.next().unwrap();
+                tokens.push(Token::at(direction,direction.to_string(),at,at+1));
+                Token::at('=',"=".into(),at+1,at+2)
+            } else {
+                if c == '(' {
+                    parentheses += 1;
+                } else if c == ')' {
+                    // An unmatched closing parenthesis ends a complete
+                    // query, but still diagnoses an incomplete projection.
+                    if parentheses == 0 {
+                        if tokens.iter().any(|t| t.0=='w' && t.1=="FROM") {break;}
+                    } else {parentheses -= 1;}
+                }
+                if !"*.=;(),<>{}+-/?%&|#".contains(c) {
+                    return Err(format!("unsupported SQL character {c:?}"));
+                }
+                Token::at(c,c.to_string(),at,at+c.len_utf8())
+            }
+        };
+        tokens.push(token);
+        if tokens.len() > 4096 {return Err("SQL token limit".into());}
     }
     Ok(tokens)
 }
 pub fn parse(sql: &str) -> Result<Select, String> {
-    parse_tokens(tokenize(sql)?)
+    parse_tokens(tokenize(sql)?, sql, None)
 }
 
-pub(super) fn parse_tokens(tokens: Vec<Token>) -> Result<Select, String> {
-    let mut p = Parser {
-        tokens,
-        at: 0,
-        depth: 0,
-        table_alias: None,
-    };
+pub(super) fn parse_tokens(
+    tokens: Vec<Token>, sql: &str, schema: Option<&crate::db::schema::Schema>,
+) -> Result<Select, String> {
+    let mut p = Parser::new(sql, tokens);
+    p.schema = schema;
     let query = p.select()?;
-    p.sym(';');
-    if p.at != p.tokens.len() {
-        return Err(format!(
-            "unsupported SQL suffix at {:?}; nothing executed",
-            p.tokens.get(p.at).map(|t| &t.1)
-        ));
-    }
+    p.finish()?;
     Ok(query)
 }
 
+/// The tokens still point into the caller's SQL, even after a join has
+/// separated the local predicates and stripped outer table qualifiers.
+pub(super) fn local_predicate(sql: &str, tokens: Vec<Token>, area: &str) -> Result<Predicate, String> {
+    let mut p = Parser::new(sql, tokens);
+    let predicate = p.predicate(area)?;
+    p.finish()?;
+    Ok(predicate)
+}
 
+pub(super) fn join_order(
+    sql: &str, tokens: &[Token], mut bind: impl FnMut(OrderItem) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut p = Parser::new(sql, tokens.to_vec());
+    p.ordering(|_, item| bind(item))?;
+    p.finish()
+}
 
+impl<'a> Parser<'a> {
+    fn new(source: &'a str, tokens: Vec<Token>) -> Self {
+        Self { source, schema: None, tokens, at: 0, depth: 0, table_alias: None }
+    }
 
-impl Parser {
+    fn finish(&self) -> Result<(), String> {
+        let Some(token) = self.tokens.get(self.at) else { return Ok(()); };
+        if !matches!(token.1.to_ascii_uppercase().as_str(),
+                "GROUP" | "HAVING" | "LIMIT" | "OFFSET" | "UNION" | "INTERSECT" |
+                "EXCEPT" | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "FETCH" |
+                "FOR" | "WINDOW") {
+            return Err(self.syntax_at(self.at, Issue::EmptyName));
+        }
+        Err(format!("unsupported SQL suffix at {:?}; nothing executed", Some(&token.1)))
+    }
+
+    // Grouping a bare result column does not turn it into a scalar
+    // expression. The distinction matters for native types, repeated
+    // fields, result labels and getters by name. Only remove parentheses
+    // which enclose the entire column, never a subexpression of it.
+    fn projected_column(&mut self, qualifiers: &mut Vec<usize>) -> Result<Column, String> {
+        let start = self.at;
+        let saved = qualifiers.len();
+        while self.sym('(') {
+            if self.depth + self.at - start > 32 {
+                return Err("SQL nesting limit".into());
+            }
+        }
+        let groups = self.at - start;
+        if groups == 0 {
+            return self.column(qualifiers);
+        }
+        if !self.is_expression() && self.tokens.get(self.at).is_some_and(|t| {
+            t.is_identifier() || (t.0 == 'w' && matches!(t.1.as_str(),
+                "OID" | "OBJECT" | "KODEKS_NAME" | "FREETEXT_RANK" | "ANNOTATION"))
+        }) {
+            if let Ok(column) = self.column(qualifiers) {
+                if (0..groups).all(|_| self.sym(')'))
+                    && self.tokens.get(self.at).is_none_or(|t| t.0 == ','
+                        || t.0 == 'w' && matches!(t.1.as_str(), "AS" | "FROM"))
+                {
+                    return Ok(column);
+                }
+            }
+        }
+        self.at = start;
+        qualifiers.truncate(saved);
+        Ok(Column::Expression(self.expression(qualifiers)?))
+    }
+
+    fn column(&mut self, qualifiers: &mut Vec<usize>) -> Result<Column, String> {
+        let p = self;
+        Ok(if p.is_expression() {
+            Column::Expression(p.expression(qualifiers)?)
+        } else if p.kw("ANNOTATION") {
+            if !p.sym('(') {
+                return Err("SQL ANNOTATION requires parentheses".into());
+            }
+            if !p.kw("OBJECT") {
+                p.id()?;
+                if !p.sym('.') || !p.kw("OBJECT") {
+                    return Err("SQL ANNOTATION requires OBJECT".into());
+                }
+                qualifiers.push(p.at - 3);
+            }
+            if !p.sym(')') {
+                return Err("SQL ANNOTATION closing parenthesis expected".into());
+            }
+            Column::Annotation
+        } else if p.kw("OBJECT") {
+            Column::Object
+        } else if p.kw("OID") {
+            Column::Oid
+        } else if p.kw("KODEKS_NAME") {
+            Column::Name
+        } else if p.kw("FREETEXT_RANK") {
+            Column::FreeTextRank
+        } else {
+            let name = p.id()?;
+            if p.sym('.') {
+                qualifiers.push(p.at - 2);
+                if p.kw("OID") {
+                    Column::Oid
+                } else if p.kw("OBJECT") {
+                    Column::Object
+                } else {
+                    Column::Field(p.projection_field()?)
+                }
+            } else {
+                Column::Field(name)
+            }
+        })
+    }
+
     fn select(&mut self) -> Result<Select, String> {
         let p = self;
         if !p.kw("SELECT") {
-            if p.tokens.get(p.at).is_some_and(|t| t.0 == 'w' && t.1.eq_ignore_ascii_case("SELECT")) {
-                return Err("SQL SELECT expected".into());
-            }
-            return Err("SQL supports SELECT only".into());
+            return Err(p.syntax_at(p.at, Issue::Statement));
         }
         let distinct = !p.kw("ALL") && p.kw("DISTINCT");
         let mut projection = Projection::new(Vec::new());
+        // Keep the original tokens until FROM and its alias are known.
         let mut qualifiers = Vec::new();
         if p.sym('*') {
+            // A leading star selects the schema. The remaining projection
+            // tokens up to FROM are not parsed as separate columns.
+            while p.at < p.tokens.len() && !p.tokens.get(p.at).is_some_and(|t|t.0=='w' && t.1=="FROM") {
+                p.at+=1;
+            }
             projection.0.push(Column::All);
         } else { loop {
             if projection.0.len() >= MAX_COLUMNS {
                 return Err("SQL column limit".into());
             }
-            projection.0.push(if p.is_expression() {
-                Column::Expression(p.expression(&mut qualifiers)?)
-            } else if p.kw("ANNOTATION") {
-                if !p.sym('(') {
-                    return Err("SQL ANNOTATION requires parentheses".into());
+            if let Some(t)=p.tokens.get(p.at) {
+                if t.0 == 'w' && t.1 == "SELECT" {
+                    let start = t.span().start;
+                    return Err(super::sql_errors::syntax(p.source, start..start, Issue::MissingFrom));
                 }
-                if !p.kw("OBJECT") {
-                    let qualifier = p.id()?;
-                    if !p.sym('.') || !p.kw("OBJECT") {
-                        return Err("SQL ANNOTATION requires OBJECT".into());
-                    }
-                    qualifiers.push(qualifier);
+                if t.0 == 'w' && t.1 == "FROM"
+                    && p.tokens.get(p.at + 1).is_some_and(|next| next.0 == 'w' && next.1 == "FROM")
+                {
+                    return Err(p.syntax_at(p.at + 1, Issue::MissingTable));
                 }
-                if !p.sym(')') {
-                    return Err("SQL ANNOTATION closing parenthesis expected".into());
+                if t.0=='"' && t.1.is_empty(){return Err(p.syntax_at(p.at, Issue::EmptyName));}
+                if !matches!(t.0,'w'|'"'|'\''|'n'|'?'|'(') ||
+                    t.0=='w' && matches!(t.1.as_str(), "FROM"|"AS"|"WHERE"|"ORDER"|"NULL"|"IN"|"IS"|"AND"|"OR"|"BETWEEN"|"LIKE") {
+                    return Err(p.operand_expected(p.at));
                 }
-                Column::Annotation
-            } else if p.kw("OBJECT") {
-                Column::Object
-            } else if p.kw("OID") {
-                Column::Oid
-            } else if p.kw("KODEKS_NAME") {
-                Column::Name
-            } else if p.kw("FREETEXT_RANK") {
-                Column::FreeTextRank
             } else {
-                let name = p.id()?;
-                if p.sym('.') {
-                    qualifiers.push(name);
-                    if p.kw("OID") {
-                        Column::Oid
-                    } else if p.kw("OBJECT") {
-                        Column::Object
-                    } else {
-                        Column::Field(p.id()?)
+                return Err(p.syntax_at(p.at, Issue::MissingFrom));
+            }
+            projection.0.push(p.projected_column(&mut qualifiers)?);
+            match p.alias(true) {
+                Ok(Some(label)) => projection.set_label(projection.0.len() - 1, label),
+                Ok(None) => {}
+                Err(error) => {
+                    // FROM is read before the projection in the native parser.
+                    // Prefer the unresolved field to a bad label on that field.
+                    if let (Some(schema), Some(Column::Field(name))) =
+                        (p.schema, projection.0.last())
+                    {
+                        let table = p.tokens[p.at..].windows(2)
+                            .take_while(|w| w[0].0 != ')')
+                            .find(|w| w[0].0 == 'w' && w[0].1 == "FROM");
+                        if let Some(area) = table.and_then(|w| schema.area(&w[1].1)) {
+                            super::sql_errors::field(area, name, p.source)?;
+                        }
                     }
-                } else {
-                    Column::Field(name)
+                    return Err(error);
                 }
-            });
-            if let Some(label) = p.alias()? {
-                projection.set_label(projection.0.len() - 1, label);
             }
             if !p.sym(',') {
                 break;
             }
         } }
         if !p.kw("FROM") {
-            return Err("SQL FROM missing".into());
+            if !p.tokens[p.at..].iter().any(|t| t.0 == 'w' && t.1=="FROM") {
+                return Err(p.syntax_at(p.tokens.len(), Issue::MissingFrom));
+            }
+            return Err(p.syntax_at(p.at, Issue::InvalidList));
+        }
+        if p.tokens.get(p.at).is_none_or(|t| t.0=='w' && matches!(t.1.as_str(), "FROM"|"WHERE"|"ORDER")) {
+            return Err(p.syntax_at(p.at, Issue::MissingTable));
         }
         let area = p.id()?;
         // A table alias supplements the actual name. A nested SELECT gets
         // its own qualifier and restores the outer scope when it finishes.
-        let table_alias = p.alias()?;
+        let table_alias = p.alias(false)?;
         let outer_alias = std::mem::replace(&mut p.table_alias, table_alias);
-        if qualifiers.iter().any(|q| !p.matches_area(q, &area)) {
-            return Err("SQL qualifier does not match FROM".into());
+        for index in qualifiers {
+            let name = &p.tokens[index].1;
+            let column = &p.tokens[index + 2];
+            if column.0 == 'w' && matches!(column.1.as_str(), "KODEKS_NAME" | "FREETEXT_RANK") {
+                return Err(super::sql_errors::unknown_qualifier(p.source, ".", None));
+            }
+            if !p.matches_area(name, &area) {
+                let field = (column.0 == '"' || !matches!(column.1.as_str(), "OID" | "OBJECT"))
+                    .then_some(column.1.as_str());
+                return Err(super::sql_errors::unknown_qualifier(p.source, name, field));
+            }
         }
         let predicate = if p.kw("WHERE") {
+            if p.at >= p.tokens.len() { return Err(p.operand_expected(p.at)); }
             p.predicate(&area)?
         } else {
             Predicate::All
         };
         let mut order = Vec::new();
         let mut order_kinds = Vec::new();
-        if p.kw("ORDER") {
-            if !p.kw("BY") {
-                return Err("SQL ORDER requires BY".into());
+        p.ordering(|p, item| {
+            if item.qualifier.as_ref().is_some_and(|name| !p.matches_area(name, &area)) {
+                return Err(super::host::api_error(102, ""));
             }
-            loop {
-                if order.len() >= 16 {
-                    return Err("SQL ordering limit".into());
-                }
-                let token = p.tokens.get(p.at).ok_or("SQL identifier missing")?;
-                let numeric = token.0 == 'n';
-                let mut kind = if numeric { OrderKind::Number }
-                    else if token.0 == 'w' && token.1 == "KODEKS_NAME" { OrderKind::Name }
-                    else if token.0 == 'w' && token.1 == "FREETEXT_RANK" { OrderKind::Rank }
-                    else { OrderKind::Field };
-                let mut field = if numeric { let name = token.1.clone(); p.at += 1; name } else { p.id()? };
-                if p.sym('.') {
-                    if !p.matches_area(&field, &area) {
-                        return Err("SQL qualifier does not match FROM".into());
-                    }
-                    field = p.id()?;
-                    kind = OrderKind::Field;
-                }
-                // K-SQL orders relevance by best match first. An explicit
-                // ASC preserves that order. DESC reverses it.
-                let reverse = p.kw("DESC");
-                if !reverse {
-                    p.kw("ASC");
-                }
-                let descending = if kind == OrderKind::Rank { !reverse } else { reverse };
-                order.push((field, descending));
-                order_kinds.push(kind);
-                if !p.sym(',') {
-                    break;
-                }
-            }
-        }
+            order.push((item.field, item.descending));
+            order_kinds.push(item.kind);
+            Ok(())
+        })?;
 
         p.table_alias = outer_alias;
         Ok(Select {

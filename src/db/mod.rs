@@ -587,7 +587,7 @@ impl Db4Engine {
             Predicate::Set {
                 attribute: None,
                 ids,
-            } => Ok(ids.as_ref().clone()),
+            } => self.with_reader(v, |tree| tree.area_subset(area.id, ids)),
             Predicate::Set {
                 attribute: Some(attribute),
                 ids,
@@ -704,7 +704,7 @@ impl Db4Engine {
                     crate::ks::sql::numeric_cmp(&decode(key), value).is_some_and(|c| op.accepts(c))
                 })
             }),
-            Predicate::Compare { .. } => {
+            Predicate::Compare { .. } | Predicate::Number { .. } => {
                 let mut out = Vec::new();
                 for oid in self.predicate_candidates(v, area, &Predicate::All)? {
                     if let Some(record) = self.read_oid(oid, &self.volumes[v].name)? {
@@ -726,16 +726,7 @@ impl Db4Engine {
                 }
                 Ok(out)
             }
-            Predicate::Oid(oid) => Ok(
-                if self
-                    .read_oid(*oid, &self.volumes[v].name)?
-                    .is_some_and(|r| r.area == area.id)
-                {
-                    vec![*oid]
-                } else {
-                    vec![]
-                },
-            ),
+            Predicate::Oid(oid) => self.with_reader(v, |tree| tree.area_subset(area.id, &[*oid])),
             Predicate::IsNull {
                 attribute,
                 kind,

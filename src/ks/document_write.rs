@@ -332,7 +332,7 @@ fn scalar(kind: u16, value: &Value, timestamp: &mut Option<crate::ks::date::Date
             }
         }
         13 => Data::Decimal(match value {
-            Value::Decimal(d) => d.to_native(),
+            Value::Decimal(d) => d.field_bytes().map_err(|_| Fault::api(102, ""))?,
             _ => super::decimal::Decimal::parse(&value.text())?.to_native(),
         }),
         1 | 12 => {

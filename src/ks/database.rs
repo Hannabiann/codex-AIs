@@ -258,7 +258,24 @@ pub trait DatabaseHost {
         Err("document volume requires mounted database context".into())
     }
     fn attribute(&self, scope: u32, oid: u32, name: &str) -> Result<u16, String>;
+    /// Joined areas sort their local row positions with the same DB4 keys
+    /// as a standalone SELECT, including multiple values of the leading key.
+    fn ordered_rows(
+        &self,
+        scope: u32,
+        area: &crate::db::schema::Area,
+        order: &[(Option<u16>, bool)],
+        records: Vec<(u32, Record)>,
+    ) -> Result<Vec<u32>, String>;
     fn query(&self, scope: u32, sql: &str) -> Result<Vec<u32>, String>;
+    /// Keep the cursor-open state with the row identities. A scalar
+    /// semijoin can have two nonempty inputs and no matching pairs.
+    fn query_plan(
+        &self, scope: u32, query: &super::sql::Select,
+    ) -> Result<super::host::QueryData, String>;
+    fn has_area_row(&self, scope: u32, _area: u16, sql: &str) -> Result<bool, String> {
+        Ok(!self.query(scope, sql)?.is_empty())
+    }
     fn fulltext_result(
         &self,
         _scope: u32,
@@ -431,24 +448,26 @@ pub trait DatabaseHost {
                 sql.chars().take(2048).collect::<String>()
             );
         }
-        if let Some(join) = super::sql_join::parse(sql)? {
-            return join.execute(self, scope);
-        }
-        let q = super::sql::parse(sql)?;
-        if !q.projection.has_fields() {
-            return Ok(super::host::QueryData {
-                area: self.shared_schema(scope)?.area(&q.area).map(|area| area.id),
-                oids: self.query(scope, sql)?,
-                cells: vec![],
-                fulltext: self.fulltext_result(scope, sql)?,
-            });
-        }
+        let q = match super::sql::parse(sql) {
+            Ok(q) => q,
+            Err(error) => {
+                let schema = self.shared_schema(scope)?;
+                let join = super::sql_join::parse(sql, Some(&schema))?.ok_or(error)?;
+                return join.execute(self, scope, sql);
+            }
+        };
+        let mut data = self.query_plan(scope, &q)?;
+        data.fulltext = self.fulltext_result(scope, sql)?;
         let schema = self.shared_schema(scope)?;
         let area = schema
             .area(&q.area)
             .ok_or_else(|| format!("SQL area {} absent from DataBase({scope})", q.area))?;
+        data.area = Some(area.id);
+        if !q.projection.has_fields() {
+            return Ok(data);
+        }
         let fields = q.fields(area)?;
-        let oids = self.query(scope, sql)?;
+        let oids = &data.oids;
         if std::env::var_os("KODEKS_TRACE").is_some_and(|s| s == "1") {
             eprintln!(
                 "KS SQL DataBase({scope}): area={}, rows={}, columns={}",
@@ -458,12 +477,7 @@ pub trait DatabaseHost {
             );
         }
         if cursor {
-            return Ok(super::host::QueryData {
-                area: Some(area.id),
-                oids,
-                cells: Vec::new(),
-                fulltext: self.fulltext_result(scope, sql)?,
-            });
+            return Ok(data);
         }
         if oids.len() > super::sql::MAX_SQL_ROWS {
             return Err("SQL row limit".into());
@@ -473,16 +487,12 @@ pub trait DatabaseHost {
         cells
             .try_reserve(oids.len())
             .map_err(|e| format!("SQL result allocation: {e}"))?;
-        for oid in &oids {
+        for oid in oids {
             crate::execution::check()?;
             let row = self.project_row(scope, *oid, area.id, &fields)?;
             cells.push(row);
         }
-        Ok(super::host::QueryData {
-            area: Some(area.id),
-            oids,
-            cells,
-            fulltext: self.fulltext_result(scope, sql)?,
-        })
+        data.cells = cells;
+        Ok(data)
     }
 }

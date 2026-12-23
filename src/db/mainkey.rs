@@ -2,6 +2,8 @@
 
 #[path = "area_index.rs"]
 mod area_index;
+#[path = "hyperlink_index.rs"]
+mod hyperlink_index;
 #[path = "date_index.rs"]
 mod date_index;
 #[path = "name_cursor.rs"]
@@ -1088,6 +1090,64 @@ impl MainKey {
                 }
             }
         }
+    }
+    /// Return at most 'limit' live keys in ascending disjoint OID ranges.
+    /// Skip entire gaps. The caller can continue after the last key when
+    /// a newer volume shadows a candidate. No record bodies are needed.
+    pub(super) fn live_key_prefix(
+        &mut self, ranges: &[(u32, u32)], start: u32, limit: usize,
+    ) -> Result<Vec<u32>, String> {
+        struct Cursor {
+            start: u32,
+            limit: usize,
+            keys: Vec<u32>,
+            path: Vec<u32>,
+        }
+        impl Cursor {
+            fn visit(&mut self, tree: &mut MainKey, id: u32, mut rest: &[(u32, u32)]) -> Result<(), String> {
+                if self.path.len() >= 32 || self.path.contains(&id) {
+                    return Err("cycle/depth limit in MainKey range".into());
+                }
+                crate::execution::check()?;
+                let node = tree.node(id)?;
+                self.path.push(id);
+                let lo = self.start.max(rest[0].0);
+                let start = node.entries.partition_point(|e| e.oid < lo);
+                for i in start..=node.entries.len() {
+                    let key = node.entries.get(i);
+                    if node.branch {
+                        let end = match key {
+                            Some(e) if e.oid <= lo => 0,
+                            Some(e) => rest.partition_point(|&(lower, _)| lower < e.oid),
+                            None => rest.len(),
+                        };
+                        if end > 0 {
+                            self.visit(tree, node.children[i], &rest[..end])?;
+                            if self.keys.len() == self.limit { break; }
+                        }
+                    }
+                    let Some(e) = key else { break };
+                    rest = &rest[rest.partition_point(|&(_, hi)| hi < e.oid)..];
+                    let Some(&(lower, upper)) = rest.first() else { break };
+                    if e.oid >= lower && e.block != u32::MAX {
+                        self.keys.push(e.oid);
+                        if self.keys.len() == self.limit { break; }
+                    }
+                    if upper == e.oid {
+                        rest = &rest[1..];
+                        if rest.is_empty() { break; }
+                    }
+                }
+                self.path.pop();
+                Ok(())
+            }
+        }
+        let mut cursor = Cursor { start, limit, keys: Vec::new(), path: Vec::new() };
+        let ranges = &ranges[ranges.partition_point(|&(_, hi)| hi < start)..];
+        if self.root != 0 && !ranges.is_empty() && limit > 0 {
+            cursor.visit(self, self.root, ranges)?;
+        }
+        Ok(cursor.keys)
     }
     /// Batched point lookup, pruning branches by sorted requested OIDs.
     /// Includes tombstones, without decoding any document bodies.

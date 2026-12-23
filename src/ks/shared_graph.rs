@@ -27,7 +27,7 @@ enum Stored {
     Bool(bool),
     Number(Number),
     Scalar(Arc<boxed_scalar::Scalar>),
-    Decimal(decimal::Decimal),
+    Decimal(decimal::LongDouble),
     Text(Arc<super::super::shared_cell::Cell<String>>),
     Object(Id, Kind),
     Function(Id),
@@ -37,7 +37,7 @@ enum Stored {
     Xml(xml_ole::Handle),
     HashedData(hashed_data::Handle),
     FilePath(Arc<super::super::shared_cell::Cell<String>>),
-    Sql(super::super::host::Handle),
+    Sql(super::super::host::Handle, Option<(Arc<()>,Id)>),
     ScriptMutex(Arc<super::super::mutex::NamedMutex>),
     RegistryKey(Arc<registry_host::Key>),
     RegistryValue(Arc<crate::db::registry::Entry>),
@@ -70,6 +70,7 @@ impl Stored {
     fn object_id(&self)->Option<Id> {
         match self {
             Self::Object(id, _) | Self::Function(id) | Self::Document(_, _, id, _) | Self::Temporary(id, _) | Self::InputStream(id, _, _, _) | Self::ReadFile(id, ..) | Self::RichText(id, _) => Some(*id),
+            Self::Sql(_,Some((_,id))) => Some(*id),
             Self::Draft(d) | Self::WritableField(_, _, d, _) => Some(d.properties),
             _ => None,
         }
@@ -218,6 +219,7 @@ pub(super) struct Local {
     serial: u64,
     root: WeakObject,
     directory: WeakObject,
+    sql_properties: Rc<sql_properties::Results>,
     mirrors: RefCell<Mirrors>,
     // An authenticated settings form owns a private view until the DB4
     // transaction succeeds. Ordinary requests continue to use the live arena.
@@ -373,7 +375,8 @@ impl Local {
                     if !seen.insert(Rc::as_ptr(f) as usize) { return true; }
                     f.borrow().local_parts().iter().all(|p| visit(local, &Value::Object(p.clone()), seen))
                 }
-                Value::Host(h) => h.transferable(),
+                Value::Host(h) => h.transferable() && local.sql_properties.find(h)
+                    .is_none_or(|fields| visit(local, &Value::Object(fields), seen)),
                 Value::Object(object) | Value::Array(object) | Value::OleArray(object) | Value::ReadOnlyObject(object) => {
                     if let Some((owner, _)) = link(object) {
                         return Arc::ptr_eq(&owner.graph, &local.graph);
@@ -574,13 +577,14 @@ impl Local {
         if a.globals.remove(name).is_some(){a.deleted_globals.insert(name.into());}
         Ok(())
     }
-    pub(super) fn new(graph: Arc<Graph>, root: &Object, directory: &Object) -> Rc<Self> {
+    pub(super) fn new(graph: Arc<Graph>, root: &Object, directory: &Object, sql_properties: Rc<sql_properties::Results>) -> Rc<Self> {
         static LOCAL: AtomicU64 = AtomicU64::new(1);
         let local = Rc::new(Self {
             graph,
             serial: LOCAL.fetch_add(1, Ordering::Relaxed),
             root: Rc::downgrade(root),
             directory: Rc::downgrade(directory),
+            sql_properties,
             mirrors: Default::default(),
             edit: Default::default(),
         });
@@ -724,7 +728,13 @@ impl Local {
             Value::TextField(s) => Stored::TextBuffer(0, s.clone()),
             Value::TextStream(s) => Stored::TextBuffer(1, s.clone()),
             Value::RichStream(s) => Stored::TextBuffer(2, s.clone()),
-            Value::Host(v) if v.transferable() => Stored::Sql(v.clone()),
+            Value::Host(v) if v.transferable() => {
+                let fields = if let Some(owner) = v.result_owner() {
+                    let props = self.sql_properties.for_owner(&owner);
+                    Some((owner,self.export_object(&props)?))
+                } else { None };
+                Stored::Sql(v.clone(),fields)
+            }
             Value::Date(v) => {
                 self.mirrors.borrow_mut().dates.insert(
                     Arc::as_ptr(&v.shared) as usize,
@@ -865,7 +875,18 @@ impl Local {
                 let attr = parts.borrow().get("\0attr").and_then(|v|v.number().ok()).unwrap_or(0.0) as u16;
                 Value::RichField(Rc::new(RefCell::new(form_doc::RichText {attr,shared:Some(parts),report:*report,..Default::default()})))
             }
-            Stored::Sql(v) => Value::Host(v.clone()),
+            Stored::Sql(v, fields) => {
+                // A shared statement may have executed again. Its previous
+                // cursor still owns the old properties, never the new result.
+                if let Some((owner,id)) = fields {
+                    if v.result_owner().is_some_and(|current| Arc::ptr_eq(owner, &current)) {
+                        let props = self.object(*id)?;
+                        self.sql_properties.attach(owner, props.clone());
+                        self.refresh(*id, &props)?;
+                    }
+                }
+                Value::Host(v.clone())
+            }
             Stored::List(v,context) => {
                 if let Some(context)=context { self.remember_scope(context)?; }
                 Value::List(Rc::new(super::super::shared_cell::LocalCell::from_shared(v.clone())))
