@@ -923,6 +923,7 @@ impl Runtime<'_> {
         });
         self.numeric_arrays.clear();
         self.schema_fields.clear();
+        self.string_patterns = Default::default();
         #[cfg(windows)]
         self.last_log.get_mut().take();
         self.temp_commands.get_mut().clear();

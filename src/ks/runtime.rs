@@ -17,6 +17,8 @@ mod math;
 mod boxed_scalar;
 #[path = "string_methods.rs"]
 mod string_methods;
+#[path = "string_pattern.rs"]
+mod string_pattern;
 #[path = "ole_array.rs"]
 mod ole_array;
 #[path = "class.rs"]
@@ -732,6 +734,7 @@ pub struct Runtime<'a> {
     function_children: Vec<u128>,
     numeric_arrays: array_search::NumericSearchCache,
     schema_fields: schema_iteration::Cache,
+    string_patterns: string_pattern::Patterns,
     sql_properties: Rc<sql_properties::Results>,
     row_documents: document_instance::CursorDocuments,
     // Active lock owners, not an OID-wide view of uncommitted fields.
@@ -845,6 +848,7 @@ impl<'a> Runtime<'a> {
             function_children: Vec::new(),
             numeric_arrays: Default::default(),
             schema_fields: Default::default(),
+            string_patterns: Default::default(),
             sql_properties: Default::default(),
             row_documents: Default::default(),
             document_edits: Default::default(),
@@ -3387,7 +3391,7 @@ impl<'a> Runtime<'a> {
         if let Value::String(text) = &base {
             if matches!(key.as_str(), "match" | "replace" | "split" | "charAt" | "charCodeAt" | "substring"
                 | "indexOf" | "lastIndexOf" | "trim" | "toLowerCase" | "toUpperCase"
-                | "toString" | "localeCompare" | "isDigit" | "isChar") {
+                | "toString" | "localeCompare" | "isDigit" | "isChar" | "translate" | "arg") {
                 return Ok(Value::StringMethod(text.clone(), key));
             }
         }
@@ -4695,7 +4699,7 @@ impl<'a> Runtime<'a> {
                 }
                 if method == "write" {
                     use std::io::{Seek, Write};
-                    let data = stream_codec::write(self, &values, false)?;
+                    let data = stream_codec::write(self, &values, stream_codec::TextEncoding::Raw)?;
                     let _log = file.lock_log()?;
                     let mut handle = file.file.borrow_mut();
                     let output = handle.as_mut().ok_or("file closed")?;
@@ -5137,10 +5141,13 @@ impl<'a> Runtime<'a> {
                 let s = receiver.to_string();
                 let num = |i: usize, default: usize| -> Result<usize, Fault> {
                     values.get(i).map(boxed_scalar::host_integer).transpose()
+                        .map_err(|_| Fault::api(7002, ""))
                         .map(|n| n.map_or(default, |n| n as u32 as usize))
                 };
                 match name.as_str() {
                     "toString" => Ok(Value::String(s.into())),
+                    "translate" => self.string_translate(&s, &values),
+                    "arg" => self.string_arg(&s, &values),
                     "replace" => self.string_replace(&s, &values),
                     "match" => self.string_match(&s, &values),
                     "split" => self.string_split(&s, &values),
@@ -5180,9 +5187,9 @@ impl<'a> Runtime<'a> {
                         matches!(c, '/' | '\\' | '№') || (c != 'µ' && c.is_alphanumeric())))),
                     "trim" => Ok(Value::String(s.trim_matches([' ', '\t', '\r', '\n', '\u{a0}']).into())),
                     "toLowerCase" => Ok(Value::String(s.to_lowercase().into())),
-                    "toUpperCase" => Ok(Value::String(s.to_uppercase().into())),
+                    "toUpperCase" => Ok(Value::String(string_methods::uppercase(&s).into())),
                     "localeCompare" => {
-                        let other = string_methods::argument(values.first())?;
+                        let other = string_methods::string_arg_text(values.first())?;
                         Ok(Value::numeric(match comparison::cmp(&s, &other) {
                             std::cmp::Ordering::Less => -1.0,
                             std::cmp::Ordering::Equal => 0.0,
@@ -5190,19 +5197,22 @@ impl<'a> Runtime<'a> {
                         }))
                     }
                     "indexOf" | "lastIndexOf" => {
-                        let chars: Vec<_> = s.chars().collect();
-                        let needle = string_methods::argument(values.first())?;
+                        let len = s.chars().count();
+                        let needle = string_methods::string_arg_text(values.first())?;
                         let reverse = name == "lastIndexOf";
-                        let position = num(1, if reverse { chars.len() } else { 0 })?;
-                        let offset = if reverse { 0 } else { position.min(chars.len()) };
-                        let limit = if reverse { position.min(chars.len()) } else { chars.len() };
+                        let position = num(1, if reverse { len } else { 0 })?.min(len);
+                        if let Some(pat) = needle.strip_prefix('$') {
+                            return self.pattern_index(&s, pat, position, reverse);
+                        }
+                        let offset = if reverse { 0 } else { position };
+                        let limit = if reverse { position } else { len };
                         let byte_at = |n: usize| {
-                            if n == 0 { 0 } else if n == chars.len() { s.len() }
+                            if n == 0 { 0 } else if n == len { s.len() }
                             else { s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len()) }
                         };
                         let part = &s[byte_at(offset)..byte_at(limit)];
                         let at = if needle.is_empty() {
-                            if !reverse || limit == chars.len() { Some(chars.len()) } else { None }
+                            if !reverse || limit == len { Some(len) } else { None }
                         } else {
                             let found = if reverse { part.rfind(needle.as_ref()) } else { part.find(needle.as_ref()) };
                             found.map(|i| offset + part[..i].chars().count())
@@ -5271,13 +5281,9 @@ impl<'a> Runtime<'a> {
                 if method == "read" && stream_codec::is_target(&values) {
                     return self.read_serialized_stream(&stream, &values[0]);
                 }
-                let koi8 = matches!(method.as_str(), "Print" | "PrintS" | "write")
-                    && stream.borrow().virtual_text && matches!(
-                        stream.properties.borrow().get("CharSet"),
-                        Some(Value::String(label)) if label.borrow().as_str() == "koi8-r"
-                    );
                 if method == "write" {
-                    let bytes = stream_codec::write(self, &values, koi8)?;
+                    let encoding = stream_codec::TextEncoding::for_stream(&stream);
+                    let bytes = stream_codec::write(self, &values, encoding)?;
                     let mut data = stream.borrow_mut();
                     if data.closed { return Err("stream closed".into()); }
                     data.insert_text(&bytes)?;
@@ -5292,14 +5298,14 @@ impl<'a> Runtime<'a> {
                 }
                 if method=="close" && {let data=stream.borrow();data.native_memory || data.virtual_text} {return Err(Fault::api(7010,"Object doesn't have '' method"));}
                 if matches!(method.as_str(), "Print" | "PrintS") {
+                    let encoding = stream_codec::TextEncoding::for_stream(&stream);
                     let bytes=values.iter().map(|value| {
-                        let text=value.text();
-                        let text = if method == "write" { text.as_str() }
-                            else { text.split('\0').next().unwrap_or("") };
+                        let text = value.text();
+                        let text = text.split('\0').next().unwrap_or("");
                         let (bytes,_,bad)=encoding_rs::WINDOWS_1251.encode(text);
                         if bad {return Err(Fault::from("stream encoding"));}
                         let mut bytes = bytes.into_owned();
-                        if koi8 { stream_codec::to_koi8_r(&mut bytes); }
+                        encoding.apply(&mut bytes);
                         Ok(bytes)
                     }).collect::<Result<Vec<_>,Fault>>()?;
                     let mut s=stream.borrow_mut();
@@ -6478,10 +6484,11 @@ impl<'a> Runtime<'a> {
                     .unwrap_or(Value::HttpOutput)),
                 "stream.Print" | "stream.PrintS" | "stream.write" => {
                     for v in &values {
+                        let text = stream_codec::http_text(v.text());
                         if n == "stream.Print" {
-                            self.write_filtered(&v.text())?;
+                            self.write_filtered(&text)?;
                         } else {
-                            self.write(&v.text())?;
+                            self.write(&text)?;
                         }
                     }
                     Ok(Value::Null)

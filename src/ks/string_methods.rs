@@ -19,7 +19,100 @@ pub(super) fn argument(value: Option<&Value>) -> Result<Cow<'_, str>, Fault> {
     }
 }
 
+// The String API reports failed argument conversions with an empty errText.
+// The exception itself still converts to the standard KS type error message.
+pub(super) fn string_arg_text(value: Option<&Value>) -> Result<Cow<'_, str>, Fault> {
+    argument(value).map_err(|_| Fault::api(7002, ""))
+}
+
+pub(super) fn uppercase(text: &str) -> String {
+    // Micro sign has no uppercase equivalent in CP1251.
+    if text.contains('µ') {
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            if ch == 'µ' {
+                out.push(ch);
+            } else {
+                out.extend(ch.to_uppercase());
+            }
+        }
+        out
+    } else {
+        text.to_uppercase()
+    }
+}
+
+const MAX_STRING_BYTES: usize = 4 * 1024 * 1024;
+
+fn append(out: &mut String, text: &str) -> Result<(), Fault> {
+    if out.len().saturating_add(text.len()) > MAX_STRING_BYTES {
+        return Err("KS string limit".into());
+    }
+    out.push_str(text);
+    Ok(())
+}
+
+// KS recognizes the argument number as a signed decimal prefix, but consumes
+// only digits 0..8 when advancing over a positive marker. Thus %10 becomes
+// %9, while %9 becomes %89. Preserve this distinction for chained calls.
+fn argument_number(tail: &str) -> i32 {
+    let text = tail.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    let digits = text.strip_prefix('+').unwrap_or(text);
+    digits.bytes().take_while(u8::is_ascii_digit).fold(0i32, |n, d| {
+        n.saturating_mul(10).saturating_add(i32::from(d - b'0'))
+    })
+}
+
 impl Runtime<'_> {
+    pub(super) fn string_arg(&mut self, mut text: &str, args: &[Value]) -> Result<Value, Fault> {
+        let value = string_arg_text(args.first())?;
+        let mut out = String::with_capacity(text.len().min(MAX_STRING_BYTES));
+        while let Some((prefix, tail)) = text.split_once('%') {
+            self.tick()?;
+            append(&mut out, prefix)?;
+            let n = argument_number(tail);
+            if n == 0 {
+                // An unrecognized escape quotes exactly one following character.
+                let width = tail.chars().next().map_or(0, char::len_utf8);
+                append(&mut out, "%")?;
+                append(&mut out, &tail[..width])?;
+                text = &tail[width..];
+            } else {
+                if n == 1 {
+                    append(&mut out, &value)?;
+                } else {
+                    append(&mut out, "%")?;
+                    append(&mut out, &(n - 1).to_string())?;
+                }
+                text = tail.trim_start_matches(|ch| matches!(ch, '0'..='8'));
+            }
+        }
+        append(&mut out, text)?;
+        Ok(Value::String(out.into()))
+    }
+
+    pub(super) fn string_translate(&mut self, text: &str, args: &[Value]) -> Result<Value, Fault> {
+        let from = string_arg_text(args.first())?;
+        let to = string_arg_text(args.get(1))?;
+        // Use character positions so Cyrillic occupies one KS slot. The first
+        // occurrence wins, and an unmapped source position deletes the symbol.
+        let mut table = HashMap::new();
+        let mut replacements = to.chars();
+        for ch in from.chars() {
+            table.entry(ch).or_insert(replacements.next());
+        }
+        let mut out = String::with_capacity(text.len().min(MAX_STRING_BYTES));
+        for (index, ch) in text.chars().enumerate() {
+            if index % 4096 == 0 {
+                self.tick()?;
+            }
+            if let Some(next) = table.get(&ch).copied().unwrap_or(Some(ch)) {
+                append(&mut out, next.encode_utf8(&mut [0; 4]))?;
+            }
+        }
+        Ok(Value::String(out.into()))
+    }
+
     // Non-strict comparison between distinct KS objects requests a scalar
     // from each operand. A user-defined toString can run arbitrary KS. Do not
     // invoke it for identity tests, or when the other operand is undefined.
@@ -132,36 +225,18 @@ impl Runtime<'_> {
 
     pub(super) fn string_match(&mut self, text: &str, values: &[Value]) -> Result<Value, Fault> {
         if matches!(values.first(), Some(Value::Regex(_))) {
-            return Err(boxed_scalar::mismatch());
+            return Err(Fault::api(7002, ""));
         }
-        // Missing/null patterns become an empty string, which the native
-        // matcher rejects with its regular-expression error. Extra arguments
-        // have already been evaluated and do not change the operation.
-        let pattern = argument(values.first())?;
-        if pattern.is_empty() {
-            return Err(Fault::api(781, "Empty match regular expression"));
-        }
-        if pattern.len() > 16384 {
-            return Err("regex pattern limit".into());
-        }
-        let re = regex::RegexBuilder::new(&legacy_regex_pattern(&pattern))
-            .size_limit(1024 * 1024)
-            .dfa_size_limit(1024 * 1024)
-            .build()
-            .map_err(|e| Fault::api(781, format!("Invalid match regular expression: {e}")))?;
-        let Some(captures) = re.captures(text) else {
+        let pattern = string_arg_text(values.first())?;
+        let Some(groups) = self.with_string_pattern(&pattern, |_, re| re.groups(text))? else {
             return Ok(Value::Null);
         };
-        // KS returns captured groups only, without the whole match. An absent
-        // optional capture is an empty string (used by mp_CFsPath).
-        let count = captures.len().saturating_sub(1);
+        // Only capturing groups are returned. An unmatched group is "".
+        let count = groups.len();
         let mut map = HashMap::with_capacity(count + 1);
-        for i in 0..count {
+        for (i, span) in groups.into_iter().enumerate() {
             self.tick()?;
-            map.insert(
-                i.to_string(),
-                Value::String(captures.get(i + 1).map_or("", |m| m.as_str()).into()),
-            );
+            map.insert(i.to_string(), Value::String(text[span.start..span.end].into()));
         }
         map.insert("length".into(), Value::numeric(count as f64));
         Ok(Value::Array(Rc::new(RefCell::new(map))))
@@ -170,8 +245,8 @@ impl Runtime<'_> {
     pub(super) fn string_replace(&mut self, text: &str, values: &[Value]) -> Result<Value, Fault> {
         // Native dispatch converts the first two arguments and ignores the rest.
         // The caller has already evaluated every argument, including side effects.
-        let needle = argument(values.first())?;
-        let replacement = argument(values.get(1))?;
+        let needle = string_arg_text(values.first())?;
+        let replacement = string_arg_text(values.get(1))?;
         if needle.is_empty() {
             // Native replace does not advance for an empty pattern. Retain the
             // explicit failure instead of reproducing that nonterminating loop.
@@ -206,12 +281,12 @@ impl Runtime<'_> {
         // for an empty receiver; ordinary objects must throw KS7002 in that case.
         let separator = match values.first() {
             Some(Value::Regex(_)) => None,
-            value => Some(argument(value)?),
+            value => Some(string_arg_text(value)?),
         };
         let mut map = HashMap::new();
         let mut count = 0;
-        let mut add = |part: &str| -> Result<(), Fault> {
-            self.tick()?;
+        let mut add = |rt: &mut Self, part: &str| -> Result<(), Fault> {
+            rt.tick()?;
             if count >= u32::MAX as usize {
                 return Err("KS split array limit".into());
             }
@@ -222,35 +297,24 @@ impl Runtime<'_> {
         if !text.is_empty() {
             if let Some(Value::Regex(re)) = values.first() {
                 for part in re.inner.split(text) {
-                    add(part)?;
+                    add(self, part)?;
                 }
             } else if let Some(sep) = separator.as_deref().filter(|_| !values.is_empty()) {
-                if let Some(pattern) = sep.strip_prefix('$').filter(|s| !s.is_empty()) {
-                    if pattern.len() > 16384 {
-                        return Err("regex pattern limit".into());
-                    }
-                    let re = regex::RegexBuilder::new(&legacy_regex_pattern(pattern))
-                        .size_limit(1024 * 1024)
-                        .build()
-                        .map_err(|e| {
-                            Fault::api(781, format!("Invalid split regular expression: {e}"))
-                        })?;
-                    for part in re.split(text) {
-                        add(part)?;
-                    }
+                if let Some(pattern) = sep.strip_prefix('$') {
+                    self.with_string_pattern(pattern, |rt, re| re.split(text, |s| add(rt, s)))?;
                 } else if sep.is_empty() {
                     // Preserve the finite compatibility-server behavior for
                     // empty separators; native split can loop indefinitely.
                     for ch in text.chars() {
-                        add(ch.encode_utf8(&mut [0; 4]))?;
+                        add(self, ch.encode_utf8(&mut [0; 4]))?;
                     }
                 } else {
                     for part in text.split(sep) {
-                        add(part)?;
+                        add(self, part)?;
                     }
                 }
             } else {
-                add(text)?;
+                add(self, text)?;
             }
         }
         map.insert("length".into(), Value::numeric(count as f64));

@@ -267,6 +267,14 @@ pub trait DatabaseHost {
         order: &[(Option<u16>, bool)],
         records: Vec<(u32, Record)>,
     ) -> Result<Vec<u32>, String>;
+    /// A union walks all positions of each member's leading index.
+    fn union_positions(
+        &self,
+        scope: u32,
+        members: &std::collections::BTreeMap<u32, &crate::db::schema::Area>,
+        field: Option<&str>,
+        descending: bool,
+    ) -> Result<Vec<u32>, String>;
     fn query(&self, scope: u32, sql: &str) -> Result<Vec<u32>, String>;
     /// Keep the cursor-open state with the row identities. A scalar
     /// semijoin can have two nonempty inputs and no matching pairs.
@@ -453,7 +461,7 @@ pub trait DatabaseHost {
             Err(error) => {
                 let schema = self.shared_schema(scope)?;
                 let join = super::sql_join::parse(sql, Some(&schema))?.ok_or(error)?;
-                return join.execute(self, scope, sql);
+                return join.execute(self, scope, sql, cursor);
             }
         };
         let mut data = self.query_plan(scope, &q)?;

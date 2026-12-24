@@ -135,6 +135,8 @@ pub struct Rows {
     generation: u64,
     needs_record: bool,
     cursor_fields: Option<Vec<Option<(u16, u16)>>>,
+    // Only a union of different areas needs a per-position area id.
+    cursor_areas: Option<Arc<[u16]>>,
     cursor_window: Option<(usize, usize)>,
     pub fulltext: Arc<crate::db::free_text::ResultData>,
     position: i64,
@@ -153,6 +155,13 @@ impl Connection {
     }
 }
 impl Rows {
+    fn current_area(&self) -> Option<u16> {
+        match &self.cursor_areas {
+            Some(areas) => areas.get(self.position as usize).copied(),
+            None => self.area,
+        }
+    }
+
     // An object-only cursor has no field conversions or expressions to evaluate
     // on next(). Never force a lazy scan to see whether a shortcut would pay.
     pub(super) fn materialized_tail(&self) -> Option<i64> {
@@ -383,9 +392,22 @@ pub(crate) enum JoinState {
     Regular,
     NoMatches,
     IncompatibleFields,
+    MixedUnion,
+    UnionMultiOrder,
 }
 
 impl JoinState {
+    // A union statement can execute before its result sorter is opened.
+    // The caller must be able to catch this error at getResultSet().
+    fn open(self) -> Result<(), String> {
+        let detail = match self {
+            Self::MixedUnion => "UNION & INNER JOIN",
+            Self::UnionMultiOrder => "UNION & twin ORDER BY",
+            _ => return Ok(()),
+        };
+        Err(api_error(668, &format!("Ошибка выполнения SQL HY000 \nОперация не поддерживается: {detail}")))
+    }
+
     fn check_comparison(self) -> Result<(), String> {
         if self == Self::IncompatibleFields {
             return Err(api_error(668, "Ошибка выполнения SQL HY004 \nОшибочный тип операндов: ="));
@@ -394,8 +416,18 @@ impl JoinState {
     }
 }
 
+/// A cursor can project columns from different aliases of a UNION JOIN.
+/// Resolve the columns once, keep their physical type, and read each record
+/// only at the position where its value is requested.
+#[derive(Debug)]
+pub(crate) struct UnionLayout {
+    pub fields: Vec<Option<(u16, u16)>>,
+    pub areas: Vec<u16>,
+}
+
 #[derive(Debug, Default)]
 pub struct QueryData {
+    pub(crate) union: Option<UnionLayout>,
     pub(crate) join: JoinState,
     pub area: Option<u16>,
     pub oids: Vec<u32>,
@@ -429,7 +461,7 @@ pub type ScriptQuery = super::sql::Select;
 
 // Preserve catchable, verified native API errors without treating unknown
 // implementation paths or database read failures as script exceptions.
-pub(super) fn api_error(code: u32, text: &str) -> String {
+pub(crate) fn api_error(code: u32, text: &str) -> String {
     format!("\0JDBC:{code}:{text}")
 }
 pub(super) fn error_parts(error: &str) -> Option<(u32, &str)> {
@@ -523,7 +555,7 @@ impl Handle {
             host.prepare_cursor(scope, &r.oids[start..end])?;
             r.cursor_window = Some((start, end));
         }
-        let area_id = r.area.ok_or("SQL cursor area missing")?;
+        let area_id = r.current_area().ok_or("SQL cursor area missing")?;
         if r.cursor_fields.is_none() {
             let schema = host.shared_schema(scope)?;
             let area = schema.areas.get(&area_id).ok_or("SQL cursor area absent")?;
@@ -641,6 +673,7 @@ impl Handle {
                             database.map(|host| host.object_cursor(scope, sql)).transpose()?.flatten()
                         } else { None };
                         let QueryData {
+                            union,
                             join,
                             area,
                             oids,
@@ -662,6 +695,18 @@ impl Handle {
                         if !cells.is_empty() && oids.len() > super::sql::MAX_SQL_ROWS {
                             return Err("SQL row limit".into());
                         }
+                        let mut needs_record = projection.0.contains(&Column::Object);
+                        let (cursor_fields, cursor_areas) = match union {
+                            Some(layout) => {
+                                if layout.areas.len() != oids.len() || layout.fields.len() != projection.0.len() {
+                                    return Err("SQL union cursor layout mismatch".into());
+                                }
+                                needs_record |= layout.fields.iter().flatten()
+                                    .any(|(_, k)| matches!(k, 4 | 8 | 14));
+                                (Some(layout.fields), Some(Arc::from(layout.areas)))
+                            }
+                            None => (None, None),
+                        };
                         let r = Arc::new(SnapshotCell::new(Rows {
                             join,
                             execution: Arc::new(()),
@@ -674,8 +719,9 @@ impl Handle {
                             record: None,
                             revision: None,
                             generation: 0,
-                            needs_record: projection.0.contains(&Column::Object),
-                            cursor_fields: None,
+                            needs_record,
+                            cursor_fields,
+                            cursor_areas,
                             cursor_window: None,
                             fulltext: Arc::new(fulltext),
                             expressions: projection.0.iter().any(|c| matches!(c, Column::Expression(_))),
@@ -696,11 +742,12 @@ impl Handle {
                         Ok(V::Bool(nonempty))
                     }
                     "clearParameters" if s.prepared => Ok(V::Null),
-                    "getResultSet" => Ok(s
-                        .result
-                        .clone()
-                        .map(|r| V::Handle(Self::Rows(Arc::new(SnapshotCell::new(r.borrow().clone())))))
-                        .unwrap_or(V::Null)),
+                    "getResultSet" => {
+                        let Some(result) = &s.result else { return Ok(V::Null); };
+                        let rows = result.borrow();
+                        rows.join.open()?;
+                        Ok(V::Handle(Self::Rows(Arc::new(SnapshotCell::new(rows.clone())))))
+                    }
                     _ => {
                         // Looking up a prepared-only method inspects the same
                         // statement. Never re-enter its mutex while dispatching.
@@ -745,7 +792,7 @@ impl Handle {
                     if let Some((generation, record)) = edited {
                         if generation == r.generation && r.cells.is_empty() {
                             if let (Some(row), Some(area), Some(fields)) =
-                                (r.oid_at(r.position)?, r.area, &r.cursor_fields)
+                                (r.oid_at(r.position)?, r.current_area(), &r.cursor_fields)
                             {
                                 r.row_cache = Some(database.project_record(row, area, fields, &record)?);
                                 r.record = Some(record);

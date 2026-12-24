@@ -992,6 +992,7 @@ pub struct Select {
 pub enum OrderKind { Field, Name, Rank, Number }
 
 pub(super) struct OrderItem {
+    pub span: std::ops::Range<usize>,
     pub qualifier: Option<String>,
     pub field: String,
     pub kind: OrderKind,
@@ -1410,12 +1411,14 @@ impl Parser<'_> {
             return Err(self.syntax_at(self.at, Issue::MissingBy));
         }
         for n in 0..16 {
+            let at = self.at;
             let (qualifier, field, kind) = self.order_field(n == 0)?;
+            let span = super::sql_errors::order_span(self.source, &self.tokens[at], &field, qualifier.is_some());
             let reverse = self.kw("DESC");
             if !reverse { self.kw("ASC"); }
             // The default rank order is best match first. DESC reverses it.
             let descending = if kind == OrderKind::Rank { !reverse } else { reverse };
-            bind(self, OrderItem { qualifier, field, kind, descending })?;
+            bind(self, OrderItem { span, qualifier, field, kind, descending })?;
             if !self.sym(',') { return Ok(()); }
         }
         Err("SQL ordering limit".into())
@@ -1662,13 +1665,12 @@ impl Parser<'_> {
             }
             Operand::Literal(t, _) if self.tokens.get(self.at).is_some_and(|v| matches!(v.0, 'n' | '.')) =>
                 Ok(Predicate::Bare { field: None, literal: Some(t.literal(false)) }),
-            _ if self.tokens.get(self.at).is_some_and(|t| t.0 == 'n') => {
+            _ => {
                 if let Operand::Field(field, false) = &lhs {
                     self.check_column(area, field)?;
                 }
                 Err(self.syntax_at(self.at, Issue::EmptyName))
             }
-            _ => Err("SQL comparison expected".into()),
         }
     }
     fn predicate(&mut self, area: &str) -> Result<Predicate, String> {
@@ -1801,8 +1803,8 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
         if c.is_whitespace() {
             if tokens.last().is_some_and(|t| matches!(t.0, '<' | '>')) {
                 while chars.next_if(|(_,c)| c.is_whitespace()).is_some() {}
-                if chars.peek().is_some_and(|(_,c)| matches!(c, '=' | '>')) {
-                    return Err("SQL comparison expected".into());
+                if let Some(&(next, '=' | '>')) = chars.peek() {
+                    return Err(super::sql_errors::syntax(sql,next..next+1,Issue::MissingOperator));
                 }
             }
             continue;
@@ -1823,13 +1825,15 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
                 }
             }
             Token::at(c,s,at,chars.peek().map_or(sql.len(),|p|p.0))
-        } else if c.is_alphabetic() || c == '_' || c == '@' {
+        } else if !c.is_ascii_digit() && !"*.=;(),<>{}+-/?%&|".contains(c) {
             // The lexer treats a sign following a non-initial E/e as part
-            // of the same word, even inside an unquoted identifier.
+            // of the same word, even inside an unquoted identifier. Characters
+            // outside the SQL punctuation set belong to an identifier. The
+            // parser distinguishes an unknown name from a misplaced operator.
             let mut exponent = false;
             while let Some(&(_, ch)) = chars.peek() {
-                if !ch.is_alphanumeric() && !matches!(ch, '_' | '@' | '!')
-                    && !(exponent && matches!(ch, '+' | '-'))
+                if ch.is_whitespace() || "\"'*.=;(),<>{}/?%&|".contains(ch)
+                    || (!exponent && matches!(ch, '+' | '-'))
                 {
                     break;
                 }
@@ -1881,9 +1885,6 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
                         if tokens.iter().any(|t| t.0=='w' && t.1=="FROM") {break;}
                     } else {parentheses -= 1;}
                 }
-                if !"*.=;(),<>{}+-/?%&|#".contains(c) {
-                    return Err(format!("unsupported SQL character {c:?}"));
-                }
                 Token::at(c,c.to_string(),at,at+c.len_utf8())
             }
         };
@@ -1929,14 +1930,12 @@ impl<'a> Parser<'a> {
     }
 
     fn finish(&self) -> Result<(), String> {
-        let Some(token) = self.tokens.get(self.at) else { return Ok(()); };
-        if !matches!(token.1.to_ascii_uppercase().as_str(),
-                "GROUP" | "HAVING" | "LIMIT" | "OFFSET" | "UNION" | "INTERSECT" |
-                "EXCEPT" | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "FETCH" |
-                "FOR" | "WINDOW") {
-            return Err(self.syntax_at(self.at, Issue::EmptyName));
+        if self.at == self.tokens.len() {
+            return Ok(());
         }
-        Err(format!("unsupported SQL suffix at {:?}; nothing executed", Some(&token.1)))
+        // Native SELECT ends after its order keys. An unexpected token here
+        // is a prepare-time syntax error, including GROUP, HAVING and LIMIT.
+        Err(self.syntax_at(self.at, Issue::EmptyName))
     }
 
     // Grouping a bare result column does not turn it into a scalar
@@ -2017,6 +2016,24 @@ impl<'a> Parser<'a> {
         })
     }
 
+    // The table has already been bound when a native SELECT validates its
+    // column list. Even if a separator or an alias is malformed, the first
+    // missing field takes precedence over a later punctuation error.
+    fn check_projection_prefix(&self, columns: &[Column]) -> Result<(), String> {
+        let Some(schema) = self.schema else { return Ok(()); };
+        let table = self.tokens[self.at..].windows(2)
+            .take_while(|w| w[0].0 != ')')
+            .find(|w| w[0].0 == 'w' && w[0].1 == "FROM");
+        if let Some(area) = table.and_then(|w| schema.area(&w[1].1)) {
+            for column in columns {
+                if let Column::Field(name) = column {
+                    super::sql_errors::field(area, name, self.source)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn select(&mut self) -> Result<Select, String> {
         let p = self;
         if !p.kw("SELECT") {
@@ -2060,18 +2077,7 @@ impl<'a> Parser<'a> {
                 Ok(Some(label)) => projection.set_label(projection.0.len() - 1, label),
                 Ok(None) => {}
                 Err(error) => {
-                    // FROM is read before the projection in the native parser.
-                    // Prefer the unresolved field to a bad label on that field.
-                    if let (Some(schema), Some(Column::Field(name))) =
-                        (p.schema, projection.0.last())
-                    {
-                        let table = p.tokens[p.at..].windows(2)
-                            .take_while(|w| w[0].0 != ')')
-                            .find(|w| w[0].0 == 'w' && w[0].1 == "FROM");
-                        if let Some(area) = table.and_then(|w| schema.area(&w[1].1)) {
-                            super::sql_errors::field(area, name, p.source)?;
-                        }
-                    }
+                    p.check_projection_prefix(&projection.0)?;
                     return Err(error);
                 }
             }
@@ -2083,6 +2089,7 @@ impl<'a> Parser<'a> {
             if !p.tokens[p.at..].iter().any(|t| t.0 == 'w' && t.1=="FROM") {
                 return Err(p.syntax_at(p.tokens.len(), Issue::MissingFrom));
             }
+            p.check_projection_prefix(&projection.0)?;
             return Err(p.syntax_at(p.at, Issue::InvalidList));
         }
         if p.tokens.get(p.at).is_none_or(|t| t.0=='w' && matches!(t.1.as_str(), "FROM"|"WHERE"|"ORDER")) {
@@ -2116,6 +2123,12 @@ impl<'a> Parser<'a> {
         p.ordering(|p, item| {
             if item.qualifier.as_ref().is_some_and(|name| !p.matches_area(name, &area)) {
                 return Err(super::host::api_error(102, ""));
+            }
+            if item.kind == OrderKind::Field
+                && p.schema.and_then(|s| s.area(&area))
+                    .is_some_and(|a| !a.fields.values().any(|f| f.name == item.field))
+            {
+                return Err(super::sql_errors::unknown_at(p.source, &item.field, item.span));
             }
             order.push((item.field, item.descending));
             order_kinds.push(item.kind);

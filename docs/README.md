@@ -4,7 +4,9 @@
 
 [Лицензия и состав поставки](RIGHTS.md) — что входит в Codex-AIs, какие прикладные компоненты нужны отдельно и как проверить комплект перед распространением.
 
-Выпуск [**0.54**](https://github.com/Hannabiann/codex-AIs/releases/tag/v0.54). [Список изменений](../CHANGELOG.md) · [Скачать 0.54 для Windows x64](https://github.com/Hannabiann/codex-AIs/releases/download/v0.54/codex-AIs.exe).
+[0.55. Строковые методы KS, синтаксис K-SQL, сортировка и переходы по результату](KS_0.55.md) · [Список изменений](../CHANGELOG.md).
+
+Выпуск [**0.55**](https://github.com/Hannabiann/codex-AIs/releases/tag/v0.55). [Список изменений](../CHANGELOG.md) · [Скачать 0.55 для Windows x64](https://github.com/Hannabiann/codex-AIs/releases/download/v0.55/codex-AIs.exe).
 
 [Исполнение KS, запросы K-SQL и проверка JIT](KS_0.54.md) · [Выбор режима SQL](BUILD_AND_RUN.md#режим-sql-в-054) · [Файлы выпуска и проверка контрольных сумм](RELEASE_PACKAGING_0.54.md).
 

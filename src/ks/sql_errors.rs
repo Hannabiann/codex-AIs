@@ -24,6 +24,7 @@ pub(super) enum Issue {
     MissingBy = 23,
     OrderKeys = 25,
     ExtraComma = 26,
+    MissingJoin = 27,
     Statement = 28,
     Argument = 29,
     EmptyName = 40,
@@ -51,6 +52,7 @@ impl Issue {
             Self::MissingBy => "После ORDER отсутствует BY",
             Self::OrderKeys => "Нет аргументов в ORDER BY",
             Self::ExtraComma => "Лишняя запятая",
+            Self::MissingJoin => "Нет JOIN после CROSS, INNER, OUTER или UNION",
             Self::Statement => "SQL-оператор не найден",
             Self::Argument => "Аргумент функции отсутствует либо его тип недопустим",
             Self::EmptyName => "",
@@ -168,23 +170,29 @@ fn unknown_field(sql: &str, name: &str) -> String {
     unknown_column(sql, name, false)
 }
 
-pub(super) fn unknown_column(sql: &str, name: &str, order: bool) -> String {
+// The marker for a qualified sort key starts on the alias and has the
+// character width of the field, plus any quotes around the alias itself.
+pub(super) fn order_span(sql: &str, first: &super::sql::Token, field: &str, qualified: bool) -> std::ops::Range<usize> {
+    if !qualified {
+        return first.span();
+    }
+    let start = first.span().start;
+    let width = field.chars().count() + 2 * usize::from(first.0 == '"');
+    let end = sql[start..].char_indices().nth(width).map_or(sql.len(), |(at, _)| start + at);
+    start..end
+}
+
+fn unknown_column(sql: &str, name: &str, order: bool) -> String {
     let mut span=0..0;
     if let Ok(tokens) = super::sql::tokenize(sql) {
         let mut candidates = tokens.iter().enumerate()
             .filter(|(_, t)| matches!(t.0, 'w' | '"') && t.1 == name);
-        // A qualified sort key is marked from the table token for the
-        // character length of the field, excluding quotes on the field.
         if let Some((i, t)) = if order { candidates.next_back() } else { candidates.next() } {
-            span = t.span();
-            if order && i >= 2 && tokens[i - 1].0 == '.' {
-                let qualifier = &tokens[i - 2];
-                let start = qualifier.span().start;
-                let width = name.chars().count() + 2 * usize::from(qualifier.0 == '"');
-                let end = sql[start..].char_indices().nth(width)
-                    .map_or(sql.len(), |(at, _)| start + at);
-                span = start..end;
-            }
+            span = if order && i >= 2 && tokens[i - 1].0 == '.' {
+                order_span(sql, &tokens[i - 2], name, true)
+            } else {
+                t.span()
+            };
         }
     }
     unknown_at(sql, name, span)
@@ -192,6 +200,10 @@ pub(super) fn unknown_column(sql: &str, name: &str, order: bool) -> String {
 
 pub(super) fn unknown_at(sql: &str, name: &str, span: std::ops::Range<usize>) -> String {
     Issue::Field.execute("42S22", name, sql, span)
+}
+
+pub(super) fn unknown_table(sql: &str, name: &str, span: std::ops::Range<usize>) -> String {
+    Issue::Table.execute("42S02", name, sql, span)
 }
 
 pub(super) fn unbound_pseudo(sql: &str, name: &str) -> String {
@@ -224,7 +236,7 @@ pub(super) fn parse_error(error: String, sql: &str) -> String {
         "SQL date escape closing brace missing" | "SQL date must be quoted" |
         "SQL date literal missing" | "SQL qualifier does not match FROM" |
         "SQL date syntax" | "SQL date parts" | "SQL predicate requires a string literal or link OID" |
-        "SQL comparison expected") || error.starts_with("unsupported SQL character '");
+        "SQL comparison expected");
     if syntax { diagnostic("42000", &error, sql) } else { error }
 }
 
@@ -679,7 +691,7 @@ fn validate_select(query: &Select, schema: &Schema, sql: &str) -> Result<Option<
         let span=super::sql::tokenize(sql).ok().and_then(|tokens|tokens.windows(2)
             .find(|p| p[0].0=='w' && p[0].1=="FROM" && p[1].1==query.area)
             .map(|p|p[1].span())).unwrap_or(0..0);
-        Issue::Table.execute("42S02", &query.area, sql, span)
+        unknown_table(sql, &query.area, span)
     })?;
     validate_in(query, area, schema, sql)
 }

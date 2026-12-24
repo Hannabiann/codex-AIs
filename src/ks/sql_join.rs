@@ -1,4 +1,4 @@
-//! Bounded multi-area equijoins used by native registry definitions.
+//! Multi-area equijoins and K-SQL UNION JOIN result cursors.
 //! Local predicates still use the ordinary SQL parser and native indexes.
 use super::{
     database::DatabaseHost,
@@ -11,6 +11,7 @@ use crate::db::{
     schema::{Area, Schema},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use sql_errors::Issue;
 
 #[derive(Clone, Debug)]
 struct Ref {
@@ -39,6 +40,7 @@ impl Ref {
 #[derive(Clone, Debug)]
 pub struct Join {
     areas: Vec<String>,
+    unions: usize,
     columns: Vec<(usize, Column)>,
     labels: Vec<(usize, String)>,
     local: Vec<Local>,
@@ -239,7 +241,7 @@ impl Scope<'_> {
             && self.definitions[area]
                 .is_some_and(|a| !a.fields.values().any(|f| f.name == item.field))
         {
-            return Err(sql_errors::unknown_column(self.source, &item.field, true));
+            return Err(sql_errors::unknown_at(self.source, &item.field, item.span));
         }
         // A quoted numeric attribute is still an identifier. Numeric sort
         // ordinals instead produce an execution-time type error.
@@ -421,6 +423,72 @@ pub(super) fn parse(sql_text: &str, schema: Option<&Schema>) -> Result<Option<Jo
     parse_tokens(sql_text, &sql::tokenize(sql_text)?, schema)
 }
 
+// K-SQL accepts explicit JOIN modifiers in the FROM list. The linking
+// conditions are predicates in WHERE. Preserve the original spans: changing
+// JOIN into a comma in the SQL text would move all subsequent diagnostics.
+fn join_word(t: &Token) -> bool {
+    t.0 == 'w' && matches!(t.1.as_str(),
+        "JOIN" | "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "UNION")
+}
+
+fn sources<'a>(
+    sql: &str,
+    tokens: &'a [Token],
+    from: usize,
+    end: usize,
+    schema: Option<&Schema>,
+) -> Result<(Vec<&'a [Token]>, usize), String> {
+    let mut result = Vec::new();
+    let mut unions = 0;
+    let mut i = from + 1;
+    let error = |at: usize, issue| {
+        let span = tokens.get(at).map(Token::span).unwrap_or_else(|| {
+            let pos = tokens[at - 1].span().start;
+            pos..pos
+        });
+        sql_errors::syntax(sql, span, issue)
+    };
+    loop {
+        let start = i;
+        let table = tokens.get(i).filter(|t| i < end && t.is_identifier())
+            .ok_or_else(|| error(i, Issue::MissingTable))?;
+        if schema.is_some_and(|s| s.area(&table.1).is_none()) {
+            return Err(sql_errors::unknown_table(sql, &table.1, table.span()));
+        }
+        i += 1;
+        if i < end && kw(&tokens[i], "AS") {
+            i += 1;
+            if i >= end || !tokens[i].is_identifier() {
+                return Err(error(i, Issue::MissingAlias));
+            }
+            i += 1;
+        }
+        result.push(&tokens[start..i]);
+        if i == end {
+            return Ok((result, unions));
+        }
+        if tokens[i].0 == ',' {
+            i += 1;
+            continue;
+        }
+        if !join_word(&tokens[i]) {
+            return Err(error(i, Issue::EmptyName));
+        }
+        if !kw(&tokens[i], "JOIN") {
+            let outer = matches!(tokens[i].1.as_str(), "LEFT" | "RIGHT" | "FULL");
+            unions += usize::from(kw(&tokens[i], "UNION"));
+            i += 1;
+            if outer && i < end && kw(&tokens[i], "OUTER") {
+                i += 1;
+            }
+            if i >= end || !kw(&tokens[i], "JOIN") {
+                return Err(error(i, Issue::MissingJoin));
+            }
+        }
+        i += 1;
+    }
+}
+
 pub(super) fn parse_tokens(
     sql_text: &str,
     tokens: &[Token],
@@ -443,11 +511,14 @@ pub(super) fn parse_tokens(
             depth -= 1;
         }
         if depth == 0 {
-            if kw(x, "FROM") {
+            if from.is_none() && kw(x, "FROM") {
                 from = Some(i);
             } else if from.is_none() {
                 continue;
-            } else if x.0 == ',' && where_at.is_none() && order.is_none() {
+            } else if kw(x, "SELECT") {
+                // A second SELECT is never another FROM clause of this query.
+                break;
+            } else if (x.0 == ',' || join_word(x)) && where_at.is_none() && order.is_none() {
                 multiple = true;
             } else if kw(x, "WHERE") {
                 where_at = Some(i);
@@ -471,13 +542,10 @@ pub(super) fn parse_tokens(
         return Err("invalid SQL clause order".into());
     }
     let end_from = where_at.or(order).unwrap_or(t.len());
-    if !t[from + 1..end_from].iter().any(|t| t.0 == ',') {
-        return Ok(None);
-    }
     if !t.first().is_some_and(|t| kw(t, "SELECT")) {
         return Err("join requires SELECT".into());
     }
-    let table_tokens = split(&t[from + 1..end_from], true)?;
+    let (table_tokens, unions) = sources(sql_text, t, from, end_from, schema)?;
     if !(2..=4).contains(&table_tokens.len()) {
         return Err("joins support two to four areas".into());
     }
@@ -520,7 +588,9 @@ pub(super) fn parse_tokens(
     let mut local = vec![Local::default(); areas.len()];
     let mut edges = Vec::new();
     let mut disjunction = None;
-    let start = where_at.ok_or("join requires WHERE and an equality")?;
+    let start = where_at.ok_or_else(|| sql_errors::syntax(
+        sql_text, t[end_from - 1].span(), Issue::Join,
+    ))?;
     conditions(
         &t[start + 1..order.unwrap_or(t.len())],
         &scope,
@@ -585,6 +655,7 @@ pub(super) fn parse_tokens(
     }
     Ok(Some(Join {
         areas,
+        unions,
         columns,
         labels,
         local,
@@ -678,6 +749,7 @@ impl Join {
         host: &H,
         scope: u32,
         sql_text: &str,
+        cursor: bool,
     ) -> Result<QueryData, String> {
         if let Some(error) = &self.disjunction { return Err(error.clone()); }
         let schema = host.shared_schema(scope)?;
@@ -695,6 +767,11 @@ impl Join {
                 (5, 5) => incompatible = true,
                 _ => return Err(super::sql_errors::join_type_error(sql_text)),
             }
+        }
+        // An invalid comparison fails at execute(), even on empty inputs.
+        // Two links are valid here: a union never attempts pair comparison.
+        if self.unions != 0 {
+            return self.union_rows(host, scope, &areas, cursor);
         }
         let cost = |i: usize| -> Result<u32, String> {
             let p = self.local[i]
@@ -1002,6 +1079,80 @@ impl Join {
             ..Default::default()
         })
     }
+    // UNION JOIN combines the independently filtered lists of identities.
+    // Projection aliases bind column definitions, but each getter reads the
+    // current document, regardless of which list supplied it. Equijoin edges
+    // therefore do not constrain pairs of records in this path.
+    fn union_rows<H: DatabaseHost + ?Sized>(
+        &self,
+        host: &H,
+        scope: u32,
+        areas: &[&Area],
+        cursor: bool,
+    ) -> Result<QueryData, String> {
+        let mut data = QueryData {
+            area: Some(areas[0].id),
+            ..Default::default()
+        };
+        let mut members = BTreeMap::new();
+        for (i, &area) in areas.iter().enumerate() {
+            let ids = host.query(scope, &self.query(i, None, "OID"))?;
+            if ids.is_empty() {
+                return Ok(data);
+            }
+            for id in ids {
+                crate::execution::check()?;
+                members.entry(id).or_insert(area);
+                if members.len() > sql::MAX_SQL_ROWS {
+                    return Err("SQL join row limit".into());
+                }
+            }
+        }
+        if self.unions + 1 != areas.len() {
+            data.join = JoinState::MixedUnion;
+            return Ok(data);
+        }
+        if self.order.len() > 1 {
+            data.join = JoinState::UnionMultiOrder;
+            return Ok(data);
+        }
+        let order = self.order.first();
+        data.oids = host.union_positions(
+            scope,
+            &members,
+            order.map(|key| key.field.as_str()),
+            order.is_some_and(|key| key.descending),
+        )?;
+        if cursor && areas.iter().all(|area| area.id == areas[0].id) {
+            return Ok(data);
+        }
+        let fields: Vec<_> = self.columns.iter().map(|(source, column)| {
+            column.definition(areas[*source]).map(|f| (f.id, f.kind))
+        }).collect();
+        let source = |id: &u32| members.get(id).map(|area| area.id)
+            .ok_or("SQL union member missing");
+        if cursor {
+            data.union = Some(super::host::UnionLayout {
+                fields,
+                areas: data.oids.iter().map(source).collect::<Result<_, _>>()?,
+            });
+        } else if fields.iter().any(Option::is_some) {
+            if data.oids.len() > sql::MAX_SQL_ROWS {
+                return Err("SQL join row limit".into());
+            }
+            let mut bytes = 0usize;
+            for oid in &data.oids {
+                let row = host.project_row(scope, *oid, source(oid)?, &fields)?;
+                bytes += row.iter().map(cell_bytes).sum::<usize>();
+                if bytes > 4 * 1024 * 1024 {
+                    return Err("SQL join result byte limit".into());
+                }
+                data.cells.push(row);
+            }
+        }
+        Ok(data)
+    }
+
     // The join walks one ordered cursor per participating area. In particular
     // a repeated link in the leading key can make an OID reappear later.
     // Rank only surviving identities, then expand the matching tuples by

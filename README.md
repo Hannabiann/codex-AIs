@@ -8,9 +8,11 @@ Codex-AIs — независимый проект совместимости с 
 
 Для работы сервера нужен отдельно полученный комплект данных и программ, который вы вправе использовать. В него входят `config.db4`, подключённые тома, словарь и ресурсы. Для сборки сервера выгружать KS из томов не требуется.
 
-Выпуск [**0.54**](https://github.com/Hannabiann/codex-AIs/releases/tag/v0.54) · [Что изменилось](CHANGELOG.md) · [Проверка KS, K-SQL и JIT на комплектах 8679 и 9057](docs/KS_0.54.md).
+Текущий выпуск [**0.55**](https://github.com/Hannabiann/codex-AIs/releases/tag/v0.55).
 
-**При переходе на 0.54** проверьте на копии базы отчёты и массовые изменения по запросам SQL. По умолчанию сервер повторяет правила kodweb для границ OID и округления чисел. Состав выборок и итоги отчётов могут измениться. Если нужны строгие границы интервала, в [расширенных настройках](docs/BUILD_AND_RUN.md#режим-sql-в-054) выберите «Точные вычисления» и перезапустите сервер.
+Предыдущий выпуск [**0.54**](https://github.com/Hannabiann/codex-AIs/releases/tag/v0.54) · [Что изменилось](CHANGELOG.md) · [Проверка KS, K-SQL и JIT на комплектах 8679 и 9057](docs/KS_0.54.md).
+
+**При переходе с 0.54 на 0.55** проверьте на копии базы отчёты и массовые изменения по запросам SQL. По умолчанию сервер повторяет правила kodweb для границ OID и округления чисел. Состав выборок и итоги отчётов могут измениться. Если нужны строгие границы интервала, в [расширенных настройках](docs/BUILD_AND_RUN.md#режим-sql-в-054) выберите «Точные вычисления» и перезапустите сервер.
 
 [Запуск и остановка](docs/BUILD_AND_RUN.md) · [Восстановление DB4](docs/RECOVERY_0.52.md) · [Документация](docs/README.md).
 
@@ -26,7 +28,7 @@ codex-AIs сохраняет существующие данные и формы
 
 ## Быстрый запуск на Windows
 
-Для **Windows x64** скачайте [codex-AIs.exe](https://github.com/Hannabiann/codex-AIs/releases/download/v0.54/codex-AIs.exe) или [ZIP с документацией и лицензиями](https://github.com/Hannabiann/codex-AIs/releases/download/v0.54/codex-AIs-0.54-windows-x86_64.zip). [Контрольные суммы SHA-256](https://github.com/Hannabiann/codex-AIs/releases/download/v0.54/SHA256SUMS). Rust и средства сборки для запуска не нужны.
+Для **Windows x64** скачайте [codex-AIs.exe](https://github.com/Hannabiann/codex-AIs/releases/download/v0.55/codex-AIs.exe) или [ZIP с документацией и лицензиями](https://github.com/Hannabiann/codex-AIs/releases/download/v0.55/codex-AIs-0.55-windows-x86_64.zip). [Контрольные суммы SHA-256](https://github.com/Hannabiann/codex-AIs/releases/download/v0.55/SHA256SUMS). Rust и средства сборки для запуска не нужны.
 
 1. Используйте отдельную тестовую копию комплекта, разрешённую для этой цели, например `C:\kodeks-test`. Скопируйте `codex-AIs.exe` в её корень рядом с `config.db4`.
 2. Остановите другой сервер, работающий с этим комплектом, дождитесь завершения процесса и освобождения порта 8070. Откройте PowerShell и выполните команды ниже, заменив путь к копии на свой.

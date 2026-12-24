@@ -1,6 +1,6 @@
 [package]
 name = "codex-ais"
-version = "0.54.0"
+version = "0.55.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Portable Rust compatibility server for Kodeks applications"
@@ -22,6 +22,8 @@ path = "src/main.rs"
 crc32fast = "=1.5.4"
 memchr = "=2.8.3"
 regex = "=1.10.6"
+regex-syntax = "=0.8.11"
+regex-automata = { version = "=0.4.18", default-features = false, features = ["std", "syntax", "nfa-pikevm", "hybrid"] }
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 encoding_rs = "=0.8.35"
 stacker = "=0.1.25"

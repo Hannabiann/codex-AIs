@@ -6,10 +6,65 @@ use std::collections::HashSet;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 1_000_000;
 const MAX_DEPTH: usize = 64;
+const LINE_ART: &[u8; 16] = b" ---|+++|+++|+++";
 
-/// VirtualText writes one byte per character. KS keeps the bytes in a
-/// Windows-1251 string when it reads them back, including encoded mail text.
-pub(super) fn to_koi8_r(bytes: &mut [u8]) {
+// The text renderer substitutes the DOS line-art slots on HTTP output
+// and on explicitly encoded VirtualText streams. Raw bytes, unlabelled
+// streams and typed object serialization bypass this conversion.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum TextEncoding {
+    Raw,
+    Windows1251,
+    Koi8R,
+}
+
+impl TextEncoding {
+    pub(super) fn for_stream(stream: &InputStream) -> Self {
+        if stream.borrow().virtual_text {
+            if let Some(Value::String(name)) = stream.properties.borrow().get("CharSet") {
+                return match name.borrow().as_str() {
+                    "windows-1251" => Self::Windows1251,
+                    "koi8-r" => Self::Koi8R,
+                    _ => Self::Raw,
+                };
+            }
+        }
+        Self::Raw
+    }
+
+    pub(super) fn apply(self, data: &mut [u8]) {
+        match self {
+            Self::Raw => {}
+            Self::Windows1251 => {
+                for byte in data {
+                    if (0x80..=0x8f).contains(byte) {
+                        *byte = LINE_ART[usize::from(*byte - 0x80)];
+                    }
+                }
+            }
+            Self::Koi8R => to_koi8_r(data),
+        }
+    }
+}
+
+pub(super) fn http_text(text: String) -> String {
+    // Values are still UTF-8 here. Leave ordinary text borrowed from the
+    // caller's allocation and avoid a code-page round trip on HTML output.
+    fn substitute(c: char) -> Option<char> {
+        let n = match c {
+            'Ђ' => 0, 'Ѓ' => 1, '‚' => 2, 'ѓ' => 3, '„' => 4, '…' => 5, '†' => 6, '‡' => 7,
+            '€' => 8, '‰' => 9, 'Љ' => 10, '‹' => 11, 'Њ' => 12, 'Ќ' => 13, 'Ћ' => 14, 'Џ' => 15,
+            _ => return None,
+        };
+        Some(char::from(LINE_ART[n]))
+    }
+    if text.is_ascii() || !text.chars().any(|c| substitute(c).is_some()) {
+        return text;
+    }
+    text.chars().map(|c| substitute(c).unwrap_or(c)).collect()
+}
+
+fn to_koi8_r(bytes: &mut [u8]) {
     // The legacy single-byte conversion substitutes line drawing characters
     // and spaces for unrepresentable punctuation, never multi-byte escapes.
     const UPPER: &[u8; 32] = b"\xe1\xe2\xf7\xe7\xe4\xe5\xf6\xfa\xe9\xea\xeb\xec\xed\xee\xef\xf0\
@@ -17,7 +72,7 @@ pub(super) fn to_koi8_r(bytes: &mut [u8]) {
     for b in bytes {
         *b = match *b {
             0..=127 => continue,
-            0x80..=0x8f => b" ---|+++|+++|+++"[usize::from(*b - 0x80)],
+            0x80..=0x8f => LINE_ART[usize::from(*b - 0x80)],
             0xa8 => 0xb3,
             0xb8 => 0xa3,
             0xc0..=0xdf => UPPER[usize::from(*b - 0xc0)],
@@ -208,7 +263,11 @@ impl Writer {
     }
 }
 
-pub(super) fn write(rt: &mut Runtime<'_>, values: &[Value], koi8: bool) -> Result<Vec<u8>, Fault> {
+pub(super) fn write(
+    rt: &mut Runtime<'_>,
+    values: &[Value],
+    encoding: TextEncoding,
+) -> Result<Vec<u8>, Fault> {
     let mut out = Writer {
         data: Vec::new(),
         active: HashSet::new(),
@@ -225,9 +284,7 @@ pub(super) fn write(rt: &mut Runtime<'_>, values: &[Value], koi8: bool) -> Resul
                 _ => value.text(),
             };
             let mut part = bytes(&text)?;
-            if koi8 {
-                to_koi8_r(&mut part);
-            }
+            encoding.apply(&mut part);
             out.put(&part)?;
         }
     }

@@ -1455,6 +1455,69 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
     ) -> Result<Vec<u32>, String> {
         self.sort_records(scope, area, order, records, &BTreeMap::new(), false)
     }
+    fn union_positions(
+        &self,
+        scope: u32,
+        members: &BTreeMap<u32, &super::schema::Area>,
+        field: Option<&str>,
+        descending: bool,
+    ) -> Result<Vec<u32>, String> {
+        use super::sort_key::Key;
+        use crate::ks::sql::MAX_INDEX_CANDIDATES;
+
+        // Resolve the sort field against each participating schema. Different
+        // areas can use different attribute numbers for the same name. Process
+        // aliases of one area together when selecting its sort/index strategy.
+        let mut sources = BTreeMap::new();
+        for (&id, &area) in members {
+            sources.entry(area.id).or_insert_with(|| (area, Vec::new())).1.push(id);
+        }
+        let mut positions = Vec::with_capacity(members.len());
+        for (area, ids) in sources.into_values() {
+            crate::execution::check()?;
+            if ids.len() > MAX_INDEX_CANDIDATES - positions.len() {
+                return Err("SQL sort position limit".into());
+            }
+            let definition = match field {
+                Some(name) => area.fields.values().find(|f| f.name == name),
+                None => area.fields.get(&1),
+            };
+            let Some(def) = definition else {
+                positions.extend(ids.into_iter().map(|oid| (oid, Key::Missing)));
+                continue;
+            };
+            let mut live = Vec::with_capacity(ids.len());
+            for batch in ids.chunks(1024) {
+                crate::execution::check()?;
+                self.prepare_cursor(scope, batch)?;
+                for &oid in batch {
+                    let mut record = self.attributes(scope, oid)?
+                        .ok_or_else(|| crate::ks::host::api_error(603, ""))?.0;
+                    if record.area != area.id {
+                        return Err(format!("SQL result area mismatch for OID {oid}"));
+                    }
+                    record.fields = record.fields.iter()
+                        .filter(|f| f.id == def.id && f.wire_type == def.kind)
+                        .cloned().collect::<Vec<_>>().into();
+                    live.push((oid, record));
+                }
+            }
+            let order = [(Some(def.id), descending)];
+            let part = self.sort_positions(scope, area, &order, live, &BTreeMap::new(), false)?;
+            if part.len() > MAX_INDEX_CANDIDATES - positions.len() {
+                return Err("SQL sort position limit".into());
+            }
+            for (id, mut keys) in part {
+                positions.push((id, keys.pop().ok_or("SQL union key missing")?));
+            }
+        }
+        // Each distinct leading value contributes a position, even if two
+        // consecutive positions have the same OID. Equal keys retain OID order.
+        positions.sort_unstable_by(|(a, ka), (b, kb)| {
+            ka.compare(kb, descending).then_with(|| a.cmp(b))
+        });
+        Ok(positions.into_iter().map(|(id, _)| id).collect())
+    }
     fn query(&self, scope: u32, sql: &str) -> Result<Vec<u32>, String> {
         self.refresh_writes();
         self.query_select(scope, &crate::ks::sql::parse(sql)?)
@@ -1526,7 +1589,7 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
         let cells = Vec::new();
         let key=(list.scope,format!("{q:?}"));
         let fulltext=self.fulltext.borrow().get(&key).cloned().unwrap_or_default();
-        Ok(crate::ks::host::QueryData{area:Some(area.id),oids,cells,fulltext,join})
+        Ok(crate::ks::host::QueryData{area:Some(area.id),oids,cells,fulltext,join,..Default::default()})
     }
 }
 impl<E: Deref<Target = Db4Engine>> Contexts<E> {
@@ -1700,9 +1763,9 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         }
         Ok(rows)
     }
-    /// K5 DISTINCT keeps the first row for each scalar value of the *first*
-    /// projected column, even when later columns differ. Pick representatives
-    /// in result order; mount traversal order can differ from ORDER BY.
+    /// K5 DISTINCT selects one object for each scalar value of the first
+    /// column. An object may occur at several positions of a multivalued
+    /// ORDER BY index. Keep its positions, coalescing adjacent runs only.
     fn distinct_ids(
         &self,
         scope: u32,
@@ -1726,11 +1789,17 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         if ids.len() > crate::ks::sql::MAX_SQL_ROWS {
             return Err("SQL DISTINCT row limit".into());
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut representatives = std::collections::HashMap::new();
         let mut kept = 0;
         for i in 0..ids.len() {
             crate::execution::check()?;
             let oid = ids[i];
+            // The one-key index skips adjacent occurrences after filtering.
+            // A compound ordering has already advanced its source cursor,
+            // so each remaining position of the representative is visible.
+            if q.order.len() <= 1 && kept != 0 && ids[kept - 1] == oid {
+                continue;
+            }
             let record = self.attributes(scope, oid)?.ok_or("SQL DISTINCT record missing")?;
             let mut values = record.0.fields.iter()
                 .filter(|f| f.id == field.id && f.wire_type == field.kind);
@@ -1745,7 +1814,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                 Some(Value::Decimal(d)) => Some(d.to_vec()),
                 _ => return Err("SQL DISTINCT column type mismatch".into()),
             };
-            if seen.insert(key) {
+            if *representatives.entry(key).or_insert(oid) == oid {
                 ids[kept] = oid;
                 kept += 1;
             }
@@ -1765,6 +1834,31 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
         if order.is_empty() {
             return Ok(live.into_iter().map(|(id, _)| id).collect());
         }
+        let mut sorted = self.sort_positions(scope, area, order, live, ranks, bound_list)?;
+        sorted.sort_by(|(_, a), (_, b)| {
+            for ((_, desc), (ak, bk)) in order.iter().zip(a.iter().zip(b)) {
+                let c = ak.compare(bk, *desc);
+                if !c.is_eq() { return c; }
+            }
+            std::cmp::Ordering::Equal
+        });
+        let mut ids: Vec<_> = sorted.into_iter().map(|(id, _)| id).collect();
+        // A single-table cursor suppresses consecutive occurrences of the same
+        // object, including occurrences under different sort keys. Repeats
+        // separated by another object must retain their navigation positions.
+        ids.dedup();
+        Ok(ids)
+    }
+    fn sort_positions(
+        &self,
+        scope: u32,
+        area: &super::schema::Area,
+        order: &[(Option<u16>, bool)],
+        live: Vec<(u32, Record)>,
+        ranks: &BTreeMap<u32, u32>,
+        bound_list: bool,
+    ) -> Result<Vec<(u32, Vec<super::sort_key::Key>)>, String> {
+        debug_assert!(!order.is_empty());
         // The implementation chooses an index walk per volume at 50 selected rows
         // (or at 10% density). Its link keys are big-endian; the small
         // in-memory sorter compares the stored little-endian link bytes.
@@ -1869,19 +1963,7 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                 sorted.push((id, keys));
             }
         }
-        sorted.sort_by(|(_, a), (_, b)| {
-            for ((_, desc), (ak, bk)) in order.iter().zip(a.iter().zip(b)) {
-                let c = ak.compare(bk, *desc);
-                if !c.is_eq() { return c; }
-            }
-            std::cmp::Ordering::Equal
-        });
-        let mut ids: Vec<_> = sorted.into_iter().map(|(id, _)| id).collect();
-        // The native cursor suppresses consecutive occurrences of the same
-        // object, including occurrences under different sort keys. Repeats
-        // separated by another object must retain their navigation positions.
-        ids.dedup();
-        Ok(ids)
+        Ok(sorted)
     }
     fn subquery_driver(q: &crate::ks::sql::Select) -> crate::ks::sql::Select {
         use crate::ks::host::{Column, Projection};
