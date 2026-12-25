@@ -189,11 +189,35 @@ fn config(
         .collect()
 }
 impl Runtime<'_> {
-    pub(super) fn get_find_objects(&mut self, values: &[Value]) -> Result<Value, Fault> {
-        if values.len()>3 || values.iter().take(2).any(|v|!matches!(v,Value::Null))
-            || values.get(2).is_some_and(|v|!matches!(v,Value::Null|Value::Bool(_))) {
+    fn valid_find_objects_client_flag(value: &Value) -> bool {
+        match value {
+            // Older KS libraries pass the optional client flag as a numeric
+            // 0/1 value, while newer ones pass a Boolean.  Both are the same
+            // host contract.  Do not accept arbitrary numbers because that
+            // would hide a malformed call and change the native error path.
+            Value::Null | Value::Bool(_) => true,
+            Value::Number(number) => match number {
+                Number::Integer(value) => matches!(value, 0 | 1),
+                Number::Real(value) => value.is_finite() && (*value == 0.0 || *value == 1.0),
+            },
+            _ => false,
+        }
+    }
+
+    fn validate_find_objects_arguments(values: &[Value]) -> Result<(), Fault> {
+        if values.len() > 3
+            || values.iter().take(2).any(|value| !matches!(value, Value::Null))
+            || values
+                .get(2)
+                .is_some_and(|value| !Self::valid_find_objects_client_flag(value))
+        {
             return Err("GetFindObjects optional arguments not implemented".into());
         }
+        Ok(())
+    }
+
+    pub(super) fn get_find_objects(&mut self, values: &[Value]) -> Result<Value, Fault> {
+        Self::validate_find_objects_arguments(values)?;
         let Value::Application(app) = self.get("Application")? else {
             return Err("FindObjects application missing".into());
         };
@@ -217,7 +241,7 @@ impl Runtime<'_> {
             )?
         };
         let defer = !self.document_write_allowed && !self.scheduled_request
-            && crate::ks_policy::enabled(crate::ks_policy::Shortcut::LazyTopicFilters);
+            && crate::ks_policy::fast_paths_enabled();
         for id in ids {
             let record = self.read_document(id, 0)?;
             for field in record
@@ -1218,5 +1242,49 @@ impl Runtime<'_> {
             }
         }
         Ok((code, headers))
+    }
+}
+
+#[cfg(test)]
+mod find_objects_argument_tests {
+    use super::{Runtime, Value};
+
+    #[test]
+    fn accepts_boolean_and_numeric_client_flags() {
+        for value in [
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::integer(0),
+            Value::integer(1),
+            Value::real(0.0),
+            Value::real(1.0),
+        ] {
+            assert!(Runtime::valid_find_objects_client_flag(&value));
+        }
+    }
+
+    #[test]
+    fn rejects_non_boolean_numeric_flags_and_non_null_filters() {
+        assert!(!Runtime::valid_find_objects_client_flag(&Value::integer(2)));
+        assert!(!Runtime::valid_find_objects_client_flag(&Value::String("1".into())));
+        assert!(Runtime::validate_find_objects_arguments(&[
+            Value::Null,
+            Value::Null,
+            Value::integer(1),
+        ])
+        .is_ok());
+        assert!(Runtime::validate_find_objects_arguments(&[
+            Value::String("filter".into()),
+            Value::Null,
+            Value::integer(1),
+        ])
+        .is_err());
+        assert!(Runtime::validate_find_objects_arguments(&[
+            Value::Null,
+            Value::Null,
+            Value::integer(2),
+        ])
+        .is_err());
     }
 }

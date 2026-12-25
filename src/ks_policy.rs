@@ -1,6 +1,7 @@
-//! Optional shortcuts over stored KS algorithms. Platform support and ordinary
-//! SQL/VM optimizations are independent of this policy. Fixed before workers
-//! start so compiled functions, shared graphs and caches cannot mix policies.
+//! Shared policy for algorithmic KS/K-SQL fast paths. Platform support,
+//! permissions, transactions and JIT selection are independent of this policy.
+//! It is fixed before workers start so compiled functions, shared graphs and
+//! caches cannot mix policies.
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,7 +20,10 @@ impl Mode {
         }
     }
     pub(crate) fn text(self) -> &'static str {
-        match self { Self::Optimized => "optimized", Self::Stock => "stock" }
+        match self {
+            Self::Optimized => "optimized",
+            Self::Stock => "stock",
+        }
     }
     pub(crate) fn title(self) -> &'static str {
         match self {
@@ -27,29 +31,46 @@ impl Mode {
             Self::Stock => "Штатные алгоритмы KS",
         }
     }
-}
 
-// Every algorithm shortcut must opt in here and be documented in the settings
-// help. Do not gate access checks, crash recovery or portable host APIs here.
-#[derive(Clone, Copy)]
-pub(crate) enum Shortcut {
-    EmptyRegistry,
-    DeleteTraversal,
-    SchemaIteration,
-    LazyTopicFilters,
+    #[inline]
+    pub(crate) fn allows_fast_paths(self) -> bool {
+        matches!(self, Self::Optimized)
+    }
 }
 
 static ACTIVE: OnceLock<Mode> = OnceLock::new();
 
 pub(crate) fn initialize(mode: Mode) -> std::io::Result<()> {
-    ACTIVE.set(mode).map_err(|_| std::io::Error::other("KS execution policy already initialized"))
+    ACTIVE
+        .set(mode)
+        .map_err(|_| std::io::Error::other("KS execution policy already initialized"))
 }
 
-pub(crate) fn enabled(shortcut: Shortcut) -> bool {
-    match shortcut {
-        Shortcut::EmptyRegistry | Shortcut::DeleteTraversal | Shortcut::SchemaIteration
-        | Shortcut::LazyTopicFilters => {
-            ACTIVE.get().copied().unwrap_or_default() == Mode::Optimized
+/// Returns whether shared interpreter and SQL algorithms may use a fast path.
+/// The decision is made once before workers start. JIT remains an independent
+/// opt-in because it compiles semantically equivalent bytecode and may be
+/// useful with either SQL compatibility mode. Form-specific names must not be
+/// checked here: a fast path is enabled by its semantics and data shape, while
+/// access checks and write transactions stay on the stock path.
+#[inline]
+pub(crate) fn fast_paths_enabled() -> bool {
+    ACTIVE
+        .get()
+        .copied()
+        .unwrap_or_default()
+        .allows_fast_paths()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_text_round_trip() {
+        for mode in [Mode::Optimized, Mode::Stock] {
+            assert_eq!(Mode::parse(mode.text()).unwrap(), mode);
+            assert!(!mode.title().is_empty());
+            assert_eq!(mode.allows_fast_paths(), mode == Mode::Optimized);
         }
     }
 }

@@ -97,7 +97,7 @@ impl Cursor {
         if runtime.with_objects.is_empty()
             && runtime.instruction_limit.is_none()
             && (runtime.scopes.len() > 1 || runtime.request_baseline.is_none())
-            && crate::ks_policy::enabled(crate::ks_policy::Shortcut::SchemaIteration)
+            && crate::ks_policy::fast_paths_enabled()
         {
             self.filter = guarded_kind(binding, name, body);
         }

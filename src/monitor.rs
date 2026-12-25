@@ -229,6 +229,7 @@ impl Monitor {
     }
     pub fn response_error(&self, id: u64, response: &crate::server::Response) {
         if !matches!(response.status.as_bytes().first(), Some(b'4' | b'5')) || response.status.starts_with("401 ") { return; }
+        if response.status.starts_with("499 ") { return; }
         let context = {
             let mut inner = self.inner.lock().unwrap();
             let Some(e) = inner.active.get_mut(&id) else { return };

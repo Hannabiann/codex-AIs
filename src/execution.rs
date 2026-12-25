@@ -85,3 +85,24 @@ pub fn lock<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, 
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{cancelled, committed, Control, Scope};
+    use std::sync::Arc;
+
+    #[test]
+    fn cancellation_is_scoped_to_one_request() {
+        assert!(!cancelled());
+        let control = Arc::new(Control::default());
+        {
+            let _scope = Scope::enter(control.clone());
+            assert!(!cancelled());
+            committed();
+            assert_eq!(control.commits(), 1);
+            control.cancel();
+            assert!(cancelled());
+        }
+        assert!(!cancelled());
+    }
+}

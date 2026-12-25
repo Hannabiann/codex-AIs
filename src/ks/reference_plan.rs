@@ -895,7 +895,7 @@ impl Runtime<'_> {
             || self.instruction_limit.is_some()
             || self.scheduled_request
             || !self.with_objects.is_empty()
-            || !crate::ks_policy::enabled(crate::ks_policy::Shortcut::DeleteTraversal)
+            || !crate::ks_policy::fast_paths_enabled()
         {
             return Ok(false);
         }

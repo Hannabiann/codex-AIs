@@ -9,6 +9,8 @@ use std::{
 };
 
 pub(super) fn find_archiver(root: &Path) -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    let _ = root;
     #[cfg(windows)]
     let candidates = vec![
         root.join("swapsend/7za.exe"),
@@ -21,6 +23,15 @@ pub(super) fn find_archiver(root: &Path) -> Option<PathBuf> {
         .collect::<Vec<_>>();
     candidates.into_iter().find(|p| p.is_file())
 }
+
+struct TemporaryArchive(PathBuf);
+
+impl Drop for TemporaryArchive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn run(access: &Access, args: &[String]) -> Result<String, Fault> {
     let work = access.work.as_ref().ok_or("Exchange workspace missing")?;
     let stdout = work.join(".archive-stdout");
@@ -208,11 +219,13 @@ pub(super) fn unpack(access: &Access, name: &str) -> Result<(), Fault> {
             return Err("Неполный комплект томов 7z".into());
         }
         let joined = format!("assembled_{}.7z", SERIAL.fetch_add(1, Ordering::Relaxed));
+        let temporary_path = work.join(&joined);
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(work.join(&joined))
+            .open(&temporary_path)
             .map_err(|e| e.to_string())?;
+        let _temporary = TemporaryArchive(temporary_path);
         let mut total = 0u64;
         for (_, path) in parts {
             let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
@@ -238,6 +251,8 @@ pub(super) fn unpack(access: &Access, name: &str) -> Result<(), Fault> {
         }
         output.sync_all().map_err(|e| e.to_string())?;
         drop(output);
+        // The assembled file is an internal transport artifact. The guard
+        // removes it after successful extraction and on every error path.
         return unpack(access, &joined);
     }
     let path = work.join(name);
@@ -374,4 +389,47 @@ fn publish_file(
     })();
     let _ = std::fs::remove_file(temp);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{volume_size, xml_name, TemporaryArchive};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn accepts_only_bounded_xml_object_names() {
+        assert!(xml_name("a_1.xml"));
+        assert!(xml_name("a_00042.xml"));
+        assert!(!xml_name("a_.xml"));
+        assert!(!xml_name("a_1.XML"));
+        assert!(!xml_name("a_1.xml.bak"));
+        assert!(!xml_name("a_x.xml"));
+    }
+
+    #[test]
+    fn parses_archive_volume_sizes_consistently() {
+        assert_eq!(volume_size("1024").unwrap(), 1024);
+        assert_eq!(volume_size("1K").unwrap(), 1024);
+        assert_eq!(volume_size("2m").unwrap(), 2 * 1024 * 1024);
+        assert!(volume_size("1023").is_err());
+        assert!(volume_size("129m").is_err());
+        assert!(volume_size("1kb").is_err());
+        assert!(volume_size("0").is_err());
+    }
+
+    #[test]
+    fn temporary_assembled_archive_is_removed_on_drop() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("codex-ais-archive-{nonce}.7z"));
+        fs::write(&path, b"temporary").expect("create temporary archive");
+        {
+            let _guard = TemporaryArchive(path.clone());
+            assert!(path.is_file());
+        }
+        assert!(!path.exists());
+    }
 }

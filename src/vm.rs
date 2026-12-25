@@ -98,7 +98,9 @@ fn create_runtime_mode<'a>(
     if let Some(startup) = engine.named(&dir.mapped_to, "startup").map_err(VmError)? {
         if let Err(e) = runtime.load_startup_record(&startup) {
             let diagnostic = runtime.take_error_diagnostic();
-            crate::runtime_logs::error_detail("KS startup", &format!("url={}/startup error={e}", dir.path), &diagnostic);
+            if !crate::execution::cancelled() {
+                crate::runtime_logs::error_detail("KS startup", &format!("url={}/startup error={e}", dir.path), &diagnostic);
+            }
             runtime.end_request();
             return Err(VmError(format!("{}/startup: {e}", dir.mapped_to)));
         }
@@ -279,7 +281,7 @@ impl Sessions {
         let _report = if crate::server::report_snapshot(dir, object, request) {
             let root = engine.volumes.first().and_then(|v| v.path.parent()).ok_or_else(|| VmError("Data root missing".into()))?;
             let cached = if object.eq_ignore_ascii_case("DeleteObject")
-                && crate::ks_policy::enabled(crate::ks_policy::Shortcut::DeleteTraversal) {
+                && crate::ks_policy::fast_paths_enabled() {
                 crate::deletion_preview::cached(request, &dir.path)
             } else { None };
             Some(match cached {
@@ -374,7 +376,7 @@ impl Sessions {
                 // KS/SQL scan runs; the runtime enables this only for mode=1.
                 || object.eq_ignore_ascii_case("regletters")
                 || object.eq_ignore_ascii_case("DeleteObject") && crate::server::deletion_preview(request)
-                    && crate::ks_policy::enabled(crate::ks_policy::Shortcut::DeleteTraversal))
+                    && crate::ks_policy::fast_paths_enabled())
                 && dir.mapped_to.eq_ignore_ascii_case("spb.dbs")
                 && matches!(request.method.as_str(), "GET" | "POST")
             {
@@ -451,7 +453,9 @@ impl Sessions {
             }else{drop(cascade);}
         }
         // Also restore on script/host errors, before any scheduled task can run.
-        if let Some(e) = result.as_ref().err().filter(|e| !crate::db::writer::cascade::is_conflict(&e.0)) {
+        if let Some(e) = result.as_ref().err().filter(|e| {
+            !crate::db::writer::cascade::is_conflict(&e.0) && !crate::execution::cancelled()
+        }) {
             let diagnostic = self.runtimes.get_mut(&dir.path).unwrap().take_error_diagnostic();
             if let Some((monitor, id)) = &request.monitor {
                 monitor.ks_error(*id, &request.target, &e.0, &diagnostic);
@@ -566,7 +570,9 @@ impl Sessions {
                 match create_runtime_mode(engine.clone(), dir.clone(), self.owner.is_some(), catalog, self.shared_catalogs.names.clone()) {
                     Ok(r) => r,
                     Err(e) => {
-                        crate::runtime_logs::error("KS initialization", &format!("{}: {}", dir.path, e.0));
+                        if !crate::execution::cancelled() {
+                            crate::runtime_logs::error("KS initialization", &format!("{}: {}", dir.path, e.0));
+                        }
                         if !crate::execution::cancelled() {
                             self.failures.insert(dir.path.clone(), e.0.clone());
                         }

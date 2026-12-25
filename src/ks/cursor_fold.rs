@@ -644,7 +644,7 @@ impl Runtime<'_> {
         }
         if self.instruction_limit.is_some()
             || self.profile_functions
-            || !crate::ks_policy::enabled(crate::ks_policy::Shortcut::EmptyRegistry)
+            || !crate::ks_policy::fast_paths_enabled()
         {
             return None;
         }

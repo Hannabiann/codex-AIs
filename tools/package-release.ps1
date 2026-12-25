@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [string] $Version,
     [string] $Binary = "target\release\codex-AIs.exe"
@@ -23,7 +23,8 @@ try {
     $sourceZip = Join-Path $temporary 'source.zip'
     git -C $repo archive --format=zip --output=$sourceZip HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Unable to create source archive' }
-    Expand-Archive -LiteralPath $sourceZip -DestinationPath $source -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($sourceZip, $source)
 
     foreach ($name in @('CHANGELOG.md','LICENSE','NOTICE','README.md','THIRD_PARTY_LICENSES.md')) {
         Copy-Item (Join-Path $source $name) (Join-Path $windows $name) -Force

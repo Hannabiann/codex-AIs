@@ -1211,7 +1211,13 @@ pub fn dispatch_http(
         Some(&mut |dir, oid| sessions.borrow_mut().read_record(engine.clone(), dir, oid)),
         Some(&mut |dir, name| sessions.borrow_mut().read_named(engine.clone(), dir, name)),
     )
-    .unwrap_or_else(|e| message("422 Unprocessable Content", e));
+    .unwrap_or_else(|e| {
+        if crate::execution::cancelled() {
+            message("499 Client Closed Request", "Клиент отключился")
+        } else {
+            message("422 Unprocessable Content", e)
+        }
+    });
     if response.status == "200 OK" {
         if let Some((code, headers)) = metadata {
             // The KS runtime has already decided whether streaming started
@@ -1256,6 +1262,7 @@ pub fn dispatch_http(
                 416 => "416 Range Not Satisfiable",
                 417 => "417 Expectation Failed",
                 418 => "418 I'm a teapot",
+                499 => "499 Client Closed Request",
                 422 => "422 Unprocessable Content",
                 429 => "429 Too Many Requests",
                 500 => "500 Internal Server Error",
@@ -1703,6 +1710,7 @@ async fn connection(
             };
             match read {
                 Ok(Ok(0)) | Err(_) => return Ok(()),
+                Ok(Err(e)) if client_disconnect_error(&e) => return Ok(()),
                 Ok(Err(e)) => return Err(e),
                 Ok(Ok(n)) => pending.extend_from_slice(&buffer[..n]),
             }
@@ -1724,7 +1732,7 @@ async fn connection(
             id,
             &status_checks,
             &settings,
-            control,
+            control.clone(),
             // At the connection limit finish this response with Connection:
             // close, so active keep-alive clients cannot monopolize all slots.
             sequence < 999 && connections.available_permits() > 0,
@@ -1736,6 +1744,9 @@ async fn connection(
         {
             Ok(true) => {}
             Ok(false) => return Ok(()),
+            Err(e) if control.cancelled() || client_disconnect_error(&e) => {
+                return Ok(());
+            }
             Err(e) => {
                 monitor.response_error(id, &message("500 Internal Server Error", format!("HTTP transport: {e}")));
                 monitor.finish(id, "ошибка передачи HTTP", crate::monitor::State::Error);
@@ -1744,6 +1755,47 @@ async fn connection(
         }
     }
     Ok(())
+}
+fn client_disconnect_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+    ) || error.raw_os_error() == Some(10054)
+}
+
+#[cfg(test)]
+mod connection_error_tests {
+    use super::client_disconnect_error;
+    use std::io;
+
+    #[test]
+    fn recognises_client_side_transport_closures() {
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NotConnected,
+        ] {
+            assert!(client_disconnect_error(&io::Error::from(kind)));
+        }
+        assert!(!client_disconnect_error(&io::Error::from(io::ErrorKind::TimedOut)));
+    }
+
+    #[test]
+    fn preserves_real_read_errors() {
+        assert!(!client_disconnect_error(&io::Error::new(
+            io::ErrorKind::Other,
+            "disk or socket failure",
+        )));
+    }
+
+    #[test]
+    fn recognises_windows_reset_code_without_windows_build() {
+        assert!(client_disconnect_error(&io::Error::from_raw_os_error(10054)));
+    }
 }
 async fn admission_disconnected(stream: &TcpStream) {
     let mut byte = [0u8; 1];
