@@ -327,11 +327,10 @@ pub(super) fn candidate_from_image(
 pub(super) fn test_indexes(path: &Path) -> Result<Vec<(u16, u16)>, String> {
     let mut index = super::super::mainkey::MainKey::open(path)?;
     let schema = crate::db::writer::cascade::read_schema(&mut index)?;
-    let entries = index.entries(1_000_000)?;
     let mut errors = Vec::new();
-    for entry in entries.iter().filter(|e| e.block != u32::MAX) {
-        if index.record(*entry).is_err() { errors.push((u16::MAX, 0)); }
-    }
+    // Catalog DB4 files contain valid service records and opaque registry
+    // payloads. TestIndexes validates native index trees below. Ordinary
+    // record decoding remains covered by the KS audit command.
     for descriptor in index.writer_parts().1.chunks_exact(10) {
         let area = u16at(descriptor, 6);
         let attr = u16at(descriptor, 8);

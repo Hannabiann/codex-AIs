@@ -62,6 +62,21 @@ pub(crate) fn path_signature(path: &Path) -> Result<u64, String> {
     Ok(hasher.finish())
 }
 
+/// Cheap marker for the read path. A full identity probe is only needed when
+/// this marker changes or the periodic replacement check is due.
+pub(crate) fn path_metadata_signature(path: &Path) -> Result<u64, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    meta.len().hash(&mut hasher);
+    if let Ok(modified) = meta.modified() {
+        if let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH) {
+            duration.as_secs().hash(&mut hasher);
+            duration.subsec_nanos().hash(&mut hasher);
+        }
+    }
+    Ok(hasher.finish())
+}
+
 #[cfg(windows)]
 pub(crate) fn same_file(a: &File, b: &File) -> bool {
     matches!((identity(a), identity(b)), (Ok(id), Ok(other)) if id.1 != 0 && id == other)

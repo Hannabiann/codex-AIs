@@ -113,6 +113,10 @@ pub struct Contexts<E> {
     writable: std::collections::BTreeSet<String>,
     user_administration: bool,
     write_epoch: Cell<u64>,
+    volume_signatures: Cell<u64>,
+    volume_metadata: Cell<u64>,
+    last_metadata_probe: Cell<Option<std::time::Instant>>,
+    last_external_probe: Cell<Option<std::time::Instant>>,
     engine: E,
     extra: Db4Engine,
     root: PathBuf,
@@ -221,6 +225,10 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
                 Default::default()
             },
             write_epoch: Cell::new(super::writer::epoch()),
+            volume_signatures: Cell::new(0),
+            volume_metadata: Cell::new(0),
+            last_metadata_probe: Cell::new(None),
+            last_external_probe: Cell::new(None),
             engine,
             extra: Db4Engine::default(),
             root,
@@ -616,7 +624,48 @@ impl<E: Deref<Target = Db4Engine>> Contexts<E> {
     }
     fn refresh_writes(&self) {
         let current = super::writer::epoch();
-        if self.write_epoch.replace(current) != current {
+        let now = std::time::Instant::now();
+        let metadata_due = self.last_metadata_probe.get().is_none_or(|last| {
+            now.duration_since(last) >= std::time::Duration::from_millis(250)
+        });
+        let metadata_changed = if metadata_due {
+            let mut metadata = 0xcbf29ce484222325u64;
+            for (scope, mounts) in &self.scopes {
+                for mount in mounts {
+                    let path = super::script_volume_path(&self.root, &mount.key);
+                    let marker = crate::file_identity::path_metadata_signature(&path).unwrap_or(0);
+                    metadata ^= marker
+                        .wrapping_add((*scope as u64).rotate_left(17))
+                        .wrapping_add((mount.volume.id as u64).rotate_left(31));
+                    metadata = metadata.wrapping_mul(0x100000001b3);
+                }
+            }
+            self.last_metadata_probe.set(Some(now));
+            self.volume_metadata.replace(metadata) != metadata
+        } else {
+            false
+        };
+        let due = self.last_external_probe.get().is_none_or(|last| {
+            now.duration_since(last) >= std::time::Duration::from_millis(500)
+        });
+        let external_changed = if metadata_changed || due {
+            let mut signature = 0xcbf29ce484222325u64;
+            for (scope, mounts) in &self.scopes {
+                for mount in mounts {
+                    let path = super::script_volume_path(&self.root, &mount.key);
+                    let marker = crate::file_identity::path_signature(&path).unwrap_or(0);
+                    signature ^= marker
+                        .wrapping_add((*scope as u64).rotate_left(17))
+                        .wrapping_add((mount.volume.id as u64).rotate_left(31));
+                    signature = signature.wrapping_mul(0x100000001b3);
+                }
+            }
+            self.last_external_probe.set(Some(now));
+            self.volume_signatures.replace(signature) != signature
+        } else {
+            false
+        };
+        if self.write_epoch.replace(current) != current || external_changed {
             self.record_mounts.borrow_mut().clear();
             *self.records.borrow_mut() = RecordCache::default();
             self.queries.borrow_mut().clear();
