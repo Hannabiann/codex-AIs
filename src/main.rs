@@ -51,7 +51,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
              Start the HTTP server without arguments or use serve.\n\
              KODEKS_DATA_DIR selects the data directory. KODEKS_TRACE=1 traces library loads.\n\n\
              Inspection\n  inspect\n  diagnose [URL] (default /20a/)\n  inspect-schema VOLUME [AREA]\n  lookup-oid VOLUME OID\n  inspect-oid VOLUME OID\n\n\
-             KS tools\n  compile-ks SOURCE OUTPUT [utf8|cp1251]\n  check-ks FILE [utf8|cp1251]\n  run-ks FILE [utf8|cp1251]\n  check-ks-code BYTECODE_FILE\n  run-ks-code BYTECODE_FILE\n  audit-ks VOLUME\n  audit-ks-code VOLUME [EXPORT_DIRECTORY]\n  audit-kod-code VOLUME\n\n\
+             KS tools\n  compile-ks SOURCE OUTPUT [utf8|cp1251]\n  check-ks FILE [utf8|cp1251]\n  run-ks FILE [utf8|cp1251]\n  check-ks-code BYTECODE_FILE\n  run-ks-code BYTECODE_FILE\n  audit-ks VOLUME\n  audit-ks-code VOLUME [EXPORT_DIRECTORY]\n  audit-kod-code VOLUME\n  test-indexes VOLUME_PATH\n  reindex VOLUME_PATH\n\n\
              Export\n  export-kod VOLUME OID OUTPUT.kod (offline volume, new file only)\n  extract VOLUME OBJECT source|code OUTPUT\n  extract-oid VOLUME OID OUTPUT\n  preview-oid VOLUME OID OUTPUT.html\n  export-attr VOLUME OID ATTR_ID WIRE_TYPE raw|metadata|rtf OUTPUT\n\n\
              Recovery\n  recover DATA_ROOT [--dry-run]"
         );
@@ -118,6 +118,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        return Ok(());
+    }
+    if command == "test-indexes" {
+        let path = args.get(2).ok_or("usage: test-indexes VOLUME_PATH")?;
+        let errors = db::writer::test_indexes(std::path::Path::new(path))?;
+        if errors.is_empty() { println!("Index test passed: no broken indexes"); }
+        else {
+            for (area, attr) in &errors { println!("broken index: area={area}, attr={attr}"); }
+            return Err("index test found broken indexes".into());
+        }
+        return Ok(());
+    }
+    if command == "reindex" {
+        let path = args.get(2).ok_or("usage: reindex VOLUME_PATH")?;
+        db::writer::reindex(std::path::Path::new(path))?;
+        println!("Reindex completed: {path}");
         return Ok(());
     }
     if command == "inspect-word-index" {

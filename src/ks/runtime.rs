@@ -3302,9 +3302,12 @@ impl<'a> Runtime<'a> {
             }
         }
         if let Value::Database(db) = &base {
-            if matches!(key.as_str(), "NumberOfVolums" | "Lock" | "Unlock" | "Open" | "Remove" | "OpenExclusive" | "Create" | "FindAllValuesByAttribute") {
+            if matches!(key.as_str(), "NumberOfVolums" | "Lock" | "Unlock" | "Open" | "Remove" | "OpenExclusive" | "Create" | "Reindex" | "FindAllValuesByAttribute") {
                 return Ok(Value::DatabaseMethod(db.clone(), key));
             }
+        }
+        if matches!(&base, Value::Volume(..)) && matches!(key.as_str(), "TestIndexes" | "Reindex") {
+            return Ok(Value::Native(format!("volume.{key}")));
         }
         if let Value::RichField(text) = &base {
             if matches!(key.as_str(), "InsertText" | "InsertTable" | "Insert" | "TextLength" | "InsertList" | "MarkContext") {
@@ -3389,7 +3392,7 @@ impl<'a> Runtime<'a> {
         // Native String dispatches named methods directly. Reading s.substring
         // as a value returns undefined; it does not produce a bound function.
         if let Value::String(text) = &base {
-            if matches!(key.as_str(), "match" | "replace" | "split" | "charAt" | "charCodeAt" | "substring"
+            if matches!(key.as_str(), "match" | "replace" | "split" | "charAt" | "charCodeAt" | "substring" | "substr" | "startsWith"
                 | "indexOf" | "lastIndexOf" | "trim" | "toLowerCase" | "toUpperCase"
                 | "toString" | "localeCompare" | "isDigit" | "isChar" | "translate" | "arg") {
                 return Ok(Value::StringMethod(text.clone(), key));
@@ -5015,6 +5018,20 @@ impl<'a> Runtime<'a> {
                 if method == "FindAllValuesByAttribute" {
                     return self.list_attribute_values(scope, &values);
                 }
+                if method == "Reindex" {
+                    if values.len() > 1 {
+                        return Err("DataBase.Reindex expects an optional volume path".into());
+                    }
+                    let path = values.first().map(Value::text).unwrap_or_default();
+                    let host = self.dbhost.as_ref().ok_or("DataBase.Reindex requires database host")?;
+                    if path.trim().is_empty() || path.trim() == "." {
+                        let ids = host.borrow().volumes(scope)?.into_iter().map(|v| v.id).collect::<Vec<_>>();
+                        for id in ids { host.borrow_mut().reindex(scope, id).map_err(Fault::Host)?; }
+                    } else {
+                        host.borrow_mut().reindex_path(scope, &path).map_err(Fault::Host)?;
+                    }
+                    return Ok(Value::Null);
+                }
                 if method == "Remove" {
                     let [Value::Volume(owner, id)] = values.as_slice() else {
                         return Err(Fault::Script(Value::String(
@@ -5031,7 +5048,34 @@ impl<'a> Runtime<'a> {
                         .map_err(|s| Fault::Script(Value::String(s.into())))?;
                     return Ok(Value::Null);
                 }
-                if method != "Open" {
+                if method == "Create" {
+                    if values.len() != 2 {
+                        return Err("DataBase.Create expects a destination and a template Volume".into());
+                    }
+                    let path = match &values[0] {
+                        Value::String(_) | Value::FilePath(_) => values[0].text(),
+                        _ => return Err(Fault::api(672, "File not found")),
+                    };
+                    let Value::Volume(owner, template) = &values[1] else {
+                        return Err(Fault::Script(Value::String(
+                            "DataBase.Create expects a template Volume".into(),
+                        )));
+                    };
+                    let map_err = |e| match e {
+                        OpenError::Api(code, s) => Fault::api(code, s),
+                        OpenError::Io(s) | OpenError::Schema(s) => Fault::Script(Value::String(s.into())),
+                        OpenError::Unsupported(s) => Fault::Host(s),
+                    };
+                    let v = self
+                        .dbhost
+                        .as_ref()
+                        .ok_or("DataBase.Create requires database host")?
+                        .borrow_mut()
+                        .create_from_template(scope, &path, *owner, template.id)
+                        .map_err(map_err)?;
+                    return Ok(Value::Volume(scope, v));
+                }
+                if method != "Open" && method != "OpenExclusive" {
                     return Err(format!("DataBase.{method} is not implemented").into());
                 }
                 if values.is_empty() || values.len() > 5 {
@@ -5041,13 +5085,20 @@ impl<'a> Runtime<'a> {
                     return Err(Fault::api(672, "File not found"));
                 }
                 let path = values[0].text();
-                let flags = values[1..]
+                let mut flags = values[1..]
                     .iter()
                     .map(|v| match v {
                         Value::Bool(b) => Ok(*b),
                         _ => Err(Fault::api(7002, "Base.Open flags must be Boolean")),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                if method == "OpenExclusive" {
+                    if values.len() != 1 {
+                        return Err("DataBase.OpenExclusive expects only a path".into());
+                    }
+                    flags.clear();
+                    flags.push(true);
+                }
                 let map_err = |e| match e {
                     OpenError::Api(code, s) => Fault::api(code, s),
                     OpenError::Io(s) | OpenError::Schema(s) => Fault::Script(Value::String(s.into())),
@@ -5071,6 +5122,48 @@ impl<'a> Runtime<'a> {
                 )
                 .map_err(map_err)?;
                 Ok(Self::database(Some(Arc::new(schema)), scope))
+            }
+            Value::Native(method) if method == "volume.TestIndexes" || method == "volume.Reindex" => {
+                let Some(Value::Volume(scope, volume)) = receiver else {
+                    return Err(Fault::api(7010, "Volume method requires a Volume receiver"));
+                };
+                if method == "volume.TestIndexes" {
+                    let errors = self.dbhost.as_ref().ok_or("Volume host not configured")?
+                        .borrow().test_indexes(scope, volume.id).map_err(Fault::Host)?;
+                    if errors.is_empty() { return Ok(Value::Null); }
+                    return Ok(array(errors.into_iter().map(|(area, attr)| array([
+                        Value::integer(i64::from(area)), Value::integer(i64::from(attr))
+                    ]))));
+                }
+                let callback = match values.first() {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Function(f)) => Some(f.clone()),
+                    Some(_) => return Err("Volume.Reindex callback must be a function".into()),
+                };
+                let mut events = Vec::new();
+                {
+                    self.dbhost.as_ref().ok_or("Volume host not configured")?
+                        .borrow_mut()
+                        .reindex_with_progress(scope, volume.id, &mut |step, done, all| {
+                            events.push((step, done, all));
+                        })
+                        .map_err(Fault::Host)?;
+                }
+                if let Some(callback) = callback {
+                    for (step, done, all) in events {
+                        self.invoke_values(
+                            callback.clone(),
+                            &[
+                                Value::integer(i64::from(step)),
+                                Value::integer(done as i64),
+                                Value::integer(all as i64),
+                            ],
+                            None,
+                            "Volume.Reindex.progress".into(),
+                        )?;
+                    }
+                }
+                Ok(Value::Null)
             }
             Value::ArrayMethod(o, name) if name == "search" => self.array_search(o, &values),
             Value::ArrayMethod(o, name) if matches!(name.as_str(), "splice" | "slice" | "shift" | "reverse" | "Delete") => self.array_mutation(o, &name, &values),
@@ -5178,6 +5271,31 @@ impl<'a> Runtime<'a> {
                             &s[start..end]
                         };
                         Ok(Value::String(text.into()))
+                    }
+                    "substr" => {
+                        // KS `substr` uses a start position and a character
+                        // length.  It is distinct from `substring`, whose
+                        // second argument is an end position.
+                        let len = s.chars().count();
+                        let start = num(0, 0)?.min(len);
+                        let count = num(1, len.saturating_sub(start))?;
+                        let end = start.saturating_add(count).min(len);
+                        let text = if s.is_ascii() {
+                            let a = start.min(s.len());
+                            let b = end.min(s.len());
+                            &s[a..b]
+                        } else {
+                            let a = s.char_indices().nth(start).map_or(s.len(), |(i, _)| i);
+                            let b = s.char_indices().nth(end).map_or(s.len(), |(i, _)| i);
+                            &s[a..b]
+                        };
+                        Ok(Value::String(text.into()))
+                    }
+                    "startsWith" => {
+                        let needle = string_methods::string_arg_text(values.first())?;
+                        let position = num(1, 0)?.min(s.chars().count());
+                        let start = s.char_indices().nth(position).map_or(s.len(), |(i, _)| i);
+                        Ok(Value::Bool(s[start..].starts_with(needle.as_ref())))
                     }
                     // KS isDigit examines the leading byte, not the whole string.
                     "isDigit" => Ok(Value::Bool(s.as_bytes().first().is_some_and(u8::is_ascii_digit))),

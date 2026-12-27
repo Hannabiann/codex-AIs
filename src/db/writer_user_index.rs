@@ -135,7 +135,7 @@ pub(super) fn title(record: &Record, schema: &Schema) -> Result<BTreeSet<Vec<u8>
         .flat_map(|s| words(s))
         .collect())
 }
-fn profile(record: &Record, schema: &Schema) -> Result<BTreeMap<Vec<u8>, u32>, String> {
+pub(super) fn profile(record: &Record, schema: &Schema) -> Result<BTreeMap<Vec<u8>, u32>, String> {
     let title = title(record, schema)?;
     Ok(if super::kod::executable(record.area) { ks_words::profile(record) }
         else { title.into_iter().map(|w| (w, 0x600)).collect() })

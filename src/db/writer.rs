@@ -356,15 +356,60 @@ pub(crate) fn generation(path: &Path) -> u64 {
     if let Some(generation) = report::generation(path) { return generation; }
     committed_generation(path)
 }
+
+/// Include the on-disk image in the generation used by read caches.
+///
+/// KDB performs the nightly merge outside this process. It can replace a
+/// `workbase` file while Codex-AIs is stopped, or while a long-lived process
+/// still has an executor that has not touched that volume since the previous
+/// request. The in-process publication counter cannot observe that operation.
+/// A stable filesystem signature lets the normal cache invalidation path see
+/// the external publication without making Rust responsible for the KDB job.
+fn external_generation(path: &Path) -> u64 {
+    crate::file_identity::path_signature(path).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod external_generation_tests {
+    use super::external_generation;
+    use std::{fs, thread, time::Duration};
+
+    #[test]
+    fn detects_external_volume_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "codex-external-volume-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("work.db4");
+        fs::write(&path, b"old-image").unwrap();
+        let first = external_generation(&path);
+        thread::sleep(Duration::from_millis(2));
+        fs::write(&path, b"new-image-after-kdb").unwrap();
+        let second = external_generation(&path);
+        let _ = fs::remove_dir_all(root);
+        assert_ne!(first, second);
+    }
+}
+
 /// For indexes built with MainKey::open_committed, never private images.
 pub(super) fn committed_generation(path: &Path) -> u64 {
-    if EPOCH.load(Ordering::Acquire) == 0 { return 0; }
     let key = path_key(path);
-    writes()
+    let internal = writes()
         .lock()
         .ok()
         .and_then(|s| s.generations.get(&key).copied())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let external = external_generation(path);
+    if internal == 0 {
+        external
+    } else {
+        internal.rotate_left(17) ^ external
+    }
 }
 /// Call before releasing PUBLICATION: readers and shared query caches must
 /// observe the new generation together with the newly published file image.
@@ -640,6 +685,52 @@ fn check_volume_budget(path: &Path) -> Result<(), String> {
         return Err("active DB40 write volume exceeds 256 MiB transaction budget".into());
     }
     Ok(())
+}
+
+/// Read-only validation used by the native Volume.TestIndexes host API.
+pub(crate) fn test_indexes(path: &Path) -> Result<Vec<(u16, u16)>, String> {
+    index_delta::test_indexes(path)
+}
+
+/// Rebuild all secondary indexes and publish the result through the same
+/// journal, backup and publication path as ordinary document writes.
+pub(crate) fn reindex(path: &Path) -> Result<(), String> {
+    reindex_with_progress(path, &mut |_, _, _| {})
+}
+
+/// Rebuild all secondary indexes and emit the four progress stages used by
+/// the legacy KDB `reindex.ks` callback contract.
+pub(crate) fn reindex_with_progress(
+    path: &Path,
+    progress: &mut dyn FnMut(u32, u64, u64),
+) -> Result<(), String> {
+    report::writable()?;
+    ensure_recovered(path)?;
+    let _mutation = crate::execution::lock(&MUTATIONS)?;
+    let _publication = crate::execution::Publication::enter()?;
+    let started = std::time::Instant::now();
+    let _lock = volume_lock(path)?;
+    recover_locked(path)?;
+    check_volume_budget(path)?;
+    progress(6655, 0, 4);
+    let old = read_image(path)?;
+    progress(6655, 1, 4);
+    // `Volume.Reindex` is an explicit rebuild operation in KDB. It rewrites
+    // a valid volume too. The technology script obtains idempotent behaviour
+    // by calling `TestIndexes` first and skipping this method when there are
+    // no errors. Keep that policy at the script layer rather than changing
+    // the host API contract.
+    progress(6656, 1, 4);
+    let bytes = index_delta::reindex_image(path, old.clone())?;
+    progress(6656, 2, 4);
+    progress(9032, 2, 4);
+    progress(9032, 3, 4);
+    progress(9014, 3, 4);
+    let result = publish_checked(path, old, std::sync::Arc::new(bytes), started);
+    if result.is_ok() {
+        progress(9014, 4, 4);
+    }
+    result
 }
 /// Windows can fail between the two renames inside ReplaceFileW. Keep its
 /// rollback name and our already-synced backup until a complete image is again

@@ -479,7 +479,7 @@ pub(super) fn row_method(name: &str) -> bool {
     row_getter(name) || matches!(name,
         "close" | "findColumn" | "clearWarnings" | "next" | "prev" |
         "afterLast" | "beforeFirst" | "isAfterLast" | "isBeforeFirst" |
-        "absolute" | "_getEstimatedSize" | "_searchByPrefix" | "_isExistOID")
+        "absolute" | "isEmpty" | "getSize" | "_getEstimatedSize" | "_searchByPrefix" | "_isExistOID")
 }
 
 // A registered but unavailable JDBC operation raises 7010 with an empty
@@ -808,7 +808,7 @@ impl Handle {
                 if r.closed || connection.closed {
                     return Err("SQL result/connection closed".into());
                 }
-                if matches!(method, "next" | "prev" | "absolute" | "_getEstimatedSize") {
+                if matches!(method, "next" | "prev" | "absolute" | "getSize" | "_getEstimatedSize") {
                     r.join.check_comparison()?;
                 }
                 if r.expressions && row_getter(method) {
@@ -822,6 +822,8 @@ impl Handle {
                 match method {
                     "isBeforeFirst" => Ok(V::Bool(r.before_first())),
                     "isAfterLast" => Ok(V::Bool(r.after_last()?)),
+                    "isEmpty" => Ok(V::Bool(r.len()? == 0)),
+                    "getSize" if args.is_empty() => Ok(V::Number(r.len()? as f64)),
                     "_searchByPrefix" => {
                         let text = match args {
                             [] | [Arg::Null] => "",

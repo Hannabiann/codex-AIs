@@ -253,6 +253,73 @@ fn resource_path<'a>(path: &'a str, dir: &VirtualDir) -> Option<&'a str> {
     let tail = path.get(dir.path.trim_end_matches('/').len()..)?.trim_matches('/');
     (tail.contains('/') && !tail.contains('=')).then_some(tail)
 }
+
+/// The legacy document shell treats a frame request without an explicit
+/// document number as the empty document (`nd=0`).  The stored KS handler
+/// expects that binding to be present before it calls `MakeDoc`.  Normalize
+/// only the three document-frame entry points, leaving arbitrary scripts and
+/// their query strings unchanged.
+fn normalize_document_frame_target(target: &str) -> String {
+    let Some((path, query)) = target.split_once('?') else { return target.to_owned(); };
+    let first = query.split('&').find(|part| !part.is_empty()).unwrap_or("");
+    if !matches!(first.to_ascii_lowercase().as_str(), "d" | "hdoc" | "doc")
+        || query.split('&').any(|part| part.split_once('=').is_some_and(|(key, _)| key.eq_ignore_ascii_case("nd")))
+    {
+        return target.to_owned();
+    }
+    format!("{path}?{query}&nd=0")
+}
+
+fn empty_document_shell() -> Response {
+    let html = concat!(
+        "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">\x20\x20\n",
+        "<HTML>\x20\x20\n",
+        "<HEAD>\x20\x20\n",
+        "<META HTTP-EQUIV=\"GENERATOR\" content=\"KODEKS HTTP\">\x20\x20\n",
+        "<META HTTP-EQUIV=\"Content-Type\" content=\"text/html; CHARSET=windows-1251\">\n",
+        "<TITLE>\x20\x20\n",
+        "Без наименования\x20\x20\n",
+        "</TITLE>\x20\x20\n",
+        "\t<LINK rel=\"stylesheet\" type=\"text/css\" href=\"20a?styles.css\">\n",
+        "</HEAD>\x20\x20\n\n",
+        "<FRAMESET ROWS=51,* BORDER=0 FRAMEBORDER=\"NO\" FRAMESPACING=0 >\x20\x20\n",
+        " <FRAME SRC=\"20a?bar&nd=0\" NAME=\"menu\" id=\"menu\" NORESIZE SCROLLING=\"NO\" MARGINWIDTH=4 MARGINHEIGHT=0 FRAMEBORDER=0>\x20\x20\n",
+        " <FRAME SRC=\"20a?hdoc&nd=0\" NAME=\"hdoc\" id=\"hdoc\" FRAMEBORDER=1>\x20\x20\n",
+        " <NOFRAMES>\x20\x20\n",
+        "  Ваш браузер не поддерживает фреймы\x20\x20\n",
+        " </NOFRAMES>\x20\x20\n",
+        "</FRAMESET>\x20\x20\n",
+        "</HTML>\x20\x20\n",
+    );
+    Response {
+        status: "200 OK",
+        mime: "text/html; charset=windows-1251",
+        body: encoding_rs::WINDOWS_1251.encode(html).0.into_owned(),
+        location: None,
+        headers: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod document_frame_target_tests {
+    use super::{empty_document_shell, normalize_document_frame_target};
+
+    #[test]
+    fn adds_empty_document_number_to_frame_shells() {
+        assert_eq!(normalize_document_frame_target("/20a?d"), "/20a?d&nd=0");
+        assert_eq!(normalize_document_frame_target("/20a?hdoc&prevDoc=1"), "/20a?hdoc&prevDoc=1&nd=0");
+        assert_eq!(normalize_document_frame_target("/20a?doc&nd=7"), "/20a?doc&nd=7");
+        assert_eq!(normalize_document_frame_target("/20a?statcard171"), "/20a?statcard171");
+    }
+
+    #[test]
+    fn empty_shell_uses_windows_1251_bytes() {
+        let body = empty_document_shell().body;
+        assert!(body.windows(2).any(|w| w == [0xC1, 0xE5]));
+        assert!(!String::from_utf8_lossy(&body).contains("&#65533;"));
+    }
+}
+
 /// No global name fallback: requests cannot accidentally execute a module from another volume.
 pub fn route(engine: &Db4Engine, target: &str) -> Response {
     if target == "/health" {
@@ -316,6 +383,18 @@ fn route_inner(
     let mut name = object_name(&path, query, dir)?;
     let root = path.trim_end_matches('/').eq_ignore_ascii_case(dir.path.trim_end_matches('/'));
     let first = query.split('&').find(|p| !p.is_empty()).unwrap_or("");
+    let first_name = first.split('=').next().unwrap_or("");
+    let has_nd = query.split('&').any(|part| {
+        part.split_once('=')
+            .map(|(key, _)| key.eq_ignore_ascii_case("nd"))
+            .unwrap_or(false)
+    });
+    if root
+        && matches!(first_name.to_ascii_lowercase().as_str(), "d" | "hdoc" | "doc")
+        && !has_nd
+    {
+        return Ok(empty_document_shell());
+    }
     if params.get("mode").map(String::as_str) == Some("4")
         && (name == "default" || root && first.contains('=') && matches!(name.as_str(), "mode" | "nd" | "na"))
     {
@@ -1144,6 +1223,21 @@ pub fn dispatch_http(
     mut request: RequestContext,
     authorization: Option<&str>,
 ) -> Response {
+    let frame_shell = {
+        let raw_path = request.target.split('?').next().unwrap_or("");
+        let raw_query = request.target.split_once('?').map_or("", |(_, q)| q);
+        let first = raw_query.split('&').find(|part| !part.is_empty()).unwrap_or("");
+        let first_name = first.split('=').next().unwrap_or("");
+        let has_nd = raw_query.split('&').any(|part| {
+            part.split_once('=')
+                .map(|(key, _)| key.eq_ignore_ascii_case("nd"))
+                .unwrap_or(false)
+        });
+        raw_path.trim_end_matches('/').eq_ignore_ascii_case("/20a")
+            && matches!(first_name.to_ascii_lowercase().as_str(), "d" | "hdoc" | "doc")
+            && !has_nd
+    };
+    request.target = normalize_document_frame_target(&request.target);
     let path = request.target.split('?').next().unwrap_or("");
     let path = match percent_decode(path) {
         Ok(p) => p,
@@ -1165,6 +1259,12 @@ pub fn dispatch_http(
         Err(e) => return message("501 Not Implemented", e),
     }
     request.authorization = authorization.map(str::to_owned);
+    // The legacy document entry points open an empty frame shell when no
+    // document number is supplied.  Running the KS page with nd=0 instead
+    // causes MakeDoc to reject the request as a missing document.
+    if frame_shell {
+        return empty_document_shell();
+    }
     if matches!(path.trim_end_matches('/'), "/20a")
         && request
             .target

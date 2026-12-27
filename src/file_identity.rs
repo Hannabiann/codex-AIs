@@ -1,5 +1,5 @@
 //! Identity of an open file. A path can be replaced between two opens.
-use std::fs::File;
+use std::{fs::File, hash::{Hash, Hasher}, path::Path};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Identity(u64, u64);
@@ -41,6 +41,25 @@ pub(crate) fn identity(file: &File) -> Result<Identity, String> {
             (info.index_high as u64) << 32 | info.index_low as u64,
         ))
     }
+}
+
+/// A cheap path generation marker for detecting a file replaced by an
+/// external maintenance process. It combines the filesystem identity with
+/// size and modification time, so a same-sized KDB publication is observable.
+pub(crate) fn path_signature(path: &Path) -> Result<u64, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let id = identity(&file)?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut hasher);
+    meta.len().hash(&mut hasher);
+    if let Ok(modified) = meta.modified() {
+        if let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH) {
+            duration.as_secs().hash(&mut hasher);
+            duration.subsec_nanos().hash(&mut hasher);
+        }
+    }
+    Ok(hasher.finish())
 }
 
 #[cfg(windows)]

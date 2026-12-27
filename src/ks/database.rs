@@ -222,6 +222,42 @@ pub trait DatabaseHost {
     fn open_script(&mut self, scope:u32, path:&str, flags:&[bool]) -> Result<Volume, super::runtime::OpenError> {
         self.open(scope, path, flags)
     }
+    /// Create a new DB40 volume by copying an existing mounted volume and
+    /// attach the copy to the script-owned database.  The template is passed
+    /// as a Volume handle so the operation stays independent of form names.
+    fn create_from_template(
+        &mut self,
+        _scope: u32,
+        _path: &str,
+        _template_scope: u32,
+        _template: u32,
+    ) -> Result<Volume, super::runtime::OpenError> {
+        Err(super::runtime::OpenError::Unsupported(
+            "DataBase.Create requires a writable database host".into(),
+        ))
+    }
+    /// Validate all native indexes of one mounted volume. The returned pairs
+    /// are the area/attribute indexes that need rebuilding.
+    fn test_indexes(&self, _scope: u32, _volume: u32) -> Result<Vec<(u16, u16)>, String> {
+        Err("Volume.TestIndexes requires a mounted database".into())
+    }
+    /// Rebuild the native index image atomically through the host journal.
+    fn reindex(&mut self, _scope: u32, _volume: u32) -> Result<(), String> {
+        Err("Volume.Reindex requires a writable database".into())
+    }
+    /// Rebuild an index and report the legacy KDB progress stages.
+    fn reindex_with_progress(
+        &mut self,
+        scope: u32,
+        volume: u32,
+        _progress: &mut dyn FnMut(u32, u64, u64),
+    ) -> Result<(), String> {
+        self.reindex(scope, volume)
+    }
+    /// Resolve and rebuild a mounted volume by the path used by legacy KS.
+    fn reindex_path(&mut self, _scope: u32, _path: &str) -> Result<(), String> {
+        Err("DataBase.Reindex requires a writable database".into())
+    }
     fn remove(&mut self, scope: u32, volume: Option<u32>) -> Result<(), String>;
     fn volumes(&self, scope: u32) -> Result<Vec<Volume>, String>;
     fn schema(&self, scope: u32) -> Result<Schema, String>;

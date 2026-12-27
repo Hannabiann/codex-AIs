@@ -789,6 +789,37 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
             .iter()
             .any(|m| m.volume.id == volume && m.writable))
     }
+    fn test_indexes(&self, scope: u32, volume: u32) -> Result<Vec<(u16, u16)>, String> {
+        let mount = self.mounts(scope)?.iter().find(|m| m.volume.id == volume)
+            .ok_or("Volume is detached")?;
+        super::writer::test_indexes(&super::script_volume_path(&self.root, &mount.key))
+    }
+    fn reindex(&mut self, scope: u32, volume: u32) -> Result<(), String> {
+        self.reindex_with_progress(scope, volume, &mut |_, _, _| {})
+    }
+    fn reindex_with_progress(
+        &mut self,
+        scope: u32,
+        volume: u32,
+        progress: &mut dyn FnMut(u32, u64, u64),
+    ) -> Result<(), String> {
+        let mount = self.mounts(scope)?.iter().find(|m| m.volume.id == volume)
+            .ok_or("Volume is detached")?;
+        if !mount.writable { return Err("Cannot reindex a read-only volume".into()); }
+        super::writer::reindex_with_progress(
+            &super::script_volume_path(&self.root, &mount.key),
+            progress,
+        )
+    }
+    fn reindex_path(&mut self, scope: u32, path: &str) -> Result<(), String> {
+        let needle = path.replace('\\', "/").to_ascii_lowercase();
+        let id = self.mounts(scope)?.iter().find(|m| {
+            let name = m.volume.name.replace('\\', "/").to_ascii_lowercase();
+            needle == name || needle.ends_with(&format!("/{name}")) ||
+                std::path::Path::new(&name).file_name().is_some_and(|f| needle.ends_with(&format!("/{}", f.to_string_lossy().to_ascii_lowercase())))
+        }).map(|m| m.volume.id).ok_or("DataBase.Reindex volume is not mounted")?;
+        self.reindex(scope, id)
+    }
     fn object_cursor(
         &self,
         scope: u32,
@@ -1198,6 +1229,57 @@ impl<E: Deref<Target = Db4Engine>> DatabaseHost for Contexts<E> {
             self.publish_scope(scope).map_err(OpenError::Unsupported)?;
         }
         Ok(volume)
+    }
+    fn create_from_template(
+        &mut self,
+        scope: u32,
+        path: &str,
+        template_scope: u32,
+        template: u32,
+    ) -> Result<Volume, OpenError> {
+        let relative = std::path::Path::new(path);
+        if relative.is_absolute()
+            || path.starts_with('\\')
+            || path.starts_with('/')
+            || path.contains(':')
+            || relative.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(OpenError::Api(672, format!("DataBase.Create outside data root: {path}")));
+        }
+        let source = self
+            .mounts(template_scope)
+            .map_err(OpenError::Unsupported)?
+            .iter()
+            .find(|mount| mount.volume.id == template)
+            .map(|mount| mount.volume.name.clone())
+            .ok_or_else(|| OpenError::Api(672, "DataBase.Create template is not mounted".into()))?;
+        let destination = super::script_volume_path(&self.root, path);
+        if destination.exists() {
+            return Err(OpenError::Api(673, format!("File already exists: {path}")));
+        }
+        let parent = destination
+            .parent()
+            .ok_or_else(|| OpenError::Io(format!("DataBase.Create invalid path: {path}")))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| OpenError::Io(format!("DataBase.Create {path}: {e}")))?;
+        let temporary = destination.with_extension(format!(
+            "db4.codex-create-{}-{}",
+            std::process::id(),
+            self.next_mount
+        ));
+        std::fs::copy(&source, &temporary)
+            .map_err(|e| OpenError::Io(format!("DataBase.Create {path}: {e}")))?;
+        if let Err(error) = std::fs::rename(&temporary, &destination) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(OpenError::Io(format!("DataBase.Create {path}: {error}")));
+        }
+        match self.open_script(scope, path, &[true]) {
+            Ok(volume) => Ok(volume),
+            Err(error) => {
+                let _ = std::fs::remove_file(&destination);
+                Err(error)
+            }
+        }
     }
     fn remove(&mut self, scope: u32, volume: Option<u32>) -> Result<(), String> {
         let mounts = self
