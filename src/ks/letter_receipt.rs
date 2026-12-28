@@ -51,6 +51,14 @@ impl Runtime<'_> {
             .ok_or("Missing receipt database")?
             .borrow();
         let Some(letter) = host.read(0, oid)? else {
+            // Status callbacks are retried by the postal service after a
+            // volume rotation.  kodweb treats a callback for an already
+            // removed letter as an idempotent no-op and answers 204.  Keep
+            // uploads strict because an archive cannot be linked without a
+            // live letter, while a status-only callback has nothing to save.
+            if request.uploads.is_empty() {
+                return Ok(Some((204, "")));
+            }
             return Ok(Some((
                 404,
                 "Письмо не найдено в подключённых томах. Статус не сохранён.",

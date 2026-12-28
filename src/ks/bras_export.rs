@@ -48,9 +48,21 @@ impl Runtime<'_> {
     /// Only the request that created an input may consume it. Interpret the
     /// batch as data, without a shell, process creation or command expansion.
     pub(super) fn execute_file_batch(&mut self, values: &[Value]) -> Result<Value, Fault> {
-        let [Value::String(command), Value::Null, Value::Null, Value::Null, Value::ReadStream(_)] = values else {
-            return Err("File compression requires a local command and an error stream".into());
+        // Shell.Execute uses the native five-argument order
+        // command, directory, stdin, stdout, stderr.  The BRAS KS calls it
+        // as `(..., null, null, new VirtualText(), null)`.  Older stored
+        // scripts in the field use the reverse stream placement, so retain
+        // that form as well.  The streams are intentionally not used here
+        // because the file command is interpreted in-process.
+        let [Value::String(command), Value::Null, Value::Null, stdout, stderr] = values else {
+            return Err("File compression requires a local Shell.Execute call".into());
         };
+        let native_stream = |value: &Value| matches!(value, Value::ReadStream(_) | Value::TextStream(_) | Value::RichStream(_));
+        let native_shape = native_stream(stdout) && matches!(stderr, Value::Null);
+        let legacy_shape = matches!(stdout, Value::Null) && native_stream(stderr);
+        if !native_shape && !legacy_shape {
+            return Err("File compression requires stdout and stderr streams".into());
+        }
         let command = command.to_string();
         let mut words = command.trim().split('"');
         let first = words.next().unwrap_or_default().trim_end();
@@ -82,7 +94,18 @@ impl Runtime<'_> {
         let stage = self.export_stage.get_mut();
         let plan = stage.files.get(&batch).ok_or("Command file unavailable")?;
         let copies = copy_targets(&plan.borrow().data, &args)?;
-        let stream = stage.files.get(&input).cloned().ok_or("XML input unavailable")?;
+        // The stock mp_xml writer creates the temporary XML as a real file.
+        // Other versions expose it as a virtual stream.  Accept both shapes,
+        // while keeping the fallback restricted to the data-root temp_xml
+        // directory.
+        let physical_temp = temp_xml_file(&root, &input);
+        let stream_bytes = if let Some(stream) = stage.files.get(&input).cloned() {
+            stream.borrow().data.clone()
+        } else if let Some(path) = physical_temp.as_ref() {
+            std::fs::read(path).map_err(|e| format!("XML input unavailable: {e}"))?
+        } else {
+            return Err("XML input unavailable".into());
+        };
         // Resolve every target against the registry before publishing any file.
         let reg = self.registry.as_ref().ok_or("Registry unavailable")?;
         let key = reg.open(KEY)?.ok_or("BRAS settings missing")?;
@@ -109,7 +132,7 @@ impl Runtime<'_> {
             if !dirs.contains(&dir) { dirs.push(dir); }
         }
         let mut compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-        for chunk in stream.borrow().data.chunks(64 * 1024) {
+        for chunk in stream_bytes.chunks(64 * 1024) {
             crate::execution::check()?;
             compressed.write_all(chunk).map_err(|e| e.to_string())?;
         }
@@ -119,6 +142,9 @@ impl Runtime<'_> {
             publish(&dir, &stem, &bytes)?;
         }
         stage.files.remove(&input);
+        if let Some(path) = physical_temp {
+            let _ = std::fs::remove_file(path);
+        }
         Ok(Value::Bool(true))
     }
 }
@@ -146,7 +172,12 @@ enum Staged { Directory, Batch, Xml(String) }
 fn staged(root: &Path, name: &str) -> Option<Staged> {
     let root = PathBuf::from(super::super::path::script_path(&root.to_string_lossy()));
     let path = PathBuf::from(super::super::path::script_path(name));
-    let relative = path.strip_prefix(root).ok()?;
+    let relative = match path.strip_prefix(&root) {
+        Ok(relative) => relative,
+        Err(_error) => {
+            return None;
+        }
+    };
     let name = relative.to_str()?.replace('\\',"/");
     let valid = |s:&str| !s.is_empty() && s.len() <= 180 &&
         s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
@@ -154,6 +185,29 @@ fn staged(root: &Path, name: &str) -> Option<Staged> {
     if name.strip_suffix(".bat").is_some_and(valid) {return Some(Staged::Batch);}
     let stem = name.strip_prefix("temp_xml/")?.strip_suffix(".xml")?;
     valid(stem).then(||Staged::Xml(stem.to_owned()))
+}
+
+/// The stock exporter writes the XML document to `<data_root>\temp_xml`.
+/// This is an internal scratch area, not a user attachment directory.  Keep
+/// the exact one-file shape so a script cannot turn the exception into an
+/// arbitrary write outside the data root.
+pub(super) fn temp_xml_file(root: &Path, name: &str) -> Option<PathBuf> {
+    let root = PathBuf::from(super::super::path::script_path(&root.to_string_lossy()));
+    let path = PathBuf::from(super::super::path::script_path(name));
+    let relative = path.strip_prefix(&root).ok()?;
+    let mut components = relative.components();
+    if components.next()?.as_os_str().to_string_lossy().eq_ignore_ascii_case("temp_xml")
+        && components.next().is_some() && components.next().is_none()
+    {
+        let leaf = relative.file_name()?.to_string_lossy();
+        let lower = leaf.to_ascii_lowercase();
+        if (lower.ends_with(".xml") || lower.ends_with(".xml.gz"))
+            && leaf.len() <= 180 && leaf.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Some(root.join("temp_xml").join(leaf.as_ref()));
+        }
+    }
+    None
 }
 
 /// An export job owns its scratch files. Directory probes, writes and

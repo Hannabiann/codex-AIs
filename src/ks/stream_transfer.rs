@@ -172,6 +172,33 @@ impl Runtime<'_> {
         values: &[Value],
         file: bool,
     ) -> Result<Value, Fault> {
+        // BRAS writes the generated XML with the one-argument form
+        // `stream.copyTo(file)`.  Keep this path independent from the
+        // callback/count argument parser.  Besides avoiding needless
+        // conversions for a complete packet, it prevents a legacy callback
+        // object from retaining the source cursor while the destination file
+        // is being flushed.
+        if let [Value::LogFile(destination)] = values {
+            let (start, chunk) = {
+                let s = source.borrow();
+                if s.closed {
+                    return Err("stream closed".into());
+                }
+                (s.position, s.data[s.position..].to_vec())
+            };
+            self.write_transfer(&Value::LogFile(destination.clone()), &chunk)?;
+            let mut s = source.borrow_mut();
+            if s.closed {
+                return Err("stream closed".into());
+            }
+            s.position = start.saturating_add(chunk.len()).min(s.data.len());
+            s.copied_write_end = None;
+            let _log = destination.lock_log()?;
+            if let Some(handle) = destination.file.borrow().as_ref() {
+                handle.sync_all().map_err(|e| e.to_string())?;
+            }
+            return Ok(Value::Bool(true));
+        }
         let mut transfer = Transfer::parse(values)?;
         // Cap callback-driven copies even if KS repeatedly rewinds the input.
         let mut remaining = {
@@ -190,16 +217,30 @@ impl Runtime<'_> {
             let count = if let Value::ReadStream(target) = transfer.destination {
                 source.transfer_memory(target, file, limit)?
             } else {
+                // Do not hold the source stream lock while writing to a file or
+                // HTTP response.  Some KS hosts expose the XML stream through
+                // another alias whose cursor is shared with the destination
+                // callback.  Holding this guard across write_transfer can then
+                // deadlock on the reverse lock order.  Take a bounded copy,
+                // release the source guard, write it, and advance the source
+                // cursor only after the write has succeeded.
+                let (start, chunk) = {
+                    let s = source.borrow();
+                    if s.closed {
+                        return Err("stream closed".into());
+                    }
+                    let count = limit.min(s.data.len().saturating_sub(s.position));
+                    (s.position, s.data[s.position..s.position + count].to_vec())
+                };
+                let count = chunk.len();
+                if let Err(error) = self.write_transfer(transfer.destination, &chunk) {
+                    return Err(error);
+                }
                 let mut s = source.borrow_mut();
                 if s.closed {
                     return Err("stream closed".into());
                 }
-                let count = limit.min(s.data.len() - s.position);
-                self.write_transfer(
-                    transfer.destination,
-                    &s.data[s.position..s.position + count],
-                )?;
-                s.position += count;
+                s.position = start.saturating_add(count).min(s.data.len());
                 s.copied_write_end = None;
                 count
             };
@@ -209,7 +250,8 @@ impl Runtime<'_> {
             remaining -= count;
             transfer.advance(self, count)?;
         }
-        transfer.finish()
+        let result = transfer.finish();
+        result
     }
 
     pub(super) fn copy_writable_file(

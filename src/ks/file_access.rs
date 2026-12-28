@@ -637,6 +637,19 @@ impl Runtime<'_> {
         // turn a directory probe into a create/truncate of a regular file.
         let create = create && !directory_only;
         if self.bras_export_allowed {
+            if let Some(path) = super::bras_export::temp_xml_file(&root, &public) {
+                if create {
+                    std::fs::create_dir_all(path.parent().ok_or("temp_xml has no parent")?)
+                        .map_err(|e| open_io(&public, &path, e))?;
+                    let file = std::fs::OpenOptions::new()
+                        .read(true).write(true).create(true).truncate(true).open(&path)
+                        .map_err(|e| open_io(&public, &path, e))?;
+                    return Ok(Value::LogFile(WriteFile::new(&public, file)));
+                }
+                if path.is_file() {
+                    return Ok(Value::File(ReadFile::new(path, public.clone(), false)));
+                }
+            }
             if let Some(file) = self.export_stage.borrow_mut().open(&root, &public, create)? {
                 if directory_only && !matches!(file, Value::DirectoryProbe(_)) {
                     return Err(invalid_directory());

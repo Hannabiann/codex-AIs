@@ -193,6 +193,15 @@ impl Runtime<'_> {
     }
 
     pub(super) fn attachment_shell(&mut self, values: &[Value]) -> Result<Value, Fault> {
+        if self.bras_export_allowed && values.len() == 5 {
+            let native_shape = matches!(values.get(1), Some(Value::Null))
+                && matches!(values.get(2), Some(Value::Null))
+                && matches!(values.get(3), Some(Value::ReadStream(_) | Value::TextStream(_) | Value::RichStream(_)))
+                && matches!(values.get(4), Some(Value::Null));
+            if native_shape {
+                return self.execute_file_batch(values);
+            }
+        }
         if let Some(result) = self.run_local_command(values) { return result; }
         if !self.in_exchange_workspace() && !self.attachment_write_allowed && !self.maintenance_allowed {
             return Err("attachment operations require authenticated registration".into());

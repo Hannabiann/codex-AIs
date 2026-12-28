@@ -4556,7 +4556,7 @@ impl<'a> Runtime<'a> {
             _ => properties.as_ref(),
         };
         let mutation = shared_graph::Mutation::begin(tracked, None)?;
-        let result = self.call_host_inner(f, values, receiver, label);
+        let result = self.call_host_inner(f, values, receiver, label.clone());
         mutation.finish(result)
     }
     fn call_host_inner(
