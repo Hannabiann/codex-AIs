@@ -1,6 +1,7 @@
 //! DB40 exclusion lasts for one mutation. Retire the empty lock files only
 //! after all writers have exited, never between two requests.
 use super::{journal, snapshot};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -73,12 +74,34 @@ fn exclusive(path: &Path, cleanup: bool) -> io::Result<File> {
 }
 
 fn acquire(path: &Path) -> Result<File, String> {
-    exclusive(path, false).map_err(|e| format!("DB40 volume is busy: {e}"))
+    exclusive(path, false).map_err(|e| {
+        format!("DB40 volume is busy: path={} error={e}", path.display())
+    })
 }
 
 pub(super) fn volume_lock(volume: &Path) -> Result<File, String> {
-    let path = journal::sidecar(volume, ".codex-lock");
-    let file = acquire(&path)?;
+    let legacy_path = journal::sidecar(volume, ".codex-lock");
+    // Some older installations left an empty `.codex-lock` with an ACL that
+    // permits reading but denies the account the write/delete access needed
+    // for an exclusive DB40 lease.  Do not change that file's ACL in place.
+    // First probe it read-only with no sharing.  If another process owns the
+    // legacy lease, the probe fails with a sharing violation and the volume
+    // remains busy.  If it is merely an inaccessible stale sidecar, use a
+    // fresh lease name owned by this installation.
+    let (path, file) = match acquire(&legacy_path) {
+        Ok(file) => (legacy_path, file),
+        Err(error)
+            if legacy_sidecar_is_inaccessible(&legacy_path)
+                || (is_access_denied(&error) && !legacy_path.exists()) =>
+        {
+            let path = fallback_lock_path(volume)?;
+            let file = acquire(&path).map_err(|fallback| {
+                format!("{error}; fallback DB40 lease failed: {fallback}")
+            })?;
+            (path, file)
+        }
+        Err(error) => return Err(error),
+    };
     // If the filesystem cannot supply a stable ID the lock is still valid,
     // but automatic removal is unsafe. Do not retain a file handle here.
     if let Ok(id) = stamp(&file) {
@@ -87,6 +110,66 @@ pub(super) fn volume_lock(volume: &Path) -> Result<File, String> {
             .insert(path, id);
     }
     Ok(file)
+}
+
+fn is_access_denied(error: &str) -> bool {
+    error.contains("os error 5")
+        || error.contains("Access is denied")
+        || error.contains("Отказано в доступе")
+}
+
+fn fallback_lock_path(volume: &Path) -> Result<PathBuf, String> {
+    let canonical = volume
+        .canonicalize()
+        .unwrap_or_else(|_| volume.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let name = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let mut candidates = Vec::new();
+    if let Some(value) = std::env::var_os("KODEKS_LOCK_DIR") {
+        candidates.push(PathBuf::from(value));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join(".codex-locks"));
+        }
+    }
+    candidates.push(std::env::temp_dir().join("codex-AIs").join("DB40-locks"));
+    let mut errors = Vec::new();
+    for directory in candidates {
+        match std::fs::create_dir_all(&directory) {
+            Ok(()) => return Ok(directory.join(format!("{name}.codex-lock"))),
+            Err(error) => errors.push(format!("{}: {error}", directory.display())),
+        }
+    }
+    Err(format!("cannot create fallback DB40 lock directory: {}", errors.join("; ")))
+}
+
+#[cfg(windows)]
+fn legacy_sidecar_is_inaccessible(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() != 0 {
+        return false;
+    }
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    // Read access is enough to distinguish an ACL problem from a live lease.
+    // A live old writer keeps the file open without sharing and therefore
+    // makes this probe fail with a sharing violation.
+    options.open(path).is_ok()
+}
+
+#[cfg(not(windows))]
+fn legacy_sidecar_is_inaccessible(_path: &Path) -> bool {
+    false
 }
 
 /// Lease files are owned by the transaction directory and its recovery code.
@@ -199,7 +282,7 @@ pub(crate) fn cleanup_orphan_locks_detailed(
                 || !path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".codex-lock"))
+                    .is_some_and(is_codex_lock_name)
                 || is_transaction_lease(&path)
             {
                 continue;
@@ -220,6 +303,10 @@ pub(crate) fn cleanup_orphan_locks_detailed(
         }
     }
     Ok(result)
+}
+
+fn is_codex_lock_name(name: &str) -> bool {
+    name.ends_with(".codex-lock") || name.ends_with(".codex-lock-v2")
 }
 
 fn is_transaction_lease(path: &Path) -> bool {

@@ -1677,6 +1677,7 @@ impl<'a> Runtime<'a> {
             | "Date"
             | "Boolean"
             | "InetConnection"
+            | "CSSStyleSheet"
             | "toLog"
             | "Sleep"
             | "MkDir"
@@ -3247,7 +3248,9 @@ impl<'a> Runtime<'a> {
                 Value::Decimal(_) => true,
                 _ => false,
             };
-            if absent { return Err(Fault::missing_method()); }
+            if absent {
+                return Err(Fault::missing_method());
+            }
         }
         Ok(value)
     }
@@ -3352,6 +3355,12 @@ impl<'a> Runtime<'a> {
             Value::HttpOutput if matches!(key.as_str(),
                 "read" | "readBytes" | "readByte" | "readLine" | "readLineUtf8" | "reset" | "skip" | "crc" | "copyTo") =>
                 return self.member_for_call(self.http_input.clone(), key),
+            // Output() exposes the same stream methods as kodweb.  A method
+            // call goes through member_for_call, whereas a property read is
+            // handled by member above.  Keep both paths bound to the native
+            // stream implementation so page headers and bodies can write.
+            Value::HttpOutput if matches!(key.as_str(), "Print" | "PrintS" | "write" | "StopBuffMode") =>
+                return Ok(Value::Native(format!("stream.{key}"))),
             Value::ReadOnlyObject(o) if shell_host::kind(o).is_some()=>return match key.as_str(){
                 "activate" if shell_host::kind(o)==Some(shell_host::LAYOUT)=>Ok(Value::Native("layout.activate".into())),
                 "toString"=>Ok(Value::Native("shell.to_string".into())),
@@ -6133,7 +6142,8 @@ impl<'a> Runtime<'a> {
                     }
                 }
             }
-            Value::Native(n) => match n.as_str() {
+            Value::Native(n) => {
+                match n.as_str() {
                 "Object" => Err(Fault::api(7010, "")),
                 "method.unbound" => Err(Fault::api(3, "Error: 3 Calling native methods stored in variables not supported")),
                 "formList.SetContextString" | "formList.SetWhereObj" => {
@@ -6548,7 +6558,9 @@ impl<'a> Runtime<'a> {
                     kjson::parse(&source).map_err(Fault::from)
                 }
                 "KJSON.stringify" => kjson::stringify(&values).map(|s| Value::String(s.into())),
-                "String" | "Number" | "Boolean" => Err(Fault::api(7010, "Unknown method")),
+                "String" => Ok(Value::String(values.first().map(Value::text).unwrap_or_default().into())),
+                "Number" => Ok(Value::numeric(values.first().map(Value::number).transpose()?.unwrap_or(0.0))),
+                "Boolean" => Ok(Value::Bool(values.first().is_some_and(Value::truth))),
                 "scalar.toString" => Ok(Value::String(receiver.as_ref().ok_or("missing scalar receiver")?.text().into())),
                 "At" => {
                     if self.replica_startup {
@@ -6606,12 +6618,14 @@ impl<'a> Runtime<'a> {
                         if n == "stream.Print" {
                             self.write_filtered(&text)?;
                         } else {
-                            self.write(&text)?;
+                            let wr = self.write(&text);
+                            wr?;
                         }
                     }
                     Ok(Value::Null)
                 }
                 _ => Err(format!("unknown native {n}").into()),
+                }
             },
             Value::Definition(view)
                 if label == "Struct" && matches!(receiver, Some(Value::Database(_))) =>

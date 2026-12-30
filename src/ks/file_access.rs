@@ -968,6 +968,14 @@ impl Runtime<'_> {
             if let Some(path) = self.deletion_destination(&root, &name)? {
                 return Ok(Value::Bool(std::fs::create_dir(&path).is_ok()));
             }
+            // The audio recorder uses a configured local SMB share rather
+            // than data_root.  kodweb permits only this fixed archive share
+            // for createAudioPath.  Keep the compatibility exception narrow:
+            // one loopback/local host, the AudioArchive share, and no parent
+            // traversal.  Other external paths remain rejected below.
+            if let Some(path) = audio_archive_path(&name) {
+                return Ok(Value::Bool(std::fs::create_dir(&path).is_ok()));
+            }
         }
         let relative = log_relative(&root, &name).ok_or_else(|| {
             format!(
@@ -999,5 +1007,39 @@ impl Runtime<'_> {
             }
         }
         Ok(Value::Bool(result.is_ok()))
+    }
+}
+
+fn audio_archive_path(name: &str) -> Option<PathBuf> {
+    let raw = name.trim_end_matches(['\\', '/']);
+    let parts: Vec<_> = raw
+        .trim_start_matches(['\\', '/'])
+        .split(['\\', '/'])
+        .collect();
+    if parts.len() < 3 || parts.iter().any(|part| *part == ".." || part.is_empty()) {
+        return None;
+    }
+    let host = parts[0].to_ascii_lowercase();
+    let local_name = std::env::var("COMPUTERNAME").unwrap_or_default().to_ascii_lowercase();
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost") && host != local_name {
+        return None;
+    }
+    if !parts[1].eq_ignore_ascii_case("AudioArchive") {
+        return None;
+    }
+    Some(PathBuf::from(name))
+}
+
+#[cfg(test)]
+mod audio_archive_tests {
+    use super::audio_archive_path;
+
+    #[test]
+    fn accepts_loopback_audio_archive_only() {
+        assert!(audio_archive_path(r"\\127.0.0.1\AudioArchive\2026\1\A29-654_2026").is_some());
+        assert!(audio_archive_path(r"\\localhost\AudioArchive\2026\1\A29-654_2026").is_some());
+        assert!(audio_archive_path(r"\\127.0.0.1\OtherShare\2026").is_none());
+        assert!(audio_archive_path(r"\\127.0.0.1\AudioArchive\..\other").is_none());
+        assert!(audio_archive_path(r"\\remote-host\AudioArchive\2026\1").is_none());
     }
 }

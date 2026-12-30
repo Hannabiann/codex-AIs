@@ -92,6 +92,17 @@ impl Runtime<'_> {
         let reg = self.registry.as_ref().ok_or("Registry unavailable")?;
         let root = reg.root;
         let file = std::path::Path::new(self.data_root.as_deref().ok_or("Data root unavailable")?).join("config.db4");
+        // The stock server treats startup defaults as best-effort.  Some
+        // installations deliberately expose the data tree read-only to the
+        // web process, while still allowing all pages and reports to start.
+        // Do not turn that harmless default-setting attempt into a 501.  An
+        // authenticated settings submission remains a hard error below.
+        let startup_write_denied = |error: &str| {
+            self.startup_registry_defaults
+                && (error.contains("os error 5")
+                    || error.contains("Access is denied")
+                    || error.contains("Отказано в доступе"))
+        };
         // A report must not combine its old view with live registry values.
         // All mutations are visible in its local view and discarded at end.
         if crate::db::writer::report::active() {
@@ -108,7 +119,14 @@ impl Runtime<'_> {
         // never replay the KS program or overwrite an entire stale image.
         loop {
             crate::execution::check()?;
-            let mut tx = Transaction::open(&file, root)?;
+            let mut tx = match Transaction::open(&file, root) {
+                Ok(tx) => tx,
+                Err(error) if startup_write_denied(&error) => {
+                    eprintln!("Skipping read-only startup registry default: {error}");
+                    return Ok(Value::Null);
+                }
+                Err(error) => return Err(error.into()),
+            };
             apply(&mut tx).map_err(|e| Fault::api(7002, e))?;
             let next = tx.registry.clone();
             match tx.commit() {
@@ -119,6 +137,10 @@ impl Runtime<'_> {
                     return Ok(Value::Null);
                 }
                 Err(e) if e == "Настройки изменились. Откройте форму заново." => std::thread::yield_now(),
+                Err(e) if startup_write_denied(&e) => {
+                    eprintln!("Skipping read-only startup registry default: {e}");
+                    return Ok(Value::Null);
+                }
                 Err(e) => return Err(e.into()),
             }
         }

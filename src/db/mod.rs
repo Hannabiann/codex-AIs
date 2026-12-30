@@ -348,6 +348,23 @@ impl Db4Engine {
     pub fn init_from_config_root(root: impl AsRef<Path>) -> Result<Self, String> {
         let root = root.as_ref().canonicalize().map_err(|e| e.to_string())?;
         writer::cascade::ensure_root(&root)?;
+        // A previous Codex-AIs process can leave an empty sidecar after an
+        // abnormal shutdown.  The stock server does not treat that file as a
+        // live DB40 lock.  Remove only orphaned empty sidecars that can be
+        // opened exclusively.  A live writer keeps its handle and therefore
+        // remains protected by cleanup_orphan_locks_detailed.
+        match writer::cleanup_orphan_locks(&root) {
+            Ok(removed) if removed > 0 => {
+                eprintln!("Removed {removed} stale DB40 lock sidecars before startup");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                // Startup and read-only inspection must remain available when
+                // an unrelated directory cannot be enumerated.  A later write
+                // still performs its own exclusive lock check.
+                eprintln!("DB40 stale-lock cleanup skipped: {error}");
+            }
+        }
         let mut engine = Self::default();
         engine.queries = shared_query::SharedQueries::for_root(&root)?;
         // Only bootstrap names are built in. Never enumerate all database files.
